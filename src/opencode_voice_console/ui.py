@@ -36,7 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from .assets import BODY_FONT, DISPLAY_FONT, MONO_FONT, chevron_path, icon
-from .compact import CARD_HEIGHT, CARD_WIDTH, LokiCard, ParticleSphere, StatusPill
+from .compact import CARD_HEIGHT, CARD_WIDTH, LokiCard, ParticleSphere, SessionCombo, StatusPill
 from .config import Config
 from .hex_mic import HexMicWatcher
 from .opencode import Message, OpenCodeClient, OpenCodeError, Session
@@ -242,7 +242,7 @@ class MainWindow(QMainWindow):
         self.compact_status.clicked.connect(self._compact_status_click)
         self.compact_status.setGeometry(75, 282, 150, 28)
 
-        self.compact_combo = QComboBox(card)
+        self.compact_combo = SessionCombo(card)
         self.compact_combo.setObjectName("compactCombo")
         self.compact_combo.setAccessibleName("Active session")
         self.compact_combo.setGeometry(30, 334, 144, 34)
@@ -425,7 +425,7 @@ class MainWindow(QMainWindow):
                 color: {foreground};
                 border: 1.2px solid {foreground};
                 border-radius: 8px;
-                padding: 0 24px 0 8px;
+                padding: 0 4px 0 8px;
                 font-family: "{BODY_FONT}";
                 font-size: 13px;
                 font-weight: 500;
@@ -444,6 +444,24 @@ class MainWindow(QMainWindow):
                 selection-background-color: {foreground};
                 selection-color: {background};
                 outline: none;
+            }}
+            QComboBox QAbstractItemView QScrollBar:vertical {{
+                background: transparent;
+                width: 8px;
+                margin: 2px;
+            }}
+            QComboBox QAbstractItemView QScrollBar::handle:vertical {{
+                background: {foreground};
+                border-radius: 3px;
+                min-height: 24px;
+            }}
+            QComboBox QAbstractItemView QScrollBar::add-line:vertical,
+            QComboBox QAbstractItemView QScrollBar::sub-line:vertical {{
+                height: 0;
+            }}
+            QComboBox QAbstractItemView QScrollBar::add-page:vertical,
+            QComboBox QAbstractItemView QScrollBar::sub-page:vertical {{
+                background: transparent;
             }}
             """
         )
@@ -784,7 +802,7 @@ class MainWindow(QMainWindow):
         for session in self.sessions:
             combo.addItem(
                 icon("layers", self._ink, 16),
-                self._short_title(session.title),
+                session.title,
                 session.id,
             )
             index = combo.count() - 1
@@ -794,11 +812,6 @@ class MainWindow(QMainWindow):
             index = 0
         combo.setCurrentIndex(index)
         combo.blockSignals(False)
-
-    @staticmethod
-    def _short_title(title: str, limit: int = 11) -> str:
-        clean = " ".join(title.split())
-        return clean if len(clean) <= limit else clean[: limit - 1].rstrip() + "…"
 
     # -- voice selection -------------------------------------------
 

@@ -5,7 +5,15 @@ from typing import Any
 
 from PySide6.QtCore import QElapsedTimer, QRectF, Qt, QTimer, Slot
 from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QPushButton, QSizePolicy, QWidget
+from PySide6.QtWidgets import (
+    QComboBox,
+    QPushButton,
+    QSizePolicy,
+    QStyle,
+    QStyleOptionComboBox,
+    QStylePainter,
+    QWidget,
+)
 
 CARD_WIDTH = 300
 CARD_HEIGHT = 420
@@ -285,6 +293,68 @@ class ParticleSphere(QWidget):
             painter.drawPath(self._suits[suit])
             painter.restore()
         painter.end()
+
+
+class SessionCombo(QComboBox):
+    """Compact combo: short closed label, full scrollable titles when open."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setMaxVisibleItems(7)
+        view = self.view()
+        view.setMinimumWidth(280)
+        view.setTextElideMode(Qt.TextElideMode.ElideRight)
+        view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+
+    def showPopup(self) -> None:  # noqa: N802
+        super().showPopup()
+        QTimer.singleShot(0, self._fit_popup)
+
+    def _fit_popup(self) -> None:
+        view = self.view()
+        popup = view.window()
+        if popup is None or not popup.isVisible():
+            return
+        width = 300
+        frame = max(2, view.frameWidth() * 2)
+        rows = view.model().rowCount() if view.model() is not None else 0
+        row = view.sizeHintForRow(0) if rows else 24
+        height = min(260, max(140, row * 7 + frame + 10))
+        popup.setFixedSize(width, height)
+        view.setFixedSize(width - frame, height - frame)
+        screen = self.screen()
+        if screen is not None:
+            area = screen.availableGeometry()
+            x = max(area.left(), min(popup.x(), area.right() - width + 1))
+            y = popup.y()
+            if y + height > area.bottom():
+                y = max(
+                    area.top(),
+                    self.mapToGlobal(self.rect().topLeft()).y() - height,
+                )
+            popup.move(x, y)
+
+    def paintEvent(self, event: Any) -> None:  # noqa: N802
+        painter = QStylePainter(self)
+        option = QStyleOptionComboBox()
+        self.initStyleOption(option)
+        field = self.style().subControlRect(
+            QStyle.ComplexControl.CC_ComboBox,
+            option,
+            QStyle.SubControl.SC_ComboBoxEditField,
+            self,
+        )
+        available = field.width()
+        icon_size = self.iconSize()
+        if not option.currentIcon.isNull() and not icon_size.isEmpty():
+            available -= icon_size.width() + 6
+        option.currentText = self.fontMetrics().elidedText(
+            option.currentText,
+            Qt.TextElideMode.ElideRight,
+            max(0, available),
+        )
+        painter.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, option)
+        painter.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, option)
 
 
 class StatusPill(QPushButton):
