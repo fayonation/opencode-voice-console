@@ -1,0 +1,21 @@
+#!/bin/sh
+set -e
+REPO=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+DESKTOP_DIR="$HOME/.local/share/applications"
+mkdir -p "$DESKTOP_DIR"
+ENTRY="$DESKTOP_DIR/opencode-voice-console.desktop"
+cat > "$ENTRY" <<EOF
+[Desktop Entry]
+Type=Application
+Name=OpenCode Voice Console
+Comment=Local voice console for OpenCode sessions
+Exec=$REPO/scripts/run.sh --voice
+Path=$REPO
+Icon=audio-input-microphone
+Terminal=false
+StartupNotify=true
+Categories=Development;Utility;AudioVideo;
+EOF
+chmod +x "$ENTRY"
+command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
+printf 'Installed %s\n' "$ENTRY"
