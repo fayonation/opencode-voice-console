@@ -1,6 +1,7 @@
 #!/bin/sh
 set -e
 REPO=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+"$REPO/scripts/install-service.sh"
 DESKTOP_DIR="$HOME/.local/share/applications"
 mkdir -p "$DESKTOP_DIR"
 ENTRY="$DESKTOP_DIR/opencode-voice-console.desktop"
@@ -9,7 +10,7 @@ cat > "$ENTRY" <<EOF
 Type=Application
 Name=OpenCode Voice Console
 Comment=Local voice console for OpenCode sessions
-Exec=$REPO/scripts/run.sh --voice
+Exec=/usr/bin/systemctl --user start opencode-voice-console.service
 Path=$REPO
 Icon=audio-input-microphone
 Terminal=false

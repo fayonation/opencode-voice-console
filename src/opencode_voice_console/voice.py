@@ -106,6 +106,9 @@ class VoiceClient:
         self._connected = threading.Event()
         self._assistant_text = ""
         self._running = False
+        self._muted = False
+        self._mic_count = 0
+        self._audio_count = 0
 
     # -- public API -------------------------------------------------
 
@@ -138,6 +141,9 @@ class VoiceClient:
         self._instructions = instructions
         if self._connected.is_set():
             self._out.put({"__control": "update_instructions"})
+
+    def set_muted(self, muted: bool) -> None:
+        self._muted = bool(muted)
 
     def send_text(self, text: str) -> bool:
         if not self._running:
@@ -203,10 +209,14 @@ class VoiceClient:
                 def mic_callback(indata: Any, _frames: int, _time: Any, status: Any) -> None:
                     if status:
                         self._emit({"type": "warning", "text": f"Microphone: {status}"})
-                    if not self._running:
+                    if not self._running or self._muted:
                         return
+                    data = bytes(indata)
+                    self._mic_count += 1
+                    if self._mic_count % 4 == 0:
+                        self._emit({"type": "mic_level", "value": _pcm_level(data)})
                     try:
-                        self._mic.put_nowait(bytes(indata))
+                        self._mic.put_nowait(data)
                     except queue.Full:
                         pass
 
@@ -293,6 +303,8 @@ class VoiceClient:
                 chunk = self._mic.get_nowait()
             except queue.Empty:
                 return
+            if self._muted:
+                continue
             ws.send(
                 json.dumps(
                     {
@@ -369,9 +381,14 @@ class VoiceClient:
             delta = event.get("delta")
             if isinstance(delta, str) and delta:
                 try:
-                    self._playback.append(base64.b64decode(delta))
+                    audio = base64.b64decode(delta)
                 except ValueError:
                     self._emit({"type": "warning", "text": "Bad audio chunk from voice server"})
+                    return
+                self._audio_count += 1
+                if self._audio_count % 4 == 0:
+                    self._emit({"type": "audio_level", "value": _pcm_level(audio)})
+                self._playback.append(audio)
             return
 
         if kind == "response.output_audio.done":
@@ -419,3 +436,17 @@ class VoiceClient:
             self._events.put_nowait(event)
         except queue.Full:
             pass
+
+
+def _pcm_level(data: bytes) -> float:
+    """A cheap 0..1 loudness estimate for the compact waveform."""
+    if len(data) < 2:
+        return 0.0
+    usable = len(data) - (len(data) % 2)
+    samples = memoryview(data[:usable]).cast("h")
+    if not samples:
+        return 0.0
+    total = 0
+    for sample in samples:
+        total += sample if sample >= 0 else -sample
+    return min(1.0, (total / len(samples)) / 12000.0)

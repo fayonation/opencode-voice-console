@@ -22,4 +22,6 @@ def main() -> None:
     autostart = "--voice" in sys.argv or os.environ.get("OPENCODE_VOICE_AUTOSTART") == "1"
     if autostart:
         QTimer.singleShot(700, window.start_voice)
+    if "--compact" in sys.argv:
+        QTimer.singleShot(900, lambda: window.set_compact(True))
     raise SystemExit(app.exec())

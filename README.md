@@ -63,6 +63,25 @@ Start listening immediately:
 
 or set `OPENCODE_VOICE_AUTOSTART=1`.
 
+Compact mode:
+
+```bash
+./scripts/run.sh --compact
+```
+
+or click **Compact** in the window. It becomes a small always-on-top box with a
+session selector, waveform, mute, and expand.
+
+Install a user service and desktop launcher:
+
+```bash
+./scripts/install-service.sh
+./scripts/install-desktop.sh
+```
+
+The service runs with voice on. The desktop entry starts the service. Stop it
+with `systemctl --user stop opencode-voice-console.service`.
+
 The app reads the OpenCode service password from
 `~/.config/opencode/service.json` at runtime. It is never written to this repo
 and never logged.
@@ -87,7 +106,7 @@ QT_QPA_PLATFORM=wayland        # or xcb
              │  Realtime WebSocket        HTTP + Basic auth
              ▼                            ▼
    speech-to-speech server         OpenCode server (:49374)
-   Kokoro · Parakeet · Qwen4       sessions · prompts · messages
+   Kokoro · Parakeet · local model sessions · prompts · messages
 ```
 
 The fast voice model is a **concierge**, not the coder. It has tools:
@@ -112,7 +131,10 @@ idle. For a quick status question it reads the session and summarizes.
 - [x] Send work to the selected session
 - [x] Announce completed work
 - [x] Text fallback for voice and direct session messages
-- [x] Desktop launcher
+- [x] Mute button
+- [x] Compact window with waveform, session selector, mute, expand
+- [x] Desktop launcher and systemd user service
+- [x] Conversational speech style (no code/paths/IDs read aloud)
 - [ ] Device pickers
 - [ ] Session creation / model picker
 - [ ] Deeper progress narration

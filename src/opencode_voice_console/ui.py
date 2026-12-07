@@ -7,10 +7,11 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QRectF, QSettings, Qt, QTimer
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -21,6 +22,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSplitter,
+    QStackedWidget,
     QTextBrowser,
     QVBoxLayout,
     QWidget,
@@ -43,6 +45,54 @@ class PendingSend:
     created_at: float
 
 
+class WaveformWidget(QWidget):
+    """A small decaying bar waveform fed by mic/audio level events."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._levels = [0.0] * 42
+        self._muted = False
+        self.setMinimumHeight(54)
+        self._timer = QTimer(self)
+        self._timer.setInterval(70)
+        self._timer.timeout.connect(self._decay)
+        self._timer.start()
+
+    def set_level(self, value: float) -> None:
+        level = max(0.0, min(1.0, float(value)))
+        self._levels.append(level)
+        self._levels = self._levels[-42:]
+        self.update()
+
+    def set_muted(self, muted: bool) -> None:
+        self._muted = bool(muted)
+        self.update()
+
+    def _decay(self) -> None:
+        self._levels = [max(0.0, value * 0.90 - 0.005) for value in self._levels]
+        self._levels.append(0.0)
+        self._levels = self._levels[-42:]
+        self.update()
+
+    def paintEvent(self, _event: Any) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        width = max(1, self.width())
+        height = max(1, self.height())
+        count = len(self._levels)
+        gap = 3.0
+        bar_width = max(2.0, (width - (count - 1) * gap) / count)
+        color = QColor("#6b7280") if self._muted else QColor("#34d399")
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        for index, level in enumerate(self._levels):
+            bar_height = max(2.0, level * (height - 10))
+            x = index * (bar_width + gap)
+            y = (height - bar_height) / 2
+            painter.drawRoundedRect(QRectF(x, y, bar_width, bar_height), bar_width / 2, bar_width / 2)
+        painter.end()
+
+
 class MainWindow(QMainWindow):
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -59,6 +109,13 @@ class MainWindow(QMainWindow):
         self._list_signature: tuple[Any, ...] = ()
         self._assistant_live = False
         self._last_assistant: dict[str, Message] = {}
+        self._voice_retries = 0
+        self._voice_retry_pending = False
+        self.settings = QSettings("opencode-voice-console", "voice-console")
+        self.muted = False
+        self._compact = False
+        self._normal_size = None
+        self._normal_pos = None
 
         self.setWindowTitle("OpenCode Voice Console")
         self.resize(1180, 760)
@@ -66,6 +123,7 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._install_timers()
         self._set_voice_state(False)
+        self._update_mute_buttons()
         self.refresh_sessions()
 
     # -- layout -----------------------------------------------------
@@ -136,10 +194,16 @@ class MainWindow(QMainWindow):
         self.start_voice_btn.clicked.connect(self.start_voice)
         self.stop_voice_btn = QPushButton("Stop")
         self.stop_voice_btn.clicked.connect(self.stop_voice)
+        self.mute_btn = QPushButton("Mute")
+        self.mute_btn.clicked.connect(self.toggle_mute)
+        self.compact_btn = QPushButton("Compact")
+        self.compact_btn.clicked.connect(lambda: self.set_compact(True))
         self.voice_status = QLabel("Voice idle")
         self.voice_status.setStyleSheet("color: #9ca3af;")
         controls.addWidget(self.start_voice_btn)
         controls.addWidget(self.stop_voice_btn)
+        controls.addWidget(self.mute_btn)
+        controls.addWidget(self.compact_btn)
         controls.addWidget(self.voice_status, 1)
         right_layout.addLayout(controls)
 
@@ -166,10 +230,48 @@ class MainWindow(QMainWindow):
         root.addWidget(left)
         root.addWidget(right)
         root.setSizes([340, 840])
-        self.setCentralWidget(root)
+        self.full_widget = root
+        self.compact_widget = self._build_compact()
+        self.stack = QStackedWidget(self)
+        self.stack.addWidget(self.full_widget)
+        self.stack.addWidget(self.compact_widget)
+        self.setCentralWidget(self.stack)
+        self.stack.setCurrentWidget(self.full_widget)
 
         self._render_voice()
         self._render_session(None, [])
+
+    def _build_compact(self) -> QWidget:
+        box = QWidget()
+        box.setObjectName("compactBox")
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(6)
+
+        top = QHBoxLayout()
+        self.compact_combo = QComboBox()
+        self.compact_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.compact_combo.currentIndexChanged.connect(self._on_compact_combo)
+        expand = QPushButton("Expand")
+        expand.clicked.connect(lambda: self.set_compact(False))
+        top.addWidget(self.compact_combo, 1)
+        top.addWidget(expand)
+        layout.addLayout(top)
+
+        self.wave = WaveformWidget()
+        layout.addWidget(self.wave, 1)
+
+        bottom = QHBoxLayout()
+        self.compact_status = QLabel("Voice idle")
+        self.compact_status.setStyleSheet("color: #9ca3af;")
+        self.compact_mute = QPushButton("Mute")
+        self.compact_mute.clicked.connect(self.toggle_mute)
+        bottom.addWidget(self.compact_status, 1)
+        bottom.addWidget(self.compact_mute)
+        layout.addLayout(bottom)
+        return box
 
     def _install_timers(self) -> None:
         self.voice_timer = QTimer(self)
@@ -192,6 +294,76 @@ class MainWindow(QMainWindow):
         self.activity_timer.timeout.connect(self._tick_activity)
         self.activity_timer.start()
 
+    # -- compact window / mute -------------------------------------
+
+    def set_compact(self, compact: bool) -> None:
+        if compact == self._compact:
+            return
+        self._compact = compact
+        if compact:
+            self._normal_size = self.size()
+            self._normal_pos = self.pos()
+            self.stack.setCurrentWidget(self.compact_widget)
+            self.statusBar().hide()
+            self.setMinimumSize(420, 150)
+            self.resize(500, 195)
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+            self.show()
+        else:
+            self.stack.setCurrentWidget(self.full_widget)
+            self.statusBar().show()
+            self.setMinimumSize(900, 560)
+            if self._normal_size is not None:
+                self.resize(self._normal_size)
+            if self._normal_pos is not None:
+                self.move(self._normal_pos)
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, False)
+            self.show()
+
+    def toggle_mute(self) -> None:
+        if self.voice is None or not self.voice.running:
+            self._status("Start voice first.", error=True)
+            return
+        self.muted = not self.muted
+        self.voice.set_muted(self.muted)
+        self._update_mute_buttons()
+        self._set_voice_status("Microphone muted" if self.muted else "Listening")
+        self._status("Microphone muted" if self.muted else "Microphone live")
+
+    def _update_mute_buttons(self) -> None:
+        label = "Unmute" if self.muted else "Mute"
+        self.mute_btn.setText(label)
+        self.compact_mute.setText(label)
+        self.wave.set_muted(self.muted)
+
+    def _rebuild_compact_sessions(self) -> None:
+        combo = self.compact_combo
+        combo.blockSignals(True)
+        combo.clear()
+        for session in self.sessions:
+            combo.addItem(session.title, session.id)
+        index = combo.findData(self.active_id)
+        if index < 0 and combo.count():
+            index = 0
+        combo.setCurrentIndex(index)
+        combo.blockSignals(False)
+
+    def _sync_compact_selection(self) -> None:
+        combo = self.compact_combo
+        index = combo.findData(self.active_id)
+        if index >= 0 and combo.currentIndex() != index:
+            combo.blockSignals(True)
+            combo.setCurrentIndex(index)
+            combo.blockSignals(False)
+
+    def _on_compact_combo(self, index: int) -> None:
+        if index < 0:
+            return
+        session_id = self.compact_combo.itemData(index)
+        session = self._find_session(str(session_id)) if session_id else None
+        if session is not None and session.id != self.active_id:
+            self.select_session(session)
+
     # -- sessions ---------------------------------------------------
 
     def refresh_sessions(self) -> None:
@@ -208,10 +380,14 @@ class MainWindow(QMainWindow):
 
         active = self._find_session(self.active_id)
         if active is None and sessions:
-            self.select_session(sessions[0])
+            saved = str(self.settings.value("active_session_id", "") or "")
+            saved_session = self._find_session(saved) if saved else None
+            self.select_session(saved_session or sessions[0])
         elif active is not None:
             self._update_header(active)
+            self._sync_compact_selection()
 
+        self._rebuild_compact_sessions()
         self._status(f"OpenCode connected · {len(sessions)} sessions")
 
     def _find_session(self, session_id: str | None) -> Session | None:
@@ -265,8 +441,10 @@ class MainWindow(QMainWindow):
     def select_session(self, session: Session) -> None:
         self.active_id = session.id
         self.state.set(session)
+        self.settings.setValue("active_session_id", session.id)
         self._update_header(session)
         self._prime_active_messages()
+        self._sync_compact_selection()
         if self.voice is not None and self.voice.running:
             self.voice.set_instructions(build_instructions(session))
         self._status(f"Active session: {session.title}")
@@ -424,6 +602,10 @@ class MainWindow(QMainWindow):
             recv_rate=self.config.recv_rate,
             playback_buffer_ms=self.config.playback_buffer_ms,
         )
+        self.muted = False
+        self._update_mute_buttons()
+        self.voice.set_muted(False)
+        self._voice_retry_pending = False
         self._set_voice_state(True)
         self.voice_status.setText("Connecting…")
         self.voice.start()
@@ -433,6 +615,8 @@ class MainWindow(QMainWindow):
         if self.voice is not None:
             self.voice.stop()
             self.voice = None
+        self.muted = False
+        self._update_mute_buttons()
         self._set_voice_state(False)
         self.voice_status.setText("Voice stopped")
 
@@ -471,8 +655,22 @@ class MainWindow(QMainWindow):
             except queue.Empty:
                 return
             kind = event.get("type")
-            if kind == "status":
-                self._set_voice_status(str(event.get("text") or ""))
+            if kind in ("mic_level", "audio_level"):
+                self.wave.set_level(float(event.get("value") or 0.0))
+            elif kind == "status":
+                text = str(event.get("text") or "")
+                self._set_voice_status(text)
+                if text == "Listening":
+                    self._voice_retries = 0
+                    self._voice_retry_pending = False
+                elif text == "Voice stopped":
+                    self._set_voice_state(False)
+                    self.voice = None
+                    if self._voice_retry_pending and self._voice_retries < 5:
+                        self._voice_retries += 1
+                        self._voice_retry_pending = False
+                        self._set_voice_status("Retrying voice…")
+                        QTimer.singleShot(2500, self.start_voice)
             elif kind == "user":
                 self._append_voice("user", str(event.get("text") or ""))
                 self._set_voice_status("Thinking…")
@@ -498,8 +696,9 @@ class MainWindow(QMainWindow):
                 self._status(str(event.get("text") or ""), error=True)
             elif kind == "error":
                 message = str(event.get("text") or "Voice error")
-                self._append_voice("system", message)
                 self._set_voice_status(message, error=True)
+                if "session slots" in message.lower():
+                    self._voice_retry_pending = True
             else:
                 continue
 
@@ -555,6 +754,10 @@ class MainWindow(QMainWindow):
     def _set_voice_status(self, text: str, *, error: bool = False) -> None:
         self.voice_status.setText(text)
         self.voice_status.setStyleSheet("color: #f87171;" if error else "color: #9ca3af;")
+        self.compact_status.setText(text)
+        self.compact_status.setStyleSheet(
+            "color: #f87171;" if error else "color: #9ca3af;"
+        )
 
     # -- pending / announcements -----------------------------------
 
@@ -600,7 +803,9 @@ class MainWindow(QMainWindow):
                 text = text[:1800].rstrip() + "…"
             if self.voice is not None and self.voice.running:
                 self.voice.announce(
-                    f'Session "{pending.title}" finished. Its latest reply: "{text}"'
+                    f'Session "{pending.title}" finished. Its latest reply: "{text}" '
+                    "Give the gist in one or two conversational sentences. Do not read "
+                    "code, paths, IDs, URLs, or long quotes."
                 )
                 self._append_voice("system", f'Background task finished: {pending.title}')
                 self._set_voice_status("Announcing result…")
@@ -712,4 +917,7 @@ QPushButton:hover { border-color: #3b82f6; }
 QPushButton:disabled { color: #6b7280; background: #151515; }
 QStatusBar { color: #9ca3af; }
 QSplitter::handle { background: #1f1f1f; }
+#compactBox { background: #0b0b0b; border: 1px solid #333; border-radius: 10px; }
+QComboBox { background: #0b0b0b; border: 1px solid #333; border-radius: 7px; padding: 6px; color: #e5e7eb; }
+QComboBox QAbstractItemView { background: #0b0b0b; color: #e5e7eb; selection-background-color: #1d4ed8; }
 """
