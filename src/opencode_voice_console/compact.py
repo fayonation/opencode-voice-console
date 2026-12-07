@@ -51,7 +51,6 @@ class ParticleSphere(QWidget):
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.timer.timeout.connect(self.tick)
-        self.timer.start(16)
 
     # -- compatibility / control API -------------------------------
 
@@ -67,7 +66,27 @@ class ParticleSphere(QWidget):
         self.state = str(state).lower()
         if self.state not in ("listening", "speaking"):
             self.target = 0.0
+        self.clock.restart()
+        self._sync_timer()
         self.update()
+
+    def _sync_timer(self) -> None:
+        if not self.isVisible():
+            self.timer.stop()
+            return
+        interval = {
+            "ready": 80,
+            "connecting": 66,
+            "listening": 33,
+            "speaking": 20,
+            "thinking": 20,
+            "muted": 0,
+            "error": 0,
+        }.get(self.state, 80)
+        if interval <= 0:
+            self.timer.stop()
+        elif not self.timer.isActive() or self.timer.interval() != interval:
+            self.timer.start(interval)
 
     def set_muted(self, muted: bool) -> None:
         self.set_state("muted" if muted else "ready")
@@ -85,8 +104,7 @@ class ParticleSphere(QWidget):
 
     def showEvent(self, event: Any) -> None:  # noqa: N802
         self.clock.restart()
-        if not self.timer.isActive():
-            self.timer.start(16)
+        self._sync_timer()
         super().showEvent(event)
 
     def hideEvent(self, event: Any) -> None:  # noqa: N802
