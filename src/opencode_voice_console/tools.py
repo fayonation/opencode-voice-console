@@ -4,6 +4,7 @@ import time
 from typing import Any, Callable
 
 from .opencode import Message, OpenCodeClient, OpenCodeError, Session
+from .prompts import sanitize_for_speech
 from .state import SessionState
 
 ToolCallback = Callable[[Session], None]
@@ -55,9 +56,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "name": "send_message",
         "description": (
-            "Send a work request or question to the active (or named) OpenCode session. "
-            "This is how you make the real coding agent act. Use delivery 'queue' unless "
-            "the user explicitly says to interrupt current work."
+            "Send a work request to the active (or named) OpenCode session so the real "
+            "coding agent acts. Use delivery 'queue' unless the user explicitly says to "
+            "interrupt current work. If the user wants an ANSWER back right away, use "
+            "ask_session instead of send_message."
         ),
         "parameters": {
             "type": "object",
@@ -77,8 +79,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "name": "read_session",
         "description": (
-            "Read the latest user and assistant messages from a session. Use for status, "
-            "what the agent said, or to summarize a finished task."
+            "Read the latest user and assistant messages from a session's conversation. "
+            "Use this whenever the user asks what happened, what was said, what was "
+            "decided, or what the agent did. Start with the default; call it again with "
+            "a larger limit if the first read did not answer the question."
         ),
         "parameters": {
             "type": "object",
@@ -90,8 +94,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 20,
-                    "description": "How many recent messages to return. Default 8.",
+                    "maximum": 40,
+                    "description": (
+                        "How many recent messages to return. Default 12; go up to 40 "
+                        "for older history."
+                    ),
                 },
             },
             "additionalProperties": False,
@@ -99,8 +106,71 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "type": "function",
+        "name": "search_session",
+        "description": (
+            "Search a session's whole recent conversation for a keyword. Use this when "
+            "the user asks about something specific (a file, a download, an error, a "
+            "decision, a name) or when a read_session already failed to find it. This "
+            "reaches much older history than read_session."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "The keyword or phrase to look for, e.g. 'FDM', 'download'.",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "The session title, or a unique part of it.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 12,
+                    "description": "Maximum matching messages to return. Default 6.",
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "ask_session",
+        "description": (
+            "Ask the session's agent a short question and wait (up to 25 s) for its "
+            "reply. Use this when the user says 'ask the agent', or when the "
+            "conversation history does not answer their question. Returns the agent's "
+            "reply text."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "The question for the agent."},
+                "title": {
+                    "type": "string",
+                    "description": "The session title, or a unique part of it.",
+                },
+                "timeout_s": {
+                    "type": "number",
+                    "minimum": 5,
+                    "maximum": 25,
+                    "description": "Seconds to wait for the reply. Default 20.",
+                },
+            },
+            "required": ["text"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
         "name": "session_status",
-        "description": "Return whether a session is working or idle, plus its model and project.",
+        "description": (
+            "Return a session's METADATA ONLY: working or idle, its model and project. "
+            "This does NOT contain the conversation. If the user asks what happened or "
+            "what is being downloaded, use read_session or search_session instead."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -206,6 +276,10 @@ class ToolExecutor:
                 return self._send_message(arguments)
             if name == "read_session":
                 return self._read_session(arguments)
+            if name == "search_session":
+                return self._search_session(arguments)
+            if name == "ask_session":
+                return self._ask_session(arguments)
             if name == "session_status":
                 return self._session_status(arguments)
             if name == "wait_for_session":
@@ -311,23 +385,88 @@ class ToolExecutor:
 
     def _read_session(self, arguments: dict[str, Any]) -> dict[str, Any]:
         session = self._resolve(arguments)
-        limit = int(arguments.get("limit") or 8)
-        limit = max(1, min(limit, 20))
+        limit = int(arguments.get("limit") or 12)
+        limit = max(1, min(limit, 40))
         messages = self.client.recent_text_messages(session.id, limit=limit)
-        rows: list[dict[str, str]] = []
-        total = 0
-        for message in messages:
-            if message.role not in ("user", "assistant", "synthetic", "system"):
-                continue
-            text = _truncate(message.text, 1500)
-            total += len(text)
-            rows.append({"role": message.role, "text": text})
-            if total >= 5000:
-                break
-        return {
+        users = [m for m in messages if m.role == "user" and m.text]
+        replies = [m for m in messages if m.role == "assistant" and m.text]
+
+        def clean(text: str, size: int) -> str:
+            return sanitize_for_speech(_truncate(text, size * 3), limit=size)
+
+        digest = {
             "title": session.title,
             "status": "working" if session.busy else "idle",
-            "messages": rows,
+            "summary": {
+                "last_user_request": clean(users[-1].text, 220) if users else "",
+                "agent_last_reply": clean(replies[-1].text, 320) if replies else "",
+                "earlier_user_requests": [clean(u.text, 120) for u in users[-4:-1]],
+            },
+            "note": (
+                "Digest of the conversation. Summarize it in your own words; "
+                "never read messages verbatim. Use search_session for specific "
+                "details such as files, downloads or errors."
+            ),
+        }
+        return digest
+
+    def _search_session(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        session = self._resolve(arguments)
+        query = str(arguments.get("query") or "").strip()
+        if not query:
+            raise ValueError("query is required for search_session.")
+        limit = int(arguments.get("limit") or 6)
+        limit = max(1, min(limit, 12))
+        messages = self.client.search_messages(session.id, query, limit=limit)
+        rows = [
+            {
+                "role": message.role,
+                "text": sanitize_for_speech(_truncate(message.text, 600), limit=200),
+                "when": _iso_time(message.created),
+            }
+            for message in messages
+        ]
+        return {
+            "title": session.title,
+            "query": query,
+            "matches": rows,
+            "note": (
+                "No match in the recent 400 messages."
+                if not rows
+                else "Matches are oldest first."
+            ),
+        }
+
+    def _ask_session(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        session = self._resolve(arguments)
+        question = str(arguments.get("text") or "").strip()
+        if not question:
+            raise ValueError("text is required for ask_session.")
+        timeout_s = float(arguments.get("timeout_s") or 20)
+        timeout_s = max(5.0, min(timeout_s, 25.0))
+        sent_at = int(time.time() * 1000)
+        self.client.prompt(session.id, question, delivery="queue")
+        idle = self.client.wait_until_idle(session.id, timeout_s=timeout_s)
+        if idle and self.on_answered:
+            self.on_answered(session.id)
+        reply = self.client.latest_assistant_reply(session.id, after_ms=sent_at)
+        return {
+            "title": session.title,
+            "question": question,
+            "reply": (
+                sanitize_for_speech(_truncate(reply.text, 900), limit=500)
+                if reply
+                else ""
+            ),
+            "status": "idle" if idle else "working",
+            "note": (
+                "The agent replied."
+                if reply
+                else (
+                    "No reply yet; the agent is still working and the app will "
+                    "announce when it finishes."
+                )
+            ),
         }
 
     def _session_status(self, arguments: dict[str, Any]) -> dict[str, Any]:

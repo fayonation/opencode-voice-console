@@ -62,9 +62,18 @@ class HexMicWatcher(threading.Thread):
 
     def run(self) -> None:
         last: bool | None = None
+        candidate: bool | None = None
+        streak = 0
         while not self.stop_event.is_set():
             busy = self.probe()
-            if busy != last:
+            if busy == candidate:
+                streak += 1
+            else:
+                candidate = busy
+                streak = 1
+            # Require two consecutive matching probes so a single flapping
+            # status read cannot spam the conversation with handoff notices.
+            if streak >= 2 and busy != last:
                 self.events.put({"type": "hex_mic", "busy": busy})
                 last = busy
             self.stop_event.wait(self.interval)

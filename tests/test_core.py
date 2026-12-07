@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import queue
+import threading
 from pathlib import Path
 
 from opencode_voice_console.hex_mic import capture_is_active
 from opencode_voice_console.opencode import Message, OpenCodeClient, Session
-from opencode_voice_console.prompts import build_instructions, sanitize_for_speech
+from opencode_voice_console.prompts import (
+    build_instructions,
+    looks_like_leaked_reasoning,
+    sanitize_for_speech,
+)
 from opencode_voice_console.tools import TOOL_SCHEMAS, ToolExecutor
 from opencode_voice_console.ui import MainWindow
 from opencode_voice_console.voice import PlaybackBuffer, VoiceClient
@@ -108,6 +113,71 @@ def test_sessions_are_sorted_by_most_recently_opened() -> None:
     ]
     assert sessions[0].viewed == 8000
     assert MainWindow._last_opened_label(0) == "never opened here"
+
+
+def test_concierge_tools_include_search_and_ask() -> None:
+    names = {tool["name"] for tool in TOOL_SCHEMAS}
+    assert {"search_session", "ask_session", "read_session"} <= names
+    read = next(tool for tool in TOOL_SCHEMAS if tool["name"] == "read_session")
+    assert read["parameters"]["properties"]["limit"]["maximum"] == 40
+    status = next(tool for tool in TOOL_SCHEMAS if tool["name"] == "session_status")
+    assert "metadata only" in status["description"].lower()
+
+
+def test_prompt_bans_narrated_reasoning_and_dead_ends() -> None:
+    session = Session(
+        id="ses_test",
+        title="Demo",
+        directory="/tmp/demo",
+        model="m",
+        provider="p",
+        busy=False,
+        updated=0,
+        raw={},
+    )
+    text = build_instructions(session)
+    assert "NEVER write reasoning" in text
+    assert "Thus final answer" in text  # named as a forbidden pattern
+    assert "let me check" in text.lower()  # promise rule
+    assert "search_session" in text and "ask_session" in text  # escalation ladder
+    assert "never address the user as loki" in text.lower()
+    assert "the tool result shows" in text.lower()  # named as forbidden phrasing
+
+
+def test_hex_watcher_debounces_flapping_status() -> None:
+    from opencode_voice_console.hex_mic import HexMicWatcher
+
+    events: "queue.Queue[dict[str, object]]" = queue.Queue()
+    stop = threading.Event()
+
+    class FlappyWatcher(HexMicWatcher):
+        values = [True, False, True, True, True, False, False]
+
+        def probe(self) -> bool:  # type: ignore[override]
+            if not FlappyWatcher.values:
+                stop.set()
+                return False
+            return FlappyWatcher.values.pop(0)
+
+    watcher = FlappyWatcher(events, stop, interval=0.01)
+    watcher.run()
+    drained = []
+    while not events.empty():
+        drained.append(events.get_nowait())
+    assert [e["busy"] for e in drained] == [True, False]
+
+
+def test_leak_detector_and_captions() -> None:
+    assert looks_like_leaked_reasoning(
+        "I found the history. I need to respond appropriately. Thus final answer: yes."
+    )
+    assert not looks_like_leaked_reasoning(
+        "Two FDM downloads are running, about half done."
+    )
+    cleaned = sanitize_for_speech(
+        "The latest message was 'How is it going?' at /home/fay/Downloads/x.bin"
+    )
+    assert "/home/fay" not in cleaned
 
 
 def test_playback_level_is_sampled_from_output_audio() -> None:

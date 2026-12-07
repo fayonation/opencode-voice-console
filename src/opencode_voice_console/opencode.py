@@ -200,6 +200,37 @@ class OpenCodeClient:
                 messages.append(message)
         return messages
 
+    def search_messages(
+        self,
+        session_id: str,
+        query: str,
+        *,
+        limit: int = 6,
+        scan: int = 200,
+    ) -> list[Message]:
+        """Text-bearing messages whose text contains the query (case-insensitive).
+
+        Scans a wider window than ``recent_text_messages`` so older turns —
+        for example a download that was started an hour ago — are found.
+        """
+        needle = query.strip().lower()
+        if not needle:
+            return []
+        found: list[Message] = []
+        for message_type in ("user", "assistant"):
+            for message in self.messages(
+                session_id,
+                limit=scan,
+                message_type=message_type,
+            ):
+                if needle not in message.text.lower():
+                    continue
+                if any(existing.id == message.id for existing in found):
+                    continue
+                found.append(message)
+        found.sort(key=lambda message: message.created)
+        return found[-max(1, limit) :]
+
     def recent_text_messages(
         self,
         session_id: str,

@@ -40,7 +40,11 @@ from .compact import CARD_HEIGHT, CARD_WIDTH, LokiCard, ParticleSphere, SessionC
 from .config import Config
 from .hex_mic import HexMicWatcher
 from .opencode import Message, OpenCodeClient, OpenCodeError, Session
-from .prompts import build_instructions, sanitize_for_speech
+from .prompts import (
+    build_instructions,
+    looks_like_leaked_reasoning,
+    sanitize_for_speech,
+)
 from .state import SessionState
 from .tools import ToolExecutor
 from .voice import VoiceClient
@@ -90,6 +94,7 @@ class MainWindow(QMainWindow):
         self._compact_combo_signature: tuple[Any, ...] = ()
         self._session_signature: tuple[Any, ...] | None = None
         self._assistant_live = False
+        self._leak_retried = False
         self._last_assistant: dict[str, Message] = {}
         self._voice_retries = 0
         self._voice_retry_pending = False
@@ -759,9 +764,15 @@ class MainWindow(QMainWindow):
         running = self.voice is not None and self.voice.running
         if busy and running and self.voice is not None:
             self.voice.cancel_response()
-            self._append_voice(
-                "system", "Hex has the microphone; Loki paused."
+            already = any(
+                entry.get("role") == "system"
+                and entry.get("text") == "Hex has the microphone; Loki paused."
+                for entry in self.voice_history[-4:]
             )
+            if not already:
+                self._append_voice(
+                    "system", "Hex has the microphone; Loki paused."
+                )
         self._apply_mute_state()
         if busy:
             self._status("Hex has the microphone; Loki paused.")
@@ -1621,6 +1632,7 @@ class MainWindow(QMainWindow):
                 else:
                     self._set_voice_status("Thinking…")
             elif kind == "assistant_start":
+                self._leak_retried = False
                 if self.hex_mic_busy:
                     if self.voice is not None:
                         self.voice.cancel_response()
@@ -1631,10 +1643,27 @@ class MainWindow(QMainWindow):
                     self._append_voice("assistant", "")
                     self._set_voice_status("Speaking…")
             elif kind == "assistant_delta":
+                text = str(event.get("text") or "")
+                if (
+                    not self._leak_retried
+                    and self.voice is not None
+                    and self.voice.running
+                    and looks_like_leaked_reasoning(text)
+                ):
+                    # The brain is writing its private reasoning aloud. Cut it
+                    # off once and ask for the finished answer only.
+                    self._leak_retried = True
+                    self.voice.cancel_response()
+                    self.voice.send_text(
+                        "Give only your final spoken answer to my last "
+                        "message. No reasoning, no notes."
+                    )
+                    self._status("Loki cut off mid-thought; asking again.")
+                    continue
                 if self.hex_mic_busy:
                     self._set_voice_status("Hex has the microphone")
                 else:
-                    self._update_last_assistant(str(event.get("text") or ""))
+                    self._update_last_assistant(text)
                     self._set_voice_status("Speaking…")
             elif kind == "assistant":
                 if not self.hex_mic_busy:
@@ -1734,6 +1763,9 @@ class MainWindow(QMainWindow):
         self._render_voice()
 
     def _update_last_assistant(self, text: str) -> None:
+        # Captions are screen text, but they must not show leaked reasoning
+        # or raw screen-only material either.
+        text = sanitize_for_speech(text)
         if self.voice_history and self.voice_history[-1]["role"] == "assistant":
             self.voice_history[-1]["text"] = text
         else:
