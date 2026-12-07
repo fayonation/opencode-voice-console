@@ -10,7 +10,7 @@ cat > "$ENTRY" <<EOF
 Type=Application
 Name=OpenCode Voice Console
 Comment=Local voice console for OpenCode sessions
-Exec=/usr/bin/systemctl --user start opencode-voice-console.service
+Exec=$REPO/scripts/show.sh
 Path=$REPO
 Icon=audio-input-microphone
 Terminal=false

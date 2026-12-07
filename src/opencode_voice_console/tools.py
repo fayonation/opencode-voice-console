@@ -9,6 +9,7 @@ from .state import SessionState
 ToolCallback = Callable[[Session], None]
 SentCallback = Callable[[Session, int, str], None]
 AnsweredCallback = Callable[[str], None]
+AppControlCallback = Callable[[str, bool], None]
 
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -36,14 +37,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "name": "select_session",
         "description": (
-            "Switch the active OpenCode session. Use the session id when known, otherwise "
-            "a unique part of its title. The UI and the voice context switch with it."
+            "Switch the active OpenCode session. Use the session title, or a unique part "
+            "of it. The UI and the voice context switch with it."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "session_id": {"type": "string"},
-                "title": {"type": "string"},
+                "title": {
+                    "type": "string",
+                    "description": "The session title, or a unique part of it.",
+                },
             },
             "additionalProperties": False,
         },
@@ -60,8 +63,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "text": {"type": "string", "description": "The instruction for the session."},
-                "session_id": {"type": "string"},
-                "title": {"type": "string"},
+                "title": {
+                    "type": "string",
+                    "description": "The session title, or a unique part of it.",
+                },
                 "delivery": {"type": "string", "enum": ["queue", "steer"]},
             },
             "required": ["text"],
@@ -78,8 +83,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "parameters": {
             "type": "object",
             "properties": {
-                "session_id": {"type": "string"},
-                "title": {"type": "string"},
+                "title": {
+                    "type": "string",
+                    "description": "The session title, or a unique part of it.",
+                },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
@@ -97,8 +104,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "parameters": {
             "type": "object",
             "properties": {
-                "session_id": {"type": "string"},
-                "title": {"type": "string"},
+                "title": {
+                    "type": "string",
+                    "description": "The session title, or a unique part of it.",
+                },
             },
             "additionalProperties": False,
         },
@@ -114,8 +123,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "parameters": {
             "type": "object",
             "properties": {
-                "session_id": {"type": "string"},
-                "title": {"type": "string"},
+                "title": {
+                    "type": "string",
+                    "description": "The session title, or a unique part of it.",
+                },
                 "timeout_s": {
                     "type": "number",
                     "minimum": 1,
@@ -133,9 +144,32 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "parameters": {
             "type": "object",
             "properties": {
-                "session_id": {"type": "string"},
-                "title": {"type": "string"},
+                "title": {
+                    "type": "string",
+                    "description": "The session title, or a unique part of it.",
+                },
             },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "set_microphone",
+        "description": (
+            "Mute or unmute the console microphone immediately. Use this the moment the "
+            "user says mute, mute yourself, be quiet, hush, shut up, or stop listening. "
+            "Use muted false when the user says unmute or start listening. This is an app "
+            "control, not a session change; do not ask for confirmation."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "muted": {
+                    "type": "boolean",
+                    "description": "true mutes the microphone, false unmutes it.",
+                }
+            },
+            "required": ["muted"],
             "additionalProperties": False,
         },
     },
@@ -153,12 +187,14 @@ class ToolExecutor:
         on_select: ToolCallback | None = None,
         on_sent: SentCallback | None = None,
         on_answered: AnsweredCallback | None = None,
+        on_app_control: AppControlCallback | None = None,
     ) -> None:
         self.client = client
         self.state = state
         self.on_select = on_select
         self.on_sent = on_sent
         self.on_answered = on_answered
+        self.on_app_control = on_app_control
 
     def execute(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -176,6 +212,8 @@ class ToolExecutor:
                 return self._wait_for_session(arguments)
             if name == "interrupt_session":
                 return self._interrupt_session(arguments)
+            if name == "set_microphone":
+                return self._set_microphone(arguments)
             return {"error": f"Unknown tool: {name}"}
         except (OpenCodeError, ValueError) as exc:
             return {"error": str(exc)}
@@ -217,10 +255,9 @@ class ToolExecutor:
         sessions = self.client.list_sessions(limit=60)
         active = self.state.snapshot()
         return {
-            "active_session_id": active.id if active else None,
+            "active_session": active.title if active else None,
             "sessions": [
                 {
-                    "id": session.id,
                     "title": session.title,
                     "project": session.project_name,
                     "model": session.model_label,
@@ -239,7 +276,6 @@ class ToolExecutor:
             self.on_select(session)
         return {
             "selected": True,
-            "id": session.id,
             "title": session.title,
             "project": session.project_name,
             "model": session.model_label,
@@ -262,11 +298,9 @@ class ToolExecutor:
             self.on_sent(session, sent_ms, prompt_id)
         return {
             "sent": True,
-            "session_id": session.id,
             "title": session.title,
             "delivery": delivery,
             "was_busy": was_busy,
-            "prompt_id": prompt_id,
             "note": (
                 "Queued behind the session's current work."
                 if was_busy and delivery == "queue"
@@ -290,7 +324,6 @@ class ToolExecutor:
             if total >= 5000:
                 break
         return {
-            "session_id": session.id,
             "title": session.title,
             "status": "working" if session.busy else "idle",
             "messages": rows,
@@ -299,7 +332,6 @@ class ToolExecutor:
     def _session_status(self, arguments: dict[str, Any]) -> dict[str, Any]:
         session = self._resolve(arguments)
         return {
-            "session_id": session.id,
             "title": session.title,
             "project": session.project_name,
             "model": session.model_label,
@@ -315,7 +347,6 @@ class ToolExecutor:
         if idle and self.on_answered:
             self.on_answered(session.id)
         return {
-            "session_id": session.id,
             "title": session.title,
             "status": "idle" if idle else "working",
             "waited_s": timeout_s,
@@ -331,8 +362,18 @@ class ToolExecutor:
         self.client.interrupt(session.id)
         return {
             "interrupted": True,
-            "session_id": session.id,
             "title": session.title,
+        }
+
+    def _set_microphone(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        if "muted" not in arguments:
+            raise ValueError("set_microphone needs a muted boolean")
+        muted = bool(arguments.get("muted"))
+        if self.on_app_control:
+            self.on_app_control("muted", muted)
+        return {
+            "muted": muted,
+            "note": "Microphone muted." if muted else "Microphone live.",
         }
 
 

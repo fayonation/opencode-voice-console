@@ -1,0 +1,341 @@
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from PySide6.QtCore import QElapsedTimer, QRectF, Qt, QTimer, Slot
+from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import QPushButton, QSizePolicy, QWidget
+
+CARD_WIDTH = 300
+CARD_HEIGHT = 420
+
+
+class ParticleSphere(QWidget):
+    """The dotted globe from the Loki handoff.
+
+    Call ``set_activity`` with a normalised 0..1 envelope from the microphone or
+    the outgoing speech stream. The widget only reads it on the GUI thread.
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setMinimumSize(180, 180)
+        self.setMaximumSize(180, 180)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.state = "ready"
+        self.target = 0.0
+        self.level = 0.0
+        self.angle = 0.0
+        self.time = 0.0
+        self.dark = True
+        self._points: list[tuple[float, float, float, float, float]] = []
+        for row in range(9):
+            lat = -1.42 + row * 2.84 / 8
+            count = max(3, round(16 * math.cos(lat)))
+            for column in range(count):
+                lon = 2 * math.pi * column / count
+                self._points.append(
+                    (
+                        math.cos(lat) * math.sin(lon),
+                        math.sin(lat),
+                        math.cos(lat) * math.cos(lon),
+                        lat,
+                        lon,
+                    )
+                )
+        self.clock = QElapsedTimer()
+        self.clock.start()
+        self.timer = QTimer(self)
+        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(16)
+
+    # -- compatibility / control API -------------------------------
+
+    @Slot(float)
+    def set_activity(self, value: float) -> None:
+        self.target = max(0.0, min(1.0, float(value)))
+
+    def set_level(self, value: float) -> None:
+        self.set_activity(value)
+
+    @Slot(str)
+    def set_state(self, state: str) -> None:
+        self.state = str(state).lower()
+        if self.state not in ("listening", "speaking"):
+            self.target = 0.0
+        self.update()
+
+    def set_muted(self, muted: bool) -> None:
+        self.set_state("muted" if muted else "ready")
+
+    def set_active(self, active: bool) -> None:
+        if active:
+            if self.state in ("ready", "muted", "error"):
+                self.set_state("listening")
+        elif self.state not in ("muted", "error"):
+            self.set_state("ready")
+
+    def set_dark(self, dark: bool) -> None:
+        self.dark = bool(dark)
+        self.update()
+
+    def showEvent(self, event: Any) -> None:  # noqa: N802
+        self.clock.restart()
+        if not self.timer.isActive():
+            self.timer.start(16)
+        super().showEvent(event)
+
+    def hideEvent(self, event: Any) -> None:  # noqa: N802
+        self.timer.stop()
+        super().hideEvent(event)
+
+    # -- animation -------------------------------------------------
+
+    def tick(self) -> None:
+        if not self.isVisible():
+            return
+        dt = min(0.05, self.clock.restart() / 1000)
+        if self.state in ("muted", "error"):
+            return
+        self.time += dt
+        speed = {
+            "ready": 7,
+            "listening": 10,
+            "speaking": 16,
+            "thinking": 40,
+            "connecting": 7,
+        }.get(self.state, 7)
+        self.angle = (self.angle + math.radians(speed) * dt) % math.tau
+        target = self.target if self.state in ("listening", "speaking") else 0.0
+        tau = 0.045 if target > self.level else 0.18
+        self.level += (target - self.level) * (1 - math.exp(-dt / tau))
+        self.update()
+
+    def paintEvent(self, _event: Any) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.translate(self.width() / 2, self.height() / 2)
+        scale = min(self.width(), self.height()) / 180
+        painter.scale(scale, scale)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#f5f5f5") if self.dark else QColor("#000000"))
+        cosine, sine = math.cos(self.angle), math.sin(self.angle)
+        activity = self.level if self.state in ("speaking", "listening") else 0.0
+        for x, y, z, lat, lon in self._points:
+            xx, zz = x * cosine + z * sine, z * cosine - x * sine
+            if zz <= 0:
+                continue
+            wave = (
+                0.14 * activity
+                if self.state == "speaking"
+                else 0.05 * activity
+                if self.state == "listening"
+                else 0.025
+                if self.state == "thinking"
+                else 0.0
+            )
+            radius = 66 * (
+                1
+                + 0.012 * math.sin(self.time * math.tau / 4)
+                + 0.04 * activity
+                + wave * math.sin(lat * 8 + self.time * 9 + lon * 2)
+            )
+            dot = (1 + 6.5 * zz) * (1 + 0.25 * activity)
+            radial = dot * (0.35 + 0.65 * zz)
+            painter.save()
+            painter.translate(radius * xx, radius * y)
+            painter.rotate(math.degrees(math.atan2(y, xx)))
+            painter.drawEllipse(QRectF(-radial, -dot, 2 * radial, 2 * dot))
+            painter.restore()
+        painter.end()
+
+
+class StatusPill(QPushButton):
+    """The outlined status control. When idle it offers 'Wake up' on hover."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._idle = True
+        self._base = "○ Voice off"
+        self.setText(self._base)
+
+    def set_pill(self, text: str, *, idle: bool) -> None:
+        self._base = text
+        self._idle = idle
+        self.setText("Wake up" if idle and self.underMouse() else text)
+
+    def enterEvent(self, event: Any) -> None:  # noqa: N802
+        if self._idle:
+            self.setText("Wake up")
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: Any) -> None:  # noqa: N802
+        if self._idle:
+            self.setText(self._base)
+        super().leaveEvent(event)
+
+
+class LokiCard(QWidget):
+    """300x420 playing-card surface with transparent rounded corners."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("lokiCard")
+        self.setFixedSize(CARD_WIDTH, CARD_HEIGHT)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAutoFillBackground(False)
+        self.setStyleSheet("background: transparent;")
+        self._dark = True
+
+    def set_dark(self, dark: bool) -> None:
+        self._dark = bool(dark)
+        self.update()
+
+    # -- painting --------------------------------------------------
+
+    def paintEvent(self, _event: Any) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        ink = QColor("#f5f5f5") if self._dark else QColor("#111111")
+        card = QColor("#050505") if self._dark else QColor("#ffffff")
+
+        body = QPainterPath()
+        body.addRoundedRect(QRectF(0, 0, CARD_WIDTH, CARD_HEIGHT), 20, 20)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(card)
+        painter.drawPath(body)
+
+        self._draw_border(painter, ink)
+        self._draw_divider(painter, ink)
+        self._draw_star(painter, 37, 63, 10, ink)
+        self._draw_star(painter, 272, 377, 6, ink)
+        self._draw_star(painter, 68, 232, 10, ink)
+        self._draw_star(painter, 232, 232, 10, ink)
+        self._draw_jester(painter, 8, 8, 38, 28, ink, rotate=False)
+        self._draw_jester(painter, 252, 385, 38, 28, ink, rotate=True)
+        painter.end()
+
+    @staticmethod
+    def _fading_line(
+        painter: QPainter,
+        start: tuple[float, float],
+        end: tuple[float, float],
+        ink: QColor,
+        *,
+        solid_at_start: bool,
+    ) -> None:
+        gradient = QLinearGradient(start[0], start[1], end[0], end[1])
+        solid = QColor(ink)
+        clear = QColor(ink)
+        clear.setAlpha(0)
+        if solid_at_start:
+            gradient.setColorAt(0.0, solid)
+            gradient.setColorAt(0.35, solid)
+            gradient.setColorAt(1.0, clear)
+        else:
+            gradient.setColorAt(0.0, clear)
+            gradient.setColorAt(0.65, solid)
+            gradient.setColorAt(1.0, solid)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(gradient, 1.1))
+        painter.drawLine(
+            int(round(start[0])),
+            int(round(start[1])),
+            int(round(end[0])),
+            int(round(end[1])),
+        )
+
+    def _draw_border(self, painter: QPainter, ink: QColor) -> None:
+        # Top-right long bracket: horizontal, concave corner, vertical.
+        self._fading_line(painter, (215, 11), (276, 11), ink, solid_at_start=False)
+        path = QPainterPath()
+        path.moveTo(276, 11)
+        path.quadTo(276, 25, 289, 25)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(ink, 1.1))
+        painter.drawPath(path)
+        self._fading_line(painter, (289, 25), (289, 120), ink, solid_at_start=True)
+
+        # Top-left short strokes.
+        self._fading_line(painter, (81, 11), (51, 11), ink, solid_at_start=True)
+        self._fading_line(painter, (10, 60), (10, 120), ink, solid_at_start=True)
+
+        # Bottom-left long bracket.
+        self._fading_line(painter, (11, 395), (11, 305), ink, solid_at_start=True)
+        path = QPainterPath()
+        path.moveTo(11, 395)
+        path.quadTo(24, 395, 24, 409)
+        painter.setPen(QPen(ink, 1.1))
+        painter.drawPath(path)
+        self._fading_line(painter, (24, 409), (83, 409), ink, solid_at_start=True)
+
+        # Bottom-right short strokes, mirroring the top-left pair.
+        self._fading_line(painter, (289, 395), (289, 305), ink, solid_at_start=True)
+        path = QPainterPath()
+        path.moveTo(289, 395)
+        path.quadTo(289, 409, 276, 409)
+        painter.setPen(QPen(ink, 1.1))
+        painter.drawPath(path)
+        self._fading_line(painter, (276, 409), (217, 409), ink, solid_at_start=True)
+
+    def _draw_divider(self, painter: QPainter, ink: QColor) -> None:
+        self._fading_line(painter, (103, 266), (141, 266), ink, solid_at_start=False)
+        self._fading_line(painter, (159, 266), (197, 266), ink, solid_at_start=True)
+        self._draw_star(painter, 150, 266, 7, ink)
+
+    @staticmethod
+    def _draw_star(
+        painter: QPainter, cx: float, cy: float, radius: float, ink: QColor
+    ) -> None:
+        path = QPainterPath()
+        path.moveTo(cx, cy - radius)
+        path.quadTo(cx + radius * 0.15, cy - radius * 0.15, cx + radius, cy)
+        path.quadTo(cx + radius * 0.15, cy + radius * 0.15, cx, cy + radius)
+        path.quadTo(cx - radius * 0.15, cy + radius * 0.15, cx - radius, cy)
+        path.quadTo(cx - radius * 0.15, cy - radius * 0.15, cx, cy - radius)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(ink)
+        painter.drawPath(path)
+
+    @staticmethod
+    def _draw_jester(
+        painter: QPainter,
+        x: float,
+        y: float,
+        width: float,
+        height: float,
+        ink: QColor,
+        *,
+        rotate: bool,
+    ) -> None:
+        painter.save()
+        if rotate:
+            painter.translate(x + width, y + height)
+            painter.scale(-1, -1)
+        else:
+            painter.translate(x, y)
+        painter.scale(width / 40.0, height / 30.0)
+        path = QPainterPath()
+        path.moveTo(9, 24)
+        path.quadTo(7, 13, 3, 20)
+        path.quadTo(0, 6, 12, 10)
+        path.lineTo(17, 15)
+        path.quadTo(17, -3, 29, 3)
+        path.quadTo(23, 5, 25, 15)
+        path.quadTo(36, 5, 38, 20)
+        path.quadTo(31, 13, 29, 24)
+        path.closeSubpath()
+        path.addRect(10, 26, 18, 3)
+        for cx, cy, radius in ((3, 21, 2), (29, 3, 2), (38, 21, 2)):
+            path.addEllipse(QRectF(cx - radius, cy - radius, radius * 2, radius * 2))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(ink)
+        painter.drawPath(path)
+        painter.restore()

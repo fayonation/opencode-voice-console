@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from opencode_voice_console.opencode import Message, Session
-from opencode_voice_console.prompts import sanitize_for_speech
+from opencode_voice_console.prompts import build_instructions, sanitize_for_speech
+from opencode_voice_console.tools import TOOL_SCHEMAS, ToolExecutor
+from opencode_voice_console.ui import MainWindow
 from opencode_voice_console.voice import PlaybackBuffer
 
 
@@ -88,3 +90,93 @@ def test_sanitize_for_speech_hides_screen_only_material() -> None:
     assert "deadbeef" not in cleaned
     assert "https://" not in cleaned
     assert "Done." in cleaned
+
+
+def test_sanitize_for_speech_hides_session_ids() -> None:
+    cleaned = sanitize_for_speech(
+        "It is session ses_2f9c1a7b4d and message msg_9c2e71ab."
+    )
+    assert "ses_" not in cleaned
+    assert "msg_" not in cleaned
+    assert "identifier" in cleaned
+
+
+def test_mute_command_detection() -> None:
+    assert MainWindow._looks_like_mute_command("Mute.")
+    assert MainWindow._looks_like_mute_command("Loki, be quiet please")
+    assert MainWindow._looks_like_mute_command("hey loki stop listening")
+    assert not MainWindow._looks_like_mute_command("Don't mute, keep listening")
+    assert not MainWindow._looks_like_mute_command("mute the music")
+    assert not MainWindow._looks_like_mute_command("what is the session name")
+
+
+def test_set_microphone_tool_calls_app_control() -> None:
+    calls: list[tuple[str, bool]] = []
+    executor = ToolExecutor(
+        None,  # type: ignore[arg-type]
+        None,  # type: ignore[arg-type]
+        on_app_control=lambda action, value: calls.append((action, value)),
+    )
+    result = executor.execute("set_microphone", {"muted": True})
+    assert result["muted"] is True
+    assert calls == [("muted", True)]
+    assert any(tool["name"] == "set_microphone" for tool in TOOL_SCHEMAS)
+
+
+def test_compact_status_states() -> None:
+    assert MainWindow._compact_status_text("Voice off") == "○ Voice off"
+    assert MainWindow._compact_status_text("Listening") == "● Listening..."
+    assert MainWindow._compact_status_text("Hearing you…") == "● Hearing you..."
+    assert MainWindow._compact_status_text("Microphone muted") == "○ Muted"
+    assert MainWindow._compact_status_text("Waking up…") == "○ Waking up..."
+
+
+def test_instructions_do_not_inject_session_ids_or_paths() -> None:
+    session = Session(
+        id="ses_2f9c1a7b4d",
+        title="3D spider game in HTML",
+        directory="/home/fay/opencode-workspaces/General",
+        model="liquid-fusion-2b-pool3",
+        provider="bifrost-local",
+        busy=False,
+        updated=0,
+        raw={},
+    )
+    text = build_instructions(session)
+    assert "3D spider game in HTML" in text
+    assert "ses_" not in text
+    assert "/home/fay" not in text
+    assert "session S-E-S" in text  # only the explicit negative example
+
+
+def test_list_sessions_tool_hides_ids() -> None:
+    session = Session(
+        id="ses_2f9c1a7b4d",
+        title="3D spider game in HTML",
+        directory="/home/fay/opencode-workspaces/General",
+        model="liquid-fusion-2b-pool3",
+        provider="bifrost-local",
+        busy=False,
+        updated=0,
+        raw={},
+    )
+
+    class FakeClient:
+        def list_sessions(self, limit: int = 60) -> list[Session]:
+            return [session]
+
+    class FakeState:
+        def snapshot(self) -> Session:
+            return session
+
+    executor = ToolExecutor(FakeClient(), FakeState())  # type: ignore[arg-type]
+    result = executor.execute("list_sessions", {})
+    assert result["sessions"][0]["title"] == "3D spider game in HTML"
+    assert "id" not in result["sessions"][0]
+    assert "ses_" not in str(result)
+
+
+def test_voice_tool_schemas_do_not_expose_session_ids() -> None:
+    for tool in TOOL_SCHEMAS:
+        properties = tool.get("parameters", {}).get("properties", {})
+        assert "session_id" not in properties, tool["name"]

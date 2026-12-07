@@ -46,7 +46,7 @@ Environment=DBUS_SESSION_BUS_ADDRESS=$DBUS
 Environment=PYTHONUNBUFFERED=1
 $EXTRA
 WorkingDirectory=$REPO
-ExecStart=$PY -m opencode_voice_console --voice
+ExecStart=$PY -m opencode_voice_console --compact
 Restart=on-failure
 RestartSec=3
 

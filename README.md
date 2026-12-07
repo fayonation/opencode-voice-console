@@ -55,6 +55,15 @@ python3.12 -m venv .venv
 ./scripts/run.sh
 ```
 
+The app starts as the compact Loki card. Click the status pill (or the mic) to
+wake voice. Expand with the arrow button.
+
+Start expanded:
+
+```bash
+./scripts/run.sh --full
+```
+
 Start listening immediately:
 
 ```bash
@@ -63,14 +72,14 @@ Start listening immediately:
 
 or set `OPENCODE_VOICE_AUTOSTART=1`.
 
-Compact mode:
+Compact mode is the default; `--compact` is still accepted:
 
 ```bash
 ./scripts/run.sh --compact
 ```
 
-or click **Compact** in the window. It becomes a small always-on-top box with a
-session selector, waveform, mute, and expand.
+The card follows the desktop theme (KDE `kdeglobals` first, then the platform
+palette). The sun/moon button flips light and dark and remembers the choice.
 
 Install a user service and desktop launcher:
 
@@ -79,7 +88,9 @@ Install a user service and desktop launcher:
 ./scripts/install-desktop.sh
 ```
 
-The service runs with voice on. The desktop entry starts the service. Stop it
+The service starts compact with voice off. Click the status pill or mic to wake
+it. The desktop entry raises the existing window through a local single-instance
+socket, so clicking it does not start a second voice client. Stop the service
 with `systemctl --user stop opencode-voice-console.service`.
 
 The app reads the OpenCode service password from
@@ -124,10 +135,32 @@ The fast voice model is a **concierge**, not the coder. It has tools:
 - `session_status`
 - `wait_for_session`
 - `interrupt_session`
+- `set_microphone` (mute/unmute the app immediately)
 
 For a long task it sends the work, says a short filler, and returns control.
 The app watches the selected session and announces the result when it becomes
 idle. For a quick status question it reads the session and summarizes.
+
+Tool results deliberately omit session/message IDs: the voice model addresses
+sessions by title, so it has nothing long to read aloud.
+
+Saying "mute", "be quiet", "hush", or "stop listening" mutes the microphone
+without a confirmation round-trip. The same intent is also intercepted from the
+transcript, so the app mutes even if the small voice model misses the tool call.
+Unmute by clicking the mic/status pill, since a muted microphone cannot hear you.
+
+## Design assets
+
+The compact card follows the supplied Loki handoff:
+
+- 300×420 logical pixels, 20px rounded card, transparent exterior corners
+- Pirata One (name), Inter (controls), Space Mono (status)
+- particle-sphere widget with mic/TTS activity, muted and error states
+- filled mic, outlined session/expand/theme/power controls
+
+The fonts are bundled under `src/opencode_voice_console/assets/fonts` with their
+OFL licenses. Icons are bundled under `assets/icons`; the simple shell follows
+the handoff/Lucide style. Nothing is downloaded at runtime.
 
 ## MVP scope
 
@@ -137,8 +170,10 @@ idle. For a quick status question it reads the session and summarizes.
 - [x] Send work to the selected session
 - [x] Announce completed work
 - [x] Voice-only controls (no extra text inputs)
-- [x] Mute button
-- [x] Compact Loki card with orb, theme toggle, start/mute, session selector, expand
+- [x] Mute button and voice-command mute
+- [x] Compact Loki card with particle sphere, theme toggle, wake pill, session selector, expand
+- [x] Frameless rounded card with transparent corners and compositor drag
+- [x] Starts compact by default; desktop launcher raises the live instance
 - [x] Desktop launcher and systemd user service
 - [x] Conversational speech style (no code/paths/IDs read aloud)
 - [x] Liquid Fusion voice-model preflight (start or add alongside)
@@ -170,3 +205,7 @@ idle. For a quick status question it reads the session and summarizes.
 ## License
 
 MIT. See `LICENSE`.
+
+The speech-style skill is adapted from the "soul" prompt in
+[fluxions-ai/vui](https://github.com/fluxions-ai/vui), Apache-2.0. Bundled fonts
+are under the SIL Open Font License; see the `OFL-*.txt` files next to them.
