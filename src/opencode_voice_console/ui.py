@@ -10,7 +10,6 @@ from typing import Any
 from PySide6.QtCore import QRectF, QSettings, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
-    QApplication,
     QComboBox,
     QGroupBox,
     QHBoxLayout,
@@ -30,7 +29,7 @@ from PySide6.QtWidgets import (
 
 from .config import Config
 from .opencode import Message, OpenCodeClient, OpenCodeError, Session
-from .prompts import build_instructions
+from .prompts import build_instructions, sanitize_for_speech
 from .state import SessionState
 from .tools import ToolExecutor
 from .voice import VoiceClient
@@ -107,6 +106,7 @@ class MainWindow(QMainWindow):
         self.pending: dict[str, PendingSend] = {}
         self.voice_history: list[dict[str, str]] = []
         self._list_signature: tuple[Any, ...] = ()
+        self._session_signature: tuple[Any, ...] | None = None
         self._assistant_live = False
         self._last_assistant: dict[str, Message] = {}
         self._voice_retries = 0
@@ -206,26 +206,6 @@ class MainWindow(QMainWindow):
         controls.addWidget(self.compact_btn)
         controls.addWidget(self.voice_status, 1)
         right_layout.addLayout(controls)
-
-        voice_row = QHBoxLayout()
-        self.voice_input = QLineEdit()
-        self.voice_input.setPlaceholderText("Ask by text (voice fallback)…")
-        self.voice_input.returnPressed.connect(self.send_voice_text)
-        voice_send = QPushButton("Send to voice")
-        voice_send.clicked.connect(self.send_voice_text)
-        voice_row.addWidget(self.voice_input, 1)
-        voice_row.addWidget(voice_send)
-        right_layout.addLayout(voice_row)
-
-        direct_row = QHBoxLayout()
-        self.direct_input = QLineEdit()
-        self.direct_input.setPlaceholderText("Message the selected session directly…")
-        self.direct_input.returnPressed.connect(self.send_direct)
-        direct_send = QPushButton("Send to session")
-        direct_send.clicked.connect(self.send_direct)
-        direct_row.addWidget(self.direct_input, 1)
-        direct_row.addWidget(direct_send)
-        right_layout.addLayout(direct_row)
 
         root.addWidget(left)
         root.addWidget(right)
@@ -417,7 +397,12 @@ class MainWindow(QMainWindow):
             text = f"{dot} {title}   ·   {session.project_name}   ·   {model}"
             item = QListWidgetItem(text)
             item.setData(Qt.ItemDataRole.UserRole, session.id)
-            item.setForeground(QColor("#fbbf24" if session.busy else "#4ade80"))
+            item.setForeground(QColor("#6b7280"))
+            if session.id == self.active_id:
+                item.setForeground(QColor("#ffffff"))
+                font = item.font()
+                font.setBold(True)
+                item.setFont(font)
             item.setToolTip(
                 f"{session.title}\n{session.directory}\n{session.model_label}\n"
                 f"{'working' if session.busy else 'idle'}"
@@ -443,6 +428,7 @@ class MainWindow(QMainWindow):
         self.state.set(session)
         self.settings.setValue("active_session_id", session.id)
         self._update_header(session)
+        self._session_signature = None
         self._prime_active_messages()
         self._sync_compact_selection()
         if self.voice is not None and self.voice.running:
@@ -484,11 +470,13 @@ class MainWindow(QMainWindow):
         for message in messages:
             if message.role == "assistant" and message.text:
                 self._last_assistant[session.id] = message
+        self._session_signature = self._messages_signature(session, messages)
         self._render_session(session, messages)
 
     def _refresh_active_messages(self) -> None:
         session = self._active_session()
         if session is None:
+            self._session_signature = None
             self._render_session(None, [])
             return
         try:
@@ -510,8 +498,21 @@ class MainWindow(QMainWindow):
         cached = self._last_assistant.get(session.id)
         if cached is not None:
             merged.setdefault(cached.id, cached)
-        messages = sorted(merged.values(), key=lambda message: message.created)
-        self._render_session(session, messages[-12:])
+        messages = sorted(merged.values(), key=lambda message: message.created)[-12:]
+        signature = self._messages_signature(session, messages)
+        if signature == self._session_signature:
+            return
+        self._session_signature = signature
+        self._render_session(session, messages)
+
+    @staticmethod
+    def _messages_signature(
+        session: Session, messages: list[Message]
+    ) -> tuple[Any, ...]:
+        return (
+            session.id,
+            tuple((message.id, hash(message.text), message.completed) for message in messages),
+        )
 
     def _render_session(self, session: Session | None, messages: list[Message]) -> None:
         if session is None:
@@ -519,7 +520,6 @@ class MainWindow(QMainWindow):
                 "<div style='color:#6b7280;font-style:italic'>Select a session.</div>"
             )
             return
-        at_bottom = self._at_bottom(self.session_view)
         chunks = [
             "<html><body style='color:#d1d5db;font-family:system-ui,sans-serif;font-size:13px'>",
             f"<div style='color:#9ca3af;margin-bottom:8px'>{html.escape(session.directory)}"
@@ -636,18 +636,6 @@ class MainWindow(QMainWindow):
             return False
         return result.stdout.strip() == "active"
 
-    def send_voice_text(self) -> None:
-        text = self.voice_input.text().strip()
-        if not text:
-            return
-        if self.voice is None or not self.voice.running:
-            self._status("Start voice first.", error=True)
-            return
-        self.voice.send_text(text)
-        self._append_voice("user", text)
-        self.voice_input.clear()
-        self._set_voice_status("Thinking…")
-
     def _drain_voice(self) -> None:
         while True:
             try:
@@ -716,11 +704,9 @@ class MainWindow(QMainWindow):
         self._render_voice()
 
     def _render_voice(self) -> None:
-        at_bottom = self._at_bottom(self.voice_view)
         if not self.voice_history:
             self.voice_view.setHtml(
-                "<div style='color:#6b7280;font-style:italic'>Start voice and talk, "
-                "or use the text fallback.</div>"
+                "<div style='color:#6b7280;font-style:italic'>Start voice and talk.</div>"
             )
             return
         chunks = [
@@ -802,8 +788,9 @@ class MainWindow(QMainWindow):
             if len(text) > 1800:
                 text = text[:1800].rstrip() + "…"
             if self.voice is not None and self.voice.running:
+                spoken = sanitize_for_speech(text)
                 self.voice.announce(
-                    f'Session "{pending.title}" finished. Its latest reply: "{text}" '
+                    f'Session "{pending.title}" finished. Its latest reply: "{spoken}" '
                     "Give the gist in one or two conversational sentences. Do not read "
                     "code, paths, IDs, URLs, or long quotes."
                 )
@@ -848,32 +835,6 @@ class MainWindow(QMainWindow):
 
     # -- direct send ------------------------------------------------
 
-    def send_direct(self) -> None:
-        text = self.direct_input.text().strip()
-        if not text:
-            return
-        session = self._active_session()
-        if session is None:
-            self._status("Select a session first.", error=True)
-            return
-        try:
-            sent = self.client.prompt(session.id, text, delivery="queue")
-        except (OpenCodeError, Exception) as exc:
-            self._status(f"Send failed: {exc}", error=True)
-            return
-        sent_ms = int((sent.get("time") or {}).get("created") or (time.time() * 1000))
-        prompt_id = str(sent.get("id") or "")
-        self.pending[session.id] = PendingSend(
-            session_id=session.id,
-            title=session.title,
-            sent_ms=sent_ms,
-            prompt_id=prompt_id,
-            created_at=time.monotonic(),
-        )
-        self.direct_input.clear()
-        self._status(f"Sent directly to {session.title}")
-        self._refresh_active_messages()
-
     # -- helpers ----------------------------------------------------
 
     def _status(self, text: str, *, error: bool = False) -> None:
@@ -882,11 +843,6 @@ class MainWindow(QMainWindow):
             self.voice_status.setStyleSheet("color: #f87171;")
         else:
             self.voice_status.setStyleSheet("color: #9ca3af;")
-
-    @staticmethod
-    def _at_bottom(browser: QTextBrowser) -> bool:
-        bar = browser.verticalScrollBar()
-        return bar.value() >= bar.maximum() - 24
 
     @staticmethod
     def _scroll_bottom(browser: QTextBrowser) -> None:

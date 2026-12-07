@@ -130,7 +130,7 @@ idle. For a quick status question it reads the session and summarizes.
 - [x] Voice model tool calls for session control
 - [x] Send work to the selected session
 - [x] Announce completed work
-- [x] Text fallback for voice and direct session messages
+- [x] Voice-only controls (no extra text inputs)
 - [x] Mute button
 - [x] Compact window with waveform, session selector, mute, expand
 - [x] Desktop launcher and systemd user service

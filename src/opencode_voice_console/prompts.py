@@ -1,6 +1,18 @@
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 from .opencode import Session
+
+_SKILL_PATH = Path(__file__).resolve().parent / "skills" / "speech_style.md"
+try:
+    _SPEECH_STYLE = _SKILL_PATH.read_text(encoding="utf-8").strip()
+except OSError:
+    _SPEECH_STYLE = (
+        "Sound like a person. Never read code, long paths, URLs, IDs, hashes, or "
+        "stack traces aloud. Summarize long replies. Do not read markdown symbols."
+    )
 
 
 def build_instructions(active: Session | None) -> str:
@@ -39,11 +51,25 @@ Rules:
 - If the user says stop, interrupt, or cancel, call interrupt_session.
 - System notice messages are internal. Do not mention the notice itself; just
   announce the result in one or two natural sentences.
-- SPEECH STYLE: sound like a person, not a reader. Never read code blocks, file
-  contents, long paths, URLs, IDs, hashes, or stack traces aloud. Refer to them
-  briefly ("the file is in the project folder", "the ID is on screen"). Do not
-  read markdown symbols, headings, bullets, or code fences. Summarize long
-  replies instead of reciting them; offer detail only if the user asks.
 - Keep spoken answers short: one to three sentences, under 40 words unless the
-  user explicitly asks for detail. Use plain speech, no markdown.
+  user explicitly asks for detail.
+
+Speech style:
+{_SPEECH_STYLE}
 """
+
+
+def sanitize_for_speech(text: str, *, limit: int = 1400) -> str:
+    """Strip the worst screen-only material before a reply is announced."""
+    text = re.sub(r"```.*?```", " [code omitted] ", text, flags=re.DOTALL)
+    text = re.sub(r"`([^`]{0,80})`", " [code] ", text)
+    text = re.sub(r"https?://\S+", " [link] ", text)
+    text = re.sub(r"(?:/[A-Za-z0-9._-]+){3,}/?", " [path] ", text)
+    text = re.sub(r"\b[0-9a-fA-F]{16,}\b", " [id] ", text)
+    text = re.sub(r"\b[A-Za-z0-9_-]{40,}\b", " [id] ", text)
+    text = re.sub(r"[*_#>|]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > limit:
+        text = text[:limit].rsplit(" ", 1)[0] + "…"
+    return text
+
