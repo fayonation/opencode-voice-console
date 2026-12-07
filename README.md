@@ -91,9 +91,15 @@ Environment overrides:
 ```bash
 OPENCODE_URL=http://127.0.0.1:49374
 VOICE_URL=ws://127.0.0.1:8766/v1/realtime
+VOICE_MODEL=liquid-fusion-2b-pool3
 OPENCODE_PASSWORD=...          # optional; otherwise service.json
 QT_QPA_PLATFORM=wayland        # or xcb
 ```
+
+The compact card is a monochrome black/white design that follows the desktop
+theme. Toggle light/dark from the card or the full window. When no local model
+is resident, the console starts `liquid-fusion-2b-pool3` as the voice model
+before connecting; if another local model is resident, it adds Fusion alongside.
 
 ## How it works
 
@@ -132,9 +138,10 @@ idle. For a quick status question it reads the session and summarizes.
 - [x] Announce completed work
 - [x] Voice-only controls (no extra text inputs)
 - [x] Mute button
-- [x] Compact window with waveform, session selector, mute, expand
+- [x] Compact Loki card with orb, theme toggle, start/mute, session selector, expand
 - [x] Desktop launcher and systemd user service
 - [x] Conversational speech style (no code/paths/IDs read aloud)
+- [x] Liquid Fusion voice-model preflight (start or add alongside)
 - [ ] Device pickers
 - [ ] Session creation / model picker
 - [ ] Deeper progress narration

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from opencode_voice_console.opencode import Message, Session
+from opencode_voice_console.prompts import sanitize_for_speech
 from opencode_voice_console.voice import PlaybackBuffer
 
 
@@ -74,3 +75,16 @@ def test_playback_buffer_primes_and_finishes() -> None:
     out = bytearray(4000)
     buffer.write(out)
     buffer.clear()
+
+
+def test_sanitize_for_speech_hides_screen_only_material() -> None:
+    text = (
+        "Done. ```print('secret')``` at /home/fay/projects/demo/file.py "
+        "id deadbeefdeadbeefdeadbeef https://example.test/x"
+    )
+    cleaned = sanitize_for_speech(text)
+    assert "print" not in cleaned
+    assert "/home/fay" not in cleaned
+    assert "deadbeef" not in cleaned
+    assert "https://" not in cleaned
+    assert "Done." in cleaned

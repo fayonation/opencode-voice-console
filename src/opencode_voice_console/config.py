@@ -13,6 +13,7 @@ class Config:
     voice_url: str
     opencode_password: str
     voice_service: str
+    voice_model: str
     send_rate: int = 16000
     recv_rate: int = 24000
     playback_buffer_ms: int = 300
@@ -24,6 +25,7 @@ def load_config() -> Config:
         voice_url=os.environ.get("VOICE_URL", "ws://127.0.0.1:8766/v1/realtime"),
         opencode_password=load_password(),
         voice_service=os.environ.get("VOICE_SERVICE", "s2s-agent.service"),
+        voice_model=os.environ.get("VOICE_MODEL", "liquid-fusion-2b-pool3"),
     )
 
 

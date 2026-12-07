@@ -1,15 +1,22 @@
 from __future__ import annotations
 
 import html
+import math
 import queue
+import shutil
+import socket
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from PySide6.QtCore import QRectF, QSettings, Qt, QTimer
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QGroupBox,
     QHBoxLayout,
@@ -20,6 +27,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QTextBrowser,
@@ -44,33 +52,42 @@ class PendingSend:
     created_at: float
 
 
-class WaveformWidget(QWidget):
-    """A small decaying bar waveform fed by mic/audio level events."""
+class LokiOrb(QWidget):
+    """A dotted sphere that breathes with the microphone or the voice."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._levels = [0.0] * 42
+        self._level = 0.0
+        self._phase = 0.0
+        self._active = False
         self._muted = False
-        self.setMinimumHeight(54)
+        self._dark = True
+        self.setMinimumSize(190, 190)
+        self.setMaximumSize(260, 260)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._timer = QTimer(self)
-        self._timer.setInterval(70)
-        self._timer.timeout.connect(self._decay)
+        self._timer.setInterval(60)
+        self._timer.timeout.connect(self._tick)
         self._timer.start()
 
     def set_level(self, value: float) -> None:
-        level = max(0.0, min(1.0, float(value)))
-        self._levels.append(level)
-        self._levels = self._levels[-42:]
-        self.update()
+        self._level = min(1.0, max(self._level, float(value)))
 
     def set_muted(self, muted: bool) -> None:
         self._muted = bool(muted)
         self.update()
 
-    def _decay(self) -> None:
-        self._levels = [max(0.0, value * 0.90 - 0.005) for value in self._levels]
-        self._levels.append(0.0)
-        self._levels = self._levels[-42:]
+    def set_active(self, active: bool) -> None:
+        self._active = bool(active)
+        self.update()
+
+    def set_dark(self, dark: bool) -> None:
+        self._dark = bool(dark)
+        self.update()
+
+    def _tick(self) -> None:
+        self._level = max(0.0, self._level * 0.92 - 0.002)
+        self._phase += 0.05
         self.update()
 
     def paintEvent(self, _event: Any) -> None:  # noqa: N802
@@ -78,18 +95,147 @@ class WaveformWidget(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         width = max(1, self.width())
         height = max(1, self.height())
-        count = len(self._levels)
-        gap = 3.0
-        bar_width = max(2.0, (width - (count - 1) * gap) / count)
-        color = QColor("#6b7280") if self._muted else QColor("#34d399")
+        cx = width / 2
+        cy = height / 2
+        radius = min(width, height) * 0.46
+        if self._active:
+            color = QColor("#f5f5f5") if self._dark else QColor("#111111")
+        else:
+            color = QColor("#6b7280") if self._dark else QColor("#9ca3af")
+        for row in range(-4, 5):
+            y = row / 4.6
+            half = math.sqrt(max(0.0, 1.0 - y * y))
+            count = max(1, int(round(9 * half)))
+            for column in range(count):
+                x = 0.0 if count == 1 else -half + (2 * half * column / (count - 1))
+                base = radius * 0.072 * (0.65 + 0.35 * (1.0 - abs(y)))
+                pulse = 1.0 + self._level * 0.35 + 0.04 * math.sin(
+                    self._phase + row * 0.7 + column * 0.9
+                )
+                rx = max(1.2, base * pulse)
+                ry = max(1.2, rx * (0.72 + 0.28 * (1.0 - abs(x))))
+                px = cx + x * radius
+                py = cy + y * radius
+                if self._muted:
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.setPen(QPen(color, 1.6))
+                else:
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(color)
+                painter.drawEllipse(QRectF(px - rx, py - ry, rx * 2, ry * 2))
+        painter.end()
+
+
+class LokiCard(QWidget):
+    """The compact card: border, corner ornaments and a draggable surface."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("compactCard")
+        self._dark = True
+        self._drag_offset = None
+
+    def set_dark(self, dark: bool) -> None:
+        self._dark = bool(dark)
+        self.update()
+
+    def paintEvent(self, _event: Any) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        background = QColor("#050505") if self._dark else QColor("#ffffff")
+        foreground = QColor("#f5f5f5") if self._dark else QColor("#111111")
+        rect = QRectF(self.rect()).adjusted(1, 1, -2, -2)
+        painter.setBrush(background)
+        painter.setPen(QPen(foreground, 2))
+        painter.drawRoundedRect(rect, 26, 26)
+        inner = rect.adjusted(10, 10, -10, -10)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(foreground, 1))
+        painter.drawRoundedRect(inner, 18, 18)
+
+        self._draw_star(painter, rect.right() - 28, rect.top() + 28, 10, foreground)
+        self._draw_star(painter, rect.left() + 28, rect.bottom() - 28, 10, foreground)
+        self._draw_jester(painter, rect.left() + 38, rect.top() + 40, 0.8, foreground)
+        self._draw_jester(
+            painter, rect.right() - 38, rect.bottom() - 40, -0.8, foreground
+        )
+        painter.end()
+
+    @staticmethod
+    def _draw_star(painter: QPainter, cx: float, cy: float, r: float, color: QColor) -> None:
+        path = QPainterPath()
+        path.moveTo(cx, cy - r)
+        path.quadTo(cx + r * 0.15, cy - r * 0.15, cx + r, cy)
+        path.quadTo(cx + r * 0.15, cy + r * 0.15, cx, cy + r)
+        path.quadTo(cx - r * 0.15, cy + r * 0.15, cx - r, cy)
+        path.quadTo(cx - r * 0.15, cy - r * 0.15, cx, cy - r)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(color)
-        for index, level in enumerate(self._levels):
-            bar_height = max(2.0, level * (height - 10))
-            x = index * (bar_width + gap)
-            y = (height - bar_height) / 2
-            painter.drawRoundedRect(QRectF(x, y, bar_width, bar_height), bar_width / 2, bar_width / 2)
-        painter.end()
+        painter.drawPath(path)
+
+    @staticmethod
+    def _draw_jester(
+        painter: QPainter, cx: float, cy: float, scale: float, color: QColor
+    ) -> None:
+        path = QPainterPath()
+        path.moveTo(cx - 12 * scale, cy + 8 * scale)
+        path.cubicTo(
+            cx - 22 * scale,
+            cy + 2 * scale,
+            cx - 18 * scale,
+            cy - 10 * scale,
+            cx - 7 * scale,
+            cy - 6 * scale,
+        )
+        path.cubicTo(
+            cx - 8 * scale,
+            cy - 16 * scale,
+            cx + 2 * scale,
+            cy - 18 * scale,
+            cx + 5 * scale,
+            cy - 6 * scale,
+        )
+        path.cubicTo(
+            cx + 12 * scale,
+            cy - 12 * scale,
+            cx + 22 * scale,
+            cy - 2 * scale,
+            cx + 12 * scale,
+            cy + 8 * scale,
+        )
+        path.closeSubpath()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        painter.drawPath(path)
+        for dx, dy in ((-12, -8), (0, -16), (12, -8)):
+            painter.drawEllipse(
+                QRectF(
+                    cx + dx * scale - 2 * scale,
+                    cy + dy * scale - 2 * scale,
+                    4 * scale,
+                    4 * scale,
+                )
+            )
+
+    def mousePressEvent(self, event: Any) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = (
+                event.globalPosition().toPoint() - self.window().frameGeometry().topLeft()
+            )
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: Any) -> None:  # noqa: N802
+        if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.window().move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: Any) -> None:  # noqa: N802
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
 
 
 class MainWindow(QMainWindow):
@@ -111,7 +257,9 @@ class MainWindow(QMainWindow):
         self._last_assistant: dict[str, Message] = {}
         self._voice_retries = 0
         self._voice_retry_pending = False
+        self._model_loading = False
         self.settings = QSettings("opencode-voice-console", "voice-console")
+        self.dark = self._initial_dark()
         self.muted = False
         self._compact = False
         self._normal_size = None
@@ -121,6 +269,7 @@ class MainWindow(QMainWindow):
         self.resize(1180, 760)
         self.setMinimumSize(900, 560)
         self._build_ui()
+        self.apply_theme(self.dark, save=False)
         self._install_timers()
         self._set_voice_state(False)
         self._update_mute_buttons()
@@ -198,12 +347,15 @@ class MainWindow(QMainWindow):
         self.mute_btn.clicked.connect(self.toggle_mute)
         self.compact_btn = QPushButton("Compact")
         self.compact_btn.clicked.connect(lambda: self.set_compact(True))
+        self.theme_btn = QPushButton("Light")
+        self.theme_btn.clicked.connect(self.toggle_theme)
         self.voice_status = QLabel("Voice idle")
         self.voice_status.setStyleSheet("color: #9ca3af;")
         controls.addWidget(self.start_voice_btn)
         controls.addWidget(self.stop_voice_btn)
         controls.addWidget(self.mute_btn)
         controls.addWidget(self.compact_btn)
+        controls.addWidget(self.theme_btn)
         controls.addWidget(self.voice_status, 1)
         right_layout.addLayout(controls)
 
@@ -211,10 +363,11 @@ class MainWindow(QMainWindow):
         root.addWidget(right)
         root.setSizes([340, 840])
         self.full_widget = root
-        self.compact_widget = self._build_compact()
+        self.compact_card = self._build_compact()
         self.stack = QStackedWidget(self)
+        self.stack.setObjectName("stack")
         self.stack.addWidget(self.full_widget)
-        self.stack.addWidget(self.compact_widget)
+        self.stack.addWidget(self.compact_card)
         self.setCentralWidget(self.stack)
         self.stack.setCurrentWidget(self.full_widget)
 
@@ -222,36 +375,71 @@ class MainWindow(QMainWindow):
         self._render_session(None, [])
 
     def _build_compact(self) -> QWidget:
-        box = QWidget()
-        box.setObjectName("compactBox")
-        layout = QVBoxLayout(box)
-        layout.setContentsMargins(10, 8, 10, 8)
-        layout.setSpacing(6)
+        card = LokiCard()
+        self.compact_card = card
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(26, 18, 26, 22)
+        layout.setSpacing(8)
 
         top = QHBoxLayout()
+        top.addStretch(1)
+        self.compact_theme = QPushButton("☀")
+        self.compact_theme.setObjectName("compactTheme")
+        self.compact_theme.setFixedSize(30, 30)
+        self.compact_theme.setToolTip("Switch theme")
+        self.compact_theme.clicked.connect(self.toggle_theme)
+        self.compact_power = QPushButton("⏻")
+        self.compact_power.setObjectName("compactPower")
+        self.compact_power.setFixedSize(30, 30)
+        self.compact_power.setToolTip("Start or stop voice")
+        self.compact_power.clicked.connect(self.toggle_voice_power)
+        top.addWidget(self.compact_theme)
+        top.addWidget(self.compact_power)
+        layout.addLayout(top)
+
+        self.orb = LokiOrb()
+        self.orb.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout.addWidget(self.orb, 1, Qt.AlignmentFlag.AlignCenter)
+
+        self.compact_title = QLabel("✦  Loki  ✦")
+        self.compact_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.compact_title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout.addWidget(self.compact_title)
+
+        self.compact_status = QLabel("○ Voice off")
+        self.compact_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.compact_status.setFixedHeight(34)
+        self.compact_status.setMinimumWidth(170)
+        self.compact_status.setMaximumWidth(250)
+        self.compact_status.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout.addWidget(self.compact_status, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        bottom = QHBoxLayout()
         self.compact_combo = QComboBox()
         self.compact_combo.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
+        self.compact_combo.setMinimumWidth(120)
+        self.compact_combo.setMaximumWidth(190)
+        self.compact_combo.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
         self.compact_combo.currentIndexChanged.connect(self._on_compact_combo)
-        expand = QPushButton("Expand")
-        expand.clicked.connect(lambda: self.set_compact(False))
-        top.addWidget(self.compact_combo, 1)
-        top.addWidget(expand)
-        layout.addLayout(top)
-
-        self.wave = WaveformWidget()
-        layout.addWidget(self.wave, 1)
-
-        bottom = QHBoxLayout()
-        self.compact_status = QLabel("Voice idle")
-        self.compact_status.setStyleSheet("color: #9ca3af;")
-        self.compact_mute = QPushButton("Mute")
-        self.compact_mute.clicked.connect(self.toggle_mute)
-        bottom.addWidget(self.compact_status, 1)
-        bottom.addWidget(self.compact_mute)
+        self.compact_mic = QPushButton("Start")
+        self.compact_mic.setObjectName("compactMic")
+        self.compact_mic.setFixedSize(58, 58)
+        self.compact_mic.setToolTip("Start voice, or mute/unmute")
+        self.compact_mic.clicked.connect(self._compact_mic_click)
+        self.compact_expand = QPushButton("↗")
+        self.compact_expand.setObjectName("compactExpand")
+        self.compact_expand.setFixedSize(58, 58)
+        self.compact_expand.setToolTip("Expand")
+        self.compact_expand.clicked.connect(lambda: self.set_compact(False))
+        bottom.addWidget(self.compact_combo, 1)
+        bottom.addWidget(self.compact_mic)
+        bottom.addWidget(self.compact_expand)
         layout.addLayout(bottom)
-        return box
+        return card
 
     def _install_timers(self) -> None:
         self.voice_timer = QTimer(self)
@@ -274,7 +462,94 @@ class MainWindow(QMainWindow):
         self.activity_timer.timeout.connect(self._tick_activity)
         self.activity_timer.start()
 
-    # -- compact window / mute -------------------------------------
+    # -- compact window / theme / mute -----------------------------
+
+    def _initial_dark(self) -> bool:
+        saved = str(self.settings.value("theme", "") or "")
+        if saved in ("dark", "light"):
+            return saved == "dark"
+        try:
+            text = (Path.home() / ".config" / "kdeglobals").read_text()
+            in_window = False
+            for line in text.splitlines():
+                line = line.strip()
+                if line == "[Colors:Window]":
+                    in_window = True
+                    continue
+                if line.startswith("["):
+                    in_window = False
+                    continue
+                if in_window and line.startswith("BackgroundNormal="):
+                    value = line.split("=", 1)[1]
+                    parts = [int(part) for part in value.split(",")[:3]]
+                    if len(parts) == 3:
+                        return sum(parts) / 3 < 128
+        except (OSError, ValueError):
+            pass
+        try:
+            return QGuiApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark
+        except Exception:
+            return QApplication.palette().window().color().lightness() < 128
+
+    def toggle_theme(self) -> None:
+        self.apply_theme(not self.dark, save=True)
+
+    def apply_theme(self, dark: bool, *, save: bool = False) -> None:
+        self.dark = bool(dark)
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(DARK_QSS if self.dark else LIGHT_QSS)
+        self.theme_btn.setText("Light" if self.dark else "Dark")
+        self.compact_theme.setText("☀" if self.dark else "☾")
+        self.compact_card.set_dark(self.dark)
+        self.orb.set_dark(self.dark)
+        self._style_compact()
+        if self.sessions:
+            self._rebuild_list()
+        if save:
+            self.settings.setValue("theme", "dark" if self.dark else "light")
+
+    def _style_compact(self) -> None:
+        foreground = "#f5f5f5" if self.dark else "#111111"
+        background = "#050505" if self.dark else "#ffffff"
+        self.compact_title.setStyleSheet(
+            f"color: {foreground}; background: transparent;"
+        )
+        self.compact_title.setFont(QFont("DejaVu Serif", 26, QFont.Weight.Bold))
+        self.compact_status.setStyleSheet(
+            f"color: {foreground}; background: {background}; "
+            f"border: 1px solid {foreground}; border-radius: 17px; "
+            "padding: 6px 16px;"
+        )
+        self.compact_mic.setEnabled(True)
+        self.compact_mic.setStyleSheet(
+            f"QPushButton {{ background: {foreground}; color: {background}; "
+            f"border: none; border-radius: 18px; font-weight: 600; }}"
+        )
+        self.compact_expand.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {foreground}; "
+            f"border: 1px solid {foreground}; border-radius: 18px; font-size: 20px; }}"
+        )
+        for button in (self.compact_theme, self.compact_power):
+            button.setStyleSheet(
+                f"QPushButton {{ background: transparent; color: {foreground}; "
+                f"border: none; font-size: 16px; }}"
+            )
+        self.compact_combo.setStyleSheet(
+            f"QComboBox {{ background: transparent; color: {foreground}; "
+            f"border: 1px solid {foreground}; border-radius: 18px; "
+            f"padding: 8px 12px; }}"
+        )
+        self._status_pill_style(False)
+
+    def _status_pill_style(self, error: bool) -> None:
+        foreground = "#dc2626" if error else ("#f5f5f5" if self.dark else "#111111")
+        background = "#050505" if self.dark else "#ffffff"
+        self.compact_status.setStyleSheet(
+            f"color: {foreground}; background: {background}; "
+            f"border: 1px solid {foreground}; border-radius: 17px; "
+            "padding: 6px 16px;"
+        )
 
     def set_compact(self, compact: bool) -> None:
         if compact == self._compact:
@@ -283,22 +558,48 @@ class MainWindow(QMainWindow):
         if compact:
             self._normal_size = self.size()
             self._normal_pos = self.pos()
-            self.stack.setCurrentWidget(self.compact_widget)
+            self.stack.setCurrentWidget(self.compact_card)
             self.statusBar().hide()
-            self.setMinimumSize(420, 150)
-            self.resize(500, 195)
+            self.setWindowTitle("Loki")
+            self.setMinimumSize(360, 480)
+            self.resize(390, 500)
+            self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
             self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            self.stack.setStyleSheet("background: transparent;")
+            self.setStyleSheet("QMainWindow { background: transparent; }")
+            screen = self.screen() or QGuiApplication.primaryScreen()
+            if screen is not None:
+                available = screen.availableGeometry()
+                self.move(available.right() - self.width() - 40, available.top() + 50)
             self.show()
         else:
             self.stack.setCurrentWidget(self.full_widget)
             self.statusBar().show()
+            self.setWindowTitle("OpenCode Voice Console")
             self.setMinimumSize(900, 560)
+            self.setWindowFlag(Qt.WindowType.FramelessWindowHint, False)
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, False)
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
+            self.stack.setStyleSheet("")
+            self.setStyleSheet("")
             if self._normal_size is not None:
                 self.resize(self._normal_size)
             if self._normal_pos is not None:
                 self.move(self._normal_pos)
-            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, False)
             self.show()
+
+    def toggle_voice_power(self) -> None:
+        if self.voice is not None and self.voice.running:
+            self.stop_voice()
+        else:
+            self.start_voice()
+
+    def _compact_mic_click(self) -> None:
+        if self.voice is not None and self.voice.running:
+            self.toggle_mute()
+        else:
+            self.start_voice()
 
     def toggle_mute(self) -> None:
         if self.voice is None or not self.voice.running:
@@ -313,8 +614,11 @@ class MainWindow(QMainWindow):
     def _update_mute_buttons(self) -> None:
         label = "Unmute" if self.muted else "Mute"
         self.mute_btn.setText(label)
-        self.compact_mute.setText(label)
-        self.wave.set_muted(self.muted)
+        if self.voice is not None and self.voice.running:
+            self.compact_mic.setText(label)
+        else:
+            self.compact_mic.setText("Start")
+        self.orb.set_muted(self.muted)
 
     def _rebuild_compact_sessions(self) -> None:
         combo = self.compact_combo
@@ -397,9 +701,9 @@ class MainWindow(QMainWindow):
             text = f"{dot} {title}   ·   {session.project_name}   ·   {model}"
             item = QListWidgetItem(text)
             item.setData(Qt.ItemDataRole.UserRole, session.id)
-            item.setForeground(QColor("#6b7280"))
+            item.setForeground(QColor("#9ca3af" if self.dark else "#6b7280"))
             if session.id == self.active_id:
-                item.setForeground(QColor("#ffffff"))
+                item.setForeground(QColor("#111111" if self.dark else "#ffffff"))
                 font = item.font()
                 font.setBold(True)
                 item.setFont(font)
@@ -564,6 +868,8 @@ class MainWindow(QMainWindow):
                 "check ~/.config/opencode/service.json.",
             )
             return
+        if not self._ensure_voice_model():
+            return
         if not self._voice_service_active():
             QMessageBox.warning(
                 self,
@@ -607,7 +913,7 @@ class MainWindow(QMainWindow):
         self.voice.set_muted(False)
         self._voice_retry_pending = False
         self._set_voice_state(True)
-        self.voice_status.setText("Connecting…")
+        self._set_voice_status("Connecting…")
         self.voice.start()
         self._status("Voice starting…")
 
@@ -616,13 +922,15 @@ class MainWindow(QMainWindow):
             self.voice.stop()
             self.voice = None
         self.muted = False
-        self._update_mute_buttons()
         self._set_voice_state(False)
-        self.voice_status.setText("Voice stopped")
+        self._set_voice_status("Voice off")
 
     def _set_voice_state(self, running: bool) -> None:
         self.start_voice_btn.setEnabled(not running)
         self.stop_voice_btn.setEnabled(running)
+        self.orb.set_active(running)
+        self.compact_power.setToolTip("Stop voice" if running else "Start voice")
+        self._update_mute_buttons()
 
     def _voice_service_active(self) -> bool:
         try:
@@ -636,6 +944,113 @@ class MainWindow(QMainWindow):
             return False
         return result.stdout.strip() == "active"
 
+    def _voice_model_loaded(self) -> bool:
+        unit = f"local-model@{self.config.voice_model}.service"
+        try:
+            result = subprocess.run(
+                ["systemctl", "--user", "is-active", unit],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except Exception:
+            return False
+        return result.stdout.strip() == "active"
+
+    def _ensure_voice_model(self) -> bool:
+        if self._model_loading:
+            return False
+        if self._voice_model_loaded():
+            return True
+        self._model_loading = True
+        self._set_voice_status(f"Loading {self.config.voice_model}…")
+        self._status("Loading the local voice model…")
+        threading.Thread(target=self._load_voice_model, daemon=True).start()
+        return False
+
+    def _load_voice_model(self) -> None:
+        model = self.config.voice_model
+        local_model = shutil.which("local-model") or str(
+            Path.home() / ".local" / "bin" / "local-model"
+        )
+        try:
+            if not self._voice_model_loaded():
+                running = subprocess.run(
+                    [
+                        "systemctl",
+                        "--user",
+                        "list-units",
+                        "--type=service",
+                        "--state=running",
+                        "local-model@*",
+                        "--no-legend",
+                        "--no-pager",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                any_model = bool(running.stdout.strip())
+                command = [local_model, "add" if any_model else "start", model, "--fit"]
+                result = subprocess.run(
+                    command,
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                )
+                if result.returncode != 0 or not self._voice_model_loaded():
+                    detail = (result.stderr or result.stdout or "model did not start").strip()
+                    self.ui_events.put(
+                        {"type": "model_failed", "detail": detail[-500:]}
+                    )
+                    return
+            if not self._ensure_voice_service_running():
+                self.ui_events.put(
+                    {
+                        "type": "model_failed",
+                        "detail": "The voice service did not become ready.",
+                    }
+                )
+                return
+            self.ui_events.put({"type": "model_ready"})
+        except Exception as exc:
+            self.ui_events.put(
+                {"type": "model_failed", "detail": f"{type(exc).__name__}: {exc}"}
+            )
+
+    def _ensure_voice_service_running(self) -> bool:
+        port = urlparse(self.config.voice_url).port or 8766
+        if self._voice_service_active() and self._port_open(port):
+            return True
+        try:
+            subprocess.run(
+                ["systemctl", "--user", "reset-failed", self.config.voice_service],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            subprocess.run(
+                ["systemctl", "--user", "start", self.config.voice_service],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except Exception:
+            return False
+        for _ in range(90):
+            if self._port_open(port):
+                return True
+            time.sleep(1)
+        return False
+
+    @staticmethod
+    def _port_open(port: int) -> bool:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1):
+                return True
+        except OSError:
+            return False
+
     def _drain_voice(self) -> None:
         while True:
             try:
@@ -644,7 +1059,7 @@ class MainWindow(QMainWindow):
                 return
             kind = event.get("type")
             if kind in ("mic_level", "audio_level"):
-                self.wave.set_level(float(event.get("value") or 0.0))
+                self.orb.set_level(float(event.get("value") or 0.0))
             elif kind == "status":
                 text = str(event.get("text") or "")
                 self._set_voice_status(text)
@@ -739,11 +1154,34 @@ class MainWindow(QMainWindow):
 
     def _set_voice_status(self, text: str, *, error: bool = False) -> None:
         self.voice_status.setText(text)
-        self.voice_status.setStyleSheet("color: #f87171;" if error else "color: #9ca3af;")
-        self.compact_status.setText(text)
-        self.compact_status.setStyleSheet(
-            "color: #f87171;" if error else "color: #9ca3af;"
-        )
+        color = "#dc2626" if error else ("#9ca3af" if self.dark else "#6b7280")
+        self.voice_status.setStyleSheet(f"color: {color};")
+        self.compact_status.setText(self._compact_status_text(text))
+        self._status_pill_style(error)
+
+    @staticmethod
+    def _compact_status_text(text: str) -> str:
+        if text == "Listening":
+            return "● Listening..."
+        if text.startswith("Hearing"):
+            return "● Hearing you..."
+        if text.startswith("Speaking"):
+            return "● Speaking..."
+        if text == "Thinking…":
+            return "● Thinking..."
+        if text.startswith("Loading"):
+            return "○ Loading..."
+        if "failed" in text.lower():
+            return "○ Model error"
+        if "Muted" in text:
+            return "○ Muted"
+        if text in ("Voice idle", "Voice stopped", "Voice off"):
+            return "○ Voice off"
+        if "Connecting" in text:
+            return "○ Connecting..."
+        if "Retrying" in text:
+            return "○ Reconnecting..."
+        return text
 
     # -- pending / announcements -----------------------------------
 
@@ -832,6 +1270,14 @@ class MainWindow(QMainWindow):
                 self._status(f"Sent to {event.get('title')}")
             elif kind == "answered":
                 self.pending.pop(str(event.get("session_id") or ""), None)
+            elif kind == "model_ready":
+                self._model_loading = False
+                self.start_voice()
+            elif kind == "model_failed":
+                self._model_loading = False
+                detail = str(event.get("detail") or "model did not start")
+                self._set_voice_status("Voice model failed", error=True)
+                self._status(f"Voice model: {detail}", error=True)
 
     # -- direct send ------------------------------------------------
 
@@ -839,10 +1285,8 @@ class MainWindow(QMainWindow):
 
     def _status(self, text: str, *, error: bool = False) -> None:
         self.statusBar().showMessage(text)
-        if error:
-            self.voice_status.setStyleSheet("color: #f87171;")
-        else:
-            self.voice_status.setStyleSheet("color: #9ca3af;")
+        color = "#dc2626" if error else ("#9ca3af" if self.dark else "#6b7280")
+        self.voice_status.setStyleSheet(f"color: {color};")
 
     @staticmethod
     def _scroll_bottom(browser: QTextBrowser) -> None:
@@ -860,20 +1304,52 @@ class MainWindow(QMainWindow):
 
 DARK_QSS = """
 QMainWindow, QWidget { background: #101010; color: #e5e7eb; }
+#stack { background: transparent; }
+#compactCard, #compactCard QLabel, #compactCard QWidget { background: transparent; }
 QGroupBox { border: 1px solid #2a2a2a; border-radius: 8px; margin-top: 10px; padding-top: 8px; }
 QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #9ca3af; }
 QListWidget { background: #0b0b0b; border: 1px solid #262626; border-radius: 8px; padding: 4px; }
 QListWidget::item { padding: 7px 6px; border-radius: 5px; }
-QListWidget::item:selected { background: #1d4ed8; color: white; }
+QListWidget::item:selected { background: #f5f5f5; color: #111111; }
 QTextBrowser { background: #0b0b0b; border: 1px solid #262626; border-radius: 8px; padding: 6px; }
 QLineEdit { background: #0b0b0b; border: 1px solid #333; border-radius: 7px; padding: 7px; color: #e5e7eb; }
-QLineEdit:focus { border-color: #3b82f6; }
-QPushButton { background: #1f2937; border: 1px solid #374151; border-radius: 7px; padding: 7px 12px; }
-QPushButton:hover { border-color: #3b82f6; }
-QPushButton:disabled { color: #6b7280; background: #151515; }
+QLineEdit:focus { border-color: #f5f5f5; }
+QPushButton { background: #151515; border: 1px solid #444; border-radius: 7px; padding: 7px 12px; color: #e5e7eb; }
+QPushButton:hover { border-color: #f5f5f5; }
+QPushButton:disabled { color: #6b7280; background: #101010; }
 QStatusBar { color: #9ca3af; }
 QSplitter::handle { background: #1f1f1f; }
-#compactBox { background: #0b0b0b; border: 1px solid #333; border-radius: 10px; }
-QComboBox { background: #0b0b0b; border: 1px solid #333; border-radius: 7px; padding: 6px; color: #e5e7eb; }
-QComboBox QAbstractItemView { background: #0b0b0b; color: #e5e7eb; selection-background-color: #1d4ed8; }
+QComboBox { background: #0b0b0b; border: 1px solid #444; border-radius: 7px; padding: 6px; color: #e5e7eb; }
+QComboBox QAbstractItemView { background: #0b0b0b; color: #e5e7eb; selection-background-color: #f5f5f5; selection-color: #111111; }
+#compactCard QPushButton#compactMic { background: #f5f5f5; color: #111111; border: none; border-radius: 18px; font-weight: 600; }
+#compactCard QPushButton#compactExpand { background: transparent; color: #f5f5f5; border: 1px solid #f5f5f5; border-radius: 18px; font-size: 20px; }
+#compactCard QPushButton#compactPower, #compactCard QPushButton#compactTheme { background: transparent; border: none; color: #f5f5f5; font-size: 16px; }
+#compactCard QComboBox { background: transparent; color: #f5f5f5; border: 1px solid #f5f5f5; border-radius: 18px; padding: 8px 12px; }
+#compactCard QComboBox QAbstractItemView { background: #111111; color: #f5f5f5; selection-background-color: #f5f5f5; selection-color: #111111; }
+"""
+
+LIGHT_QSS = """
+QMainWindow, QWidget { background: #f7f7f7; color: #111111; }
+#stack { background: transparent; }
+#compactCard, #compactCard QLabel, #compactCard QWidget { background: transparent; }
+QGroupBox { border: 1px solid #d4d4d4; border-radius: 8px; margin-top: 10px; padding-top: 8px; }
+QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #555555; }
+QListWidget { background: #ffffff; border: 1px solid #c8c8c8; border-radius: 8px; padding: 4px; }
+QListWidget::item { padding: 7px 6px; border-radius: 5px; }
+QListWidget::item:selected { background: #111111; color: #ffffff; }
+QTextBrowser { background: #ffffff; border: 1px solid #c8c8c8; border-radius: 8px; padding: 6px; }
+QLineEdit { background: #ffffff; border: 1px solid #c8c8c8; border-radius: 7px; padding: 7px; color: #111111; }
+QLineEdit:focus { border-color: #111111; }
+QPushButton { background: #ffffff; border: 1px solid #111111; border-radius: 7px; padding: 7px 12px; color: #111111; }
+QPushButton:hover { background: #111111; color: #ffffff; }
+QPushButton:disabled { color: #9ca3af; background: #eeeeee; }
+QStatusBar { color: #555555; }
+QSplitter::handle { background: #dddddd; }
+QComboBox { background: #ffffff; border: 1px solid #c8c8c8; border-radius: 7px; padding: 6px; color: #111111; }
+QComboBox QAbstractItemView { background: #ffffff; color: #111111; selection-background-color: #111111; selection-color: #ffffff; }
+#compactCard QPushButton#compactMic { background: #111111; color: #ffffff; border: none; border-radius: 18px; font-weight: 600; }
+#compactCard QPushButton#compactExpand { background: transparent; color: #111111; border: 1px solid #111111; border-radius: 18px; font-size: 20px; }
+#compactCard QPushButton#compactPower, #compactCard QPushButton#compactTheme { background: transparent; border: none; color: #111111; font-size: 16px; }
+#compactCard QComboBox { background: transparent; color: #111111; border: 1px solid #111111; border-radius: 18px; padding: 8px 12px; }
+#compactCard QComboBox QAbstractItemView { background: #ffffff; color: #111111; selection-background-color: #111111; selection-color: #ffffff; }
 """
