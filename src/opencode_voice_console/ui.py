@@ -823,11 +823,28 @@ class MainWindow(QMainWindow):
                 """
             )
 
+    @staticmethod
+    def _last_opened_label(ms: int) -> str:
+        """Short relative label for the last time a session was opened in the UI."""
+        if ms <= 0:
+            return "never opened here"
+        seconds = max(0, int(time.time() - ms / 1000))
+        if seconds < 60:
+            return "opened just now"
+        if seconds < 3600:
+            return f"opened {seconds // 60}m ago"
+        if seconds < 86400:
+            return f"opened {seconds // 3600}h ago"
+        return f"opened {seconds // 86400}d ago"
+
     def _rebuild_compact_sessions(self) -> None:
         combo = self.compact_combo
         signature = (
             self._ink,
-            tuple((session.id, session.title) for session in self.sessions),
+            tuple(
+                (session.id, session.title, session.viewed)
+                for session in self.sessions
+            ),
         )
         if signature == self._compact_combo_signature and combo.count():
             self._sync_compact_selection()
@@ -842,7 +859,11 @@ class MainWindow(QMainWindow):
                 session.id,
             )
             index = combo.count() - 1
-            combo.setItemData(index, session.title, Qt.ItemDataRole.ToolTipRole)
+            combo.setItemData(
+                index,
+                f"{session.title}\n{self._last_opened_label(session.viewed)}",
+                Qt.ItemDataRole.ToolTipRole,
+            )
         index = combo.findData(self.active_id)
         if index < 0 and combo.count():
             index = 0
@@ -1192,7 +1213,8 @@ class MainWindow(QMainWindow):
                 item.setFont(font)
             item.setToolTip(
                 f"{session.title}\n{session.directory}\n{session.model_label}\n"
-                f"{'working' if session.busy else 'idle'}"
+                f"{'working' if session.busy else 'idle'}\n"
+                f"{self._last_opened_label(session.viewed)}"
             )
             self.list.addItem(item)
             if session.id == self.active_id:

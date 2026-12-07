@@ -4,7 +4,7 @@ import queue
 from pathlib import Path
 
 from opencode_voice_console.hex_mic import capture_is_active
-from opencode_voice_console.opencode import Message, Session
+from opencode_voice_console.opencode import Message, OpenCodeClient, Session
 from opencode_voice_console.prompts import build_instructions, sanitize_for_speech
 from opencode_voice_console.tools import TOOL_SCHEMAS, ToolExecutor
 from opencode_voice_console.ui import MainWindow
@@ -89,6 +89,25 @@ def test_playback_buffer_primes_and_finishes() -> None:
     out = bytearray(4000)
     buffer.write(out)
     buffer.clear()
+
+
+def test_sessions_are_sorted_by_most_recently_opened() -> None:
+    client = OpenCodeClient.__new__(OpenCodeClient)
+    rows = [
+        {"id": "agent", "title": "Agent churn", "time": {"updated": 9000}},
+        {"id": "old", "title": "Opened yesterday", "time": {"viewed": 2000, "updated": 100}},
+        {"id": "new", "title": "Opened just now", "time": {"viewed": 8000, "updated": 50}},
+        {"id": "archived", "title": "Archived", "time": {"viewed": 9999, "archived": True}},
+    ]
+    client._json = lambda method, path, **kwargs: {"data": rows}  # type: ignore[method-assign]
+    sessions = client.list_sessions(limit=10)
+    assert [s.title for s in sessions] == [
+        "Opened just now",
+        "Opened yesterday",
+        "Agent churn",
+    ]
+    assert sessions[0].viewed == 8000
+    assert MainWindow._last_opened_label(0) == "never opened here"
 
 
 def test_playback_level_is_sampled_from_output_audio() -> None:

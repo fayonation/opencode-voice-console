@@ -17,8 +17,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "name": "list_sessions",
         "description": (
-            "List the OpenCode sessions on this machine. Use this when the user asks what "
-            "sessions exist, or before selecting one by name."
+            "List the OpenCode sessions on this machine, most recently opened first. "
+            "Use this when the user asks what sessions exist, or before selecting one by name."
         ),
         "parameters": {
             "type": "object",
@@ -263,6 +263,7 @@ class ToolExecutor:
                     "model": session.model_label,
                     "status": "working" if session.busy else "idle",
                     "last_updated": _iso_time(session.updated),
+                    "last_opened": _iso_time(session.viewed),
                     "active": bool(active and active.id == session.id),
                 }
                 for session in sessions[:limit]

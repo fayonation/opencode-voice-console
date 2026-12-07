@@ -16,7 +16,7 @@ cloud realtime experience. This project is the local alternative:
 
 - Kokoro / Parakeet / Qwen4 voice stack already running on this machine
 - OpenCode's HTTP API on `127.0.0.1:49374`
-- a small desktop window with a session list and live captions
+- a small desktop window with a session list (most recently opened first) and live captions
 - no account login for the voice console
 - no secrets in this repository
 
@@ -215,6 +215,13 @@ idle. For a quick status question it reads the session and summarizes.
 
 Tool results deliberately omit session/message IDs: the voice model addresses
 sessions by title, so it has nothing long to read aloud.
+
+Both the list in the full window and the compact card's session dropdown are
+ordered by **most recently opened**, so you can pick up where you left off.
+Sessions created by background agents are never opened in the UI; they fall
+below the ones you have actually used, ordered by their last activity. Hover a
+session to see when it was last opened, and the voice `list_sessions` tool
+returns the same order with a `last_opened` field.
 
 Saying "mute", "be quiet", "hush", or "stop listening" mutes the microphone
 without a confirmation round-trip. The same intent is also intercepted from the

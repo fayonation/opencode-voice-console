@@ -25,6 +25,7 @@ class Session:
     busy: bool
     updated: int
     raw: dict[str, Any]
+    viewed: int = 0
 
     @classmethod
     def from_api(cls, data: dict[str, Any]) -> "Session":
@@ -42,6 +43,7 @@ class Session:
             busy=busy_at > 0 and busy_at > idle_at,
             updated=int(times.get("updated") or 0),
             raw=data,
+            viewed=int(times.get("viewed") or 0),
         )
 
     @property
@@ -157,7 +159,10 @@ class OpenCodeClient:
         rows = payload.get("data") or []
         sessions = [Session.from_api(row) for row in rows if isinstance(row, dict)]
         sessions = [s for s in sessions if not (s.raw.get("time") or {}).get("archived")]
-        sessions.sort(key=lambda s: s.updated, reverse=True)
+        # Most recently opened first. Sessions created by background agents
+        # have no viewed timestamp, so they fall below the ones actually used;
+        # their last activity breaks ties.
+        sessions.sort(key=lambda s: (s.viewed, s.updated), reverse=True)
         return sessions
 
     def get_session(self, session_id: str) -> Session:
