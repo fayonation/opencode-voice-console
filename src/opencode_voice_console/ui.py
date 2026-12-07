@@ -44,8 +44,24 @@ from .prompts import build_instructions, sanitize_for_speech
 from .state import SessionState
 from .tools import ToolExecutor
 from .voice import VoiceClient
-from .voice_profile import apply_voice_profile, running_lang, running_voice, unit_voice
-from .voices import DEFAULT_VOICE, VOICE_BY_ID, VOICE_OPTIONS, voice_option
+from .voice_preview import generate_preview, play_preview, preview_path
+from .voice_profile import (
+    apply_voice_profile,
+    running_lang,
+    running_speed,
+    running_voice,
+    unit_speed,
+    unit_voice,
+)
+from .voices import (
+    DEFAULT_SPEED,
+    DEFAULT_VOICE,
+    SPEED_OPTIONS,
+    VOICE_BY_ID,
+    VOICE_OPTIONS,
+    speed_label,
+    voice_option,
+)
 
 
 @dataclass
@@ -85,8 +101,15 @@ class MainWindow(QMainWindow):
             configured_voice if configured_voice in VOICE_BY_ID else DEFAULT_VOICE
         )
         self.voice_lang = voice_option(self.voice_name).lang
+        try:
+            saved_speed = float(self.settings.value("voice_speed", DEFAULT_SPEED))
+        except (TypeError, ValueError):
+            saved_speed = DEFAULT_SPEED
+        self.voice_speed = max(0.5, min(2.0, saved_speed))
         self._voice_switching = False
         self._voice_restart_after_switch = False
+        self._previewing = False
+        self._preview_process: subprocess.Popen[bytes] | None = None
         self.hex_mic_busy = False
         self.manual_muted = False
         self._hex_stop = threading.Event()
@@ -191,6 +214,15 @@ class MainWindow(QMainWindow):
         for option in VOICE_OPTIONS:
             self.voice_combo.addItem(option.label, option.id)
         self.voice_combo.currentIndexChanged.connect(self._on_voice_combo)
+        self.speed_combo = QComboBox()
+        self.speed_combo.setToolTip("Kokoro speaking speed")
+        self.speed_combo.setMinimumWidth(72)
+        for speed in SPEED_OPTIONS:
+            self.speed_combo.addItem(speed_label(speed), speed)
+        self.speed_combo.currentIndexChanged.connect(self._on_speed_combo)
+        self.preview_btn = QPushButton("Preview")
+        self.preview_btn.setToolTip("Hear the selected Kokoro voice and speed")
+        self.preview_btn.clicked.connect(lambda: self._preview_voice(self.voice_name))
         self.compact_btn = QPushButton("Compact")
         self.compact_btn.clicked.connect(lambda: self.set_compact(True))
         self.theme_btn = QPushButton("Light")
@@ -201,6 +233,8 @@ class MainWindow(QMainWindow):
         controls.addWidget(self.stop_voice_btn)
         controls.addWidget(self.mute_btn)
         controls.addWidget(self.voice_combo)
+        controls.addWidget(self.speed_combo)
+        controls.addWidget(self.preview_btn)
         controls.addWidget(self.compact_btn)
         controls.addWidget(self.theme_btn)
         controls.addWidget(self.voice_status, 1)
@@ -720,6 +754,8 @@ class MainWindow(QMainWindow):
         if busy == self.hex_mic_busy:
             return
         self.hex_mic_busy = busy
+        if busy:
+            self._stop_preview_process()
         running = self.voice is not None and self.voice.running
         if busy and running and self.voice is not None:
             self.voice.cancel_response()
@@ -831,6 +867,13 @@ class MainWindow(QMainWindow):
             )
             + " Changing it restarts the voice service when Loki is awake."
         )
+        speed_index = self.speed_combo.findData(self.voice_speed)
+        if speed_index < 0:
+            speed_index = self.speed_combo.findData(DEFAULT_SPEED)
+        if speed_index >= 0 and self.speed_combo.currentIndex() != speed_index:
+            self.speed_combo.blockSignals(True)
+            self.speed_combo.setCurrentIndex(speed_index)
+            self.speed_combo.blockSignals(False)
 
     def _on_voice_combo(self, index: int) -> None:
         if index < 0:
@@ -838,6 +881,38 @@ class MainWindow(QMainWindow):
         voice_id = str(self.voice_combo.itemData(index) or "")
         if voice_id and voice_id != self.voice_name:
             self._select_voice(voice_id)
+
+    def _on_speed_combo(self, index: int) -> None:
+        if index < 0:
+            return
+        try:
+            speed = float(self.speed_combo.itemData(index))
+        except (TypeError, ValueError):
+            return
+        self._select_speed(speed)
+
+    def _select_speed(self, speed: float) -> None:
+        speed = max(0.5, min(2.0, round(float(speed), 2)))
+        if abs(speed - self.voice_speed) < 0.001:
+            self._sync_voice_widgets()
+            return
+        if self._voice_switching:
+            self._sync_voice_widgets()
+            self._status("A voice change is already in progress.", error=True)
+            return
+        was_running = self.voice is not None and self.voice.running
+        self.voice_speed = speed
+        self.settings.setValue("voice_speed", speed)
+        self._sync_voice_widgets()
+        if was_running:
+            self.stop_voice()
+            self._voice_restart_after_switch = True
+            self._switch_voice_profile()
+        else:
+            self._voice_restart_after_switch = False
+            self._status(
+                f"Voice speed set to {speed_label(speed)}. Wake Loki to use it."
+            )
 
     def _select_voice(self, voice_id: str) -> None:
         option = VOICE_BY_ID.get(voice_id)
@@ -870,11 +945,21 @@ class MainWindow(QMainWindow):
         desired = self.voice_name
         live = running_voice()
         live_lang = running_lang() if live else None
-        if live == desired and (live_lang in (None, self.voice_lang)):
+        live_speed = running_speed() if live else None
+        if live is not None and live_speed is None:
+            live_speed = 1.0
+        speed_matches = live_speed is None or abs(live_speed - self.voice_speed) < 0.005
+        if live == desired and (live_lang in (None, self.voice_lang)) and speed_matches:
             return True
         if live is None:
             configured = unit_voice()
-            if configured in (None, desired):
+            configured_speed = unit_speed()
+            if configured is not None and configured_speed is None:
+                configured_speed = 1.0
+            if configured in (None, desired) and (
+                configured_speed is None
+                or abs(configured_speed - self.voice_speed) < 0.005
+            ):
                 return True
         if self._voice_switching:
             return False
@@ -887,23 +972,85 @@ class MainWindow(QMainWindow):
             return
         self._voice_switching = True
         self.voice_combo.setEnabled(False)
+        self.speed_combo.setEnabled(False)
         self._set_voice_status("Switching voice…")
         port = urlparse(self.config.voice_url).port or 8766
         threading.Thread(
             target=self._voice_profile_worker,
-            args=(self.voice_name, self.voice_lang, port),
+            args=(self.voice_name, self.voice_lang, self.voice_speed, port),
             name="voice-profile",
             daemon=True,
         ).start()
 
-    def _voice_profile_worker(self, voice: str, lang: str, port: int) -> None:
+    def _voice_profile_worker(
+        self, voice: str, lang: str, speed: float, port: int
+    ) -> None:
         try:
-            ok, detail = apply_voice_profile(voice, lang, port)
+            ok, detail = apply_voice_profile(voice, lang, port, speed=speed)
         except Exception as exc:
             ok, detail = False, f"{type(exc).__name__}: {exc}"
         self.ui_events.put(
             {"type": "voice_profile", "ok": ok, "detail": str(detail)[-500:]}
         )
+
+    # -- voice previews -------------------------------------------
+
+    def _stop_preview_process(self) -> None:
+        if self._preview_process is not None and self._preview_process.poll() is None:
+            try:
+                self._preview_process.terminate()
+            except OSError:
+                pass
+        self._preview_process = None
+
+    def _preview_voice(self, voice_id: str) -> None:
+        option = VOICE_BY_ID.get(voice_id)
+        if option is None:
+            return
+        self._stop_preview_process()
+        if self.voice is not None and self.voice.running:
+            self.voice.cancel_response()
+        path = preview_path(voice_id, self.voice_speed)
+        if path.exists() and path.stat().st_size > 1000:
+            self._play_preview(str(path), option)
+            return
+        if self._previewing:
+            self._status("A voice preview is already being prepared.", error=True)
+            return
+        self._previewing = True
+        self._status(f"Preparing {option.label} preview…")
+        threading.Thread(
+            target=self._preview_worker,
+            args=(voice_id, option.lang, self.voice_speed),
+            name="voice-preview",
+            daemon=True,
+        ).start()
+
+    def _preview_worker(self, voice_id: str, lang: str, speed: float) -> None:
+        try:
+            ok, detail = generate_preview(voice_id, lang, speed)
+        except Exception as exc:
+            ok, detail = False, f"{type(exc).__name__}: {exc}"
+        self.ui_events.put(
+            {
+                "type": "voice_preview",
+                "ok": ok,
+                "voice": voice_id,
+                "detail": str(detail)[-500:],
+            }
+        )
+
+    def _play_preview(self, path: str, option: Any) -> None:
+        process = play_preview(path)
+        if process is None:
+            self._status(
+                "No local WAV player found (paplay, pw-play, or aplay).",
+                error=True,
+            )
+            return
+        self._preview_process = process
+        self._status(f"Playing {option.label} preview…")
+        threading.Thread(target=process.wait, name="voice-preview-play", daemon=True).start()
 
     def _show_compact_menu(self, position: Any) -> None:
         menu = QMenu(self)
@@ -934,6 +1081,25 @@ class MainWindow(QMainWindow):
                 lambda _checked=False, voice_id=option.id: self._select_voice(voice_id)
             )
             group.addAction(action)
+        preview_menu = menu.addMenu("Preview voice")
+        for option in VOICE_OPTIONS:
+            preview_menu.addAction(
+                option.label,
+                lambda _checked=False, voice_id=option.id: self._preview_voice(
+                    voice_id
+                ),
+            )
+        speed_menu = menu.addMenu("Speed")
+        speed_group = QActionGroup(speed_menu)
+        speed_group.setExclusive(True)
+        for speed in SPEED_OPTIONS:
+            action = speed_menu.addAction(speed_label(speed))
+            action.setCheckable(True)
+            action.setChecked(abs(speed - self.voice_speed) < 0.005)
+            action.triggered.connect(
+                lambda _checked=False, value=speed: self._select_speed(value)
+            )
+            speed_group.addAction(action)
         menu.addSeparator()
         running = self.voice is not None and self.voice.running
         if self.hex_mic_busy:
@@ -1181,6 +1347,7 @@ class MainWindow(QMainWindow):
     def start_voice(self) -> None:
         if self.voice is not None and self.voice.running:
             return
+        self._stop_preview_process()
         if not self.config.opencode_password:
             QMessageBox.warning(
                 self,
@@ -1781,6 +1948,7 @@ class MainWindow(QMainWindow):
             elif kind == "voice_profile":
                 self._voice_switching = False
                 self.voice_combo.setEnabled(True)
+                self.speed_combo.setEnabled(True)
                 ok = bool(event.get("ok"))
                 detail = str(event.get("detail") or "")
                 if ok:
@@ -1793,6 +1961,17 @@ class MainWindow(QMainWindow):
                     self._voice_restart_after_switch = False
                     self._set_voice_status("Voice switch failed", error=True)
                     self._status(f"Voice switch: {detail}", error=True)
+            elif kind == "voice_preview":
+                self._previewing = False
+                voice_id = str(event.get("voice") or "")
+                option = VOICE_BY_ID.get(voice_id)
+                if bool(event.get("ok")) and option is not None:
+                    self._play_preview(str(event.get("detail") or ""), option)
+                else:
+                    self._status(
+                        f"Voice preview: {event.get('detail') or 'failed'}",
+                        error=True,
+                    )
             elif kind == "model_ready":
                 self._model_loading = False
                 self.start_voice()
@@ -1820,6 +1999,7 @@ class MainWindow(QMainWindow):
         try:
             self._remember_compact_position()
             self._hex_stop.set()
+            self._stop_preview_process()
             if self.voice is not None:
                 self.voice.stop()
             self.client.close()

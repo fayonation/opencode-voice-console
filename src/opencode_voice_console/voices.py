@@ -3,6 +3,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 DEFAULT_VOICE = "bm_george"
+DEFAULT_SPEED = 1.15
+
+SPEED_OPTIONS: tuple[float, ...] = (1.0, 1.05, 1.1, 1.15, 1.2, 1.25, 1.3, 1.4)
+
+
+def speed_label(speed: float) -> str:
+    return f"{speed:.2f}×"
 
 
 @dataclass(frozen=True)

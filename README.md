@@ -135,8 +135,18 @@ the compact card and use **Voice**. The choice is saved. When Loki is awake, a
 change restarts the speech-to-speech service so the new Kokoro voice is loaded;
 the app then reconnects by itself.
 
-The first voice change updates the user's `s2s-agent.service` to read
-`S2S_KOKORO_VOICE` / `S2S_KOKORO_LANG` from
+The **Speed** dropdown sets Kokoro's speaking rate. The default is **1.15×**,
+a little quicker than the stock 1.0. Like a voice change, a speed change while
+Loki is awake restarts the voice service and reconnects.
+
+Press **Preview**, or use **right-click card → Preview voice**, to hear a cached
+sample without changing the active voice. Samples are generated locally with
+the same Kokoro setup and stored under
+`~/.local/share/opencode-voice-console/voice-previews`. If Kokoro is not in
+`~/.venvs/s2s`, set `KOKORO_PYTHON` to the Python that has `kokoro` installed.
+
+The first voice or speed change updates the user's `s2s-agent.service` to read
+`S2S_KOKORO_VOICE` / `S2S_KOKORO_LANG` / `S2S_KOKORO_SPEED` from
 `~/.config/opencode-voice-console/voice.env`. The original unit is kept as
 `s2s-agent.service.voice-backup`; the OpenCode/LLM key file is untouched.
 
@@ -154,6 +164,15 @@ yields automatically while Hex is recording:
 
 Clicking mute while Hex holds the microphone explains that Hex is using it
 instead of fighting for the device.
+
+## Loki's personality
+
+The concierge is **Loki**, a playful trickster with a joker's timing — not a
+clown. The prompt asks for dry wit, one light touch per turn, a little theatrical
+relish, and card/heist imagery used sparingly. It never jokes about failures,
+security, private data, lost work, or the user's frustration; when something is
+serious, the act drops immediately and the answer is plain and useful. Session
+replies are still summarized for the ear, never read as code or IDs.
 
 ## How it works
 
@@ -218,6 +237,8 @@ the handoff/Lucide style. Nothing is downloaded at runtime.
 - [x] Mute button and voice-command mute
 - [x] Compact Loki card with card-suit sphere, theme toggle, wake pill, session selector, expand
 - [x] British and French Kokoro voice picker
+- [x] Adjustable Kokoro speed (default 1.15×) with local voice previews
+- [x] Loki trickster/joker personality with a serious-mode escape hatch
 - [x] Automatic Hex microphone handoff (pause, cancel speech, resume)
 - [x] Frameless rounded card with transparent corners and compositor drag
 - [x] Starts compact by default; desktop launcher raises the live instance

@@ -8,7 +8,13 @@ from opencode_voice_console.prompts import build_instructions, sanitize_for_spee
 from opencode_voice_console.tools import TOOL_SCHEMAS, ToolExecutor
 from opencode_voice_console.ui import MainWindow
 from opencode_voice_console.voice import PlaybackBuffer
-from opencode_voice_console.voice_profile import ensure_unit_env, unit_voice, write_voice_env
+from opencode_voice_console.voice_preview import preview_path, preview_text
+from opencode_voice_console.voice_profile import (
+    ensure_unit_env,
+    unit_speed,
+    unit_voice,
+    write_voice_env,
+)
 from opencode_voice_console.voices import VOICE_BY_ID
 
 
@@ -152,6 +158,8 @@ def test_instructions_do_not_inject_session_ids_or_paths() -> None:
     assert "ses_" not in text
     assert "/home/fay" not in text
     assert "session S-E-S" in text  # only the explicit negative example
+    assert "Loki" in text
+    assert "joker" in text.lower()
 
 
 def test_list_sessions_tool_hides_ids() -> None:
@@ -210,9 +218,11 @@ def test_voice_profile_templates_unit_and_env(tmp_path: Path) -> None:
     text = unit.read_text(encoding="utf-8")
     assert "${S2S_KOKORO_VOICE}" in text
     assert "${S2S_KOKORO_LANG}" in text
+    assert "${S2S_KOKORO_SPEED}" in text
     assert "voice.env" in text
-    write_voice_env("ff_siwis", "f", env)
+    write_voice_env("ff_siwis", "f", env, speed=1.2)
     assert unit_voice(unit, env) == "ff_siwis"
+    assert unit_speed(unit, env) == 1.2
 
 
 def test_french_voice_adds_language_instruction() -> None:
@@ -228,3 +238,5 @@ def test_french_voice_adds_language_instruction() -> None:
     )
     assert "Speak French" in build_instructions(session, language="f")
     assert "ff_siwis" in VOICE_BY_ID
+    assert preview_text("f") != preview_text("b")
+    assert "1.15" in str(preview_path("bm_george", 1.15))
