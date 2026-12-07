@@ -112,10 +112,21 @@ idle. For a quick status question it reads the session and summarizes.
 - [x] Send work to the selected session
 - [x] Announce completed work
 - [x] Text fallback for voice and direct session messages
+- [x] Desktop launcher
 - [ ] Device pickers
 - [ ] Session creation / model picker
 - [ ] Deeper progress narration
 - [ ] Packaging
+
+## Known limitations
+
+- The speech-to-speech server has one pipeline slot. Run one voice client at a time
+  (this app, the terminal client, or the test browser page).
+- The app does not echo-cancel. Use headphones for reliable barge-in; otherwise
+  speakers can be picked up as speech.
+- The fast voice model is a concierge. It can read, send, switch, wait, and
+  interrupt sessions; it does not edit files or run commands itself.
+- Session creation and model switching are not in this MVP yet.
 
 ## Security / privacy
 

@@ -7,7 +7,7 @@ from .opencode import Message, OpenCodeClient, OpenCodeError, Session
 from .state import SessionState
 
 ToolCallback = Callable[[Session], None]
-SentCallback = Callable[[Session, int], None]
+SentCallback = Callable[[Session, int, str], None]
 AnsweredCallback = Callable[[str], None]
 
 
@@ -255,16 +255,18 @@ class ToolExecutor:
             raise ValueError("delivery must be 'queue' or 'steer'")
         session = self._resolve(arguments)
         was_busy = session.busy
-        self.client.prompt(session.id, text, delivery=delivery)
-        sent_ms = int(time.time() * 1000)
+        sent = self.client.prompt(session.id, text, delivery=delivery)
+        prompt_id = str(sent.get("id") or "")
+        sent_ms = int((sent.get("time") or {}).get("created") or (time.time() * 1000))
         if self.on_sent:
-            self.on_sent(session, sent_ms)
+            self.on_sent(session, sent_ms, prompt_id)
         return {
             "sent": True,
             "session_id": session.id,
             "title": session.title,
             "delivery": delivery,
             "was_busy": was_busy,
+            "prompt_id": prompt_id,
             "note": (
                 "Queued behind the session's current work."
                 if was_busy and delivery == "queue"

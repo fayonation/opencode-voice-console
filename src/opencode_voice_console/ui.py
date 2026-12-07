@@ -39,6 +39,7 @@ class PendingSend:
     session_id: str
     title: str
     sent_ms: int
+    prompt_id: str
     created_at: float
 
 
@@ -401,12 +402,13 @@ class MainWindow(QMainWindow):
             on_select=lambda session: self.ui_events.put(
                 {"type": "select", "session_id": session.id}
             ),
-            on_sent=lambda session, sent_ms: self.ui_events.put(
+            on_sent=lambda session, sent_ms, prompt_id: self.ui_events.put(
                 {
                     "type": "sent",
                     "session_id": session.id,
                     "title": session.title,
                     "sent_ms": sent_ms,
+                    "prompt_id": prompt_id,
                 }
             ),
             on_answered=lambda session_id: self.ui_events.put(
@@ -575,6 +577,16 @@ class MainWindow(QMainWindow):
             if session.busy:
                 continue
             try:
+                users = self.client.messages(
+                    pending.session_id, limit=10, message_type="user"
+                )
+            except Exception:
+                continue
+            if pending.prompt_id and (not users or users[-1].id != pending.prompt_id):
+                # Our prompt is still queued behind earlier work, or a newer user
+                # message superseded it. Do not announce an older reply for it.
+                continue
+            try:
                 reply = self.client.latest_assistant_reply(
                     pending.session_id, pending.sent_ms
                 )
@@ -622,6 +634,7 @@ class MainWindow(QMainWindow):
                     session_id=str(event["session_id"]),
                     title=str(event.get("title") or "session"),
                     sent_ms=int(event.get("sent_ms") or 0),
+                    prompt_id=str(event.get("prompt_id") or ""),
                     created_at=time.monotonic(),
                 )
                 self._status(f"Sent to {event.get('title')}")
@@ -639,15 +652,17 @@ class MainWindow(QMainWindow):
             self._status("Select a session first.", error=True)
             return
         try:
-            self.client.prompt(session.id, text, delivery="queue")
+            sent = self.client.prompt(session.id, text, delivery="queue")
         except (OpenCodeError, Exception) as exc:
             self._status(f"Send failed: {exc}", error=True)
             return
-        sent_ms = int(time.time() * 1000)
+        sent_ms = int((sent.get("time") or {}).get("created") or (time.time() * 1000))
+        prompt_id = str(sent.get("id") or "")
         self.pending[session.id] = PendingSend(
             session_id=session.id,
             title=session.title,
             sent_ms=sent_ms,
+            prompt_id=prompt_id,
             created_at=time.monotonic(),
         )
         self.direct_input.clear()

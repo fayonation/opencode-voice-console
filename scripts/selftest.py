@@ -45,7 +45,7 @@ def voice_test(client: OpenCodeClient, state: SessionState) -> None:
         client,
         state,
         on_select=lambda s: print("SELECT", s.title, flush=True),
-        on_sent=lambda s, ms: print("SENT", s.title, ms, flush=True),
+        on_sent=lambda s, ms, pid: print("SENT", s.title, ms, pid, flush=True),
         on_answered=lambda sid: print("ANSWERED", sid, flush=True),
     )
     voice = VoiceClient(
