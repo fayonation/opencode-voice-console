@@ -103,6 +103,7 @@ class VoiceClient:
         self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="voice-tool")
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._input_stream: Any = None
         self._connected = threading.Event()
         self._assistant_text = ""
         self._running = False
@@ -144,6 +145,36 @@ class VoiceClient:
 
     def set_muted(self, muted: bool) -> None:
         self._muted = bool(muted)
+        if self._muted:
+            while True:
+                try:
+                    self._mic.get_nowait()
+                except queue.Empty:
+                    break
+
+    def cancel_response(self) -> None:
+        """Stop the current spoken reply, for example when Hex takes the mic."""
+        self._playback.clear()
+        if self._running:
+            self._out.put({"type": "response.cancel"})
+
+    def _sync_input_stream(self) -> None:
+        stream = self._input_stream
+        if stream is None:
+            return
+        try:
+            active = bool(stream.active)
+            if self._muted and active:
+                stream.stop()
+            elif not self._muted and not active:
+                stream.start()
+        except Exception as exc:
+            self._emit(
+                {
+                    "type": "warning",
+                    "text": f"Microphone stream: {type(exc).__name__}: {exc}",
+                }
+            )
 
     def send_text(self, text: str) -> bool:
         if not self._running:
@@ -246,12 +277,14 @@ class VoiceClient:
                                 callback=mic_callback,
                             )
                         )
+                    self._input_stream = input_stream
                     output_stream.start()
-                    if input_stream is not None:
+                    if input_stream is not None and not self._muted:
                         input_stream.start()
                     self._emit({"type": "status", "text": "Listening"})
 
                     while not self._stop.is_set():
+                        self._sync_input_stream()
                         self._drain_controls(ws)
                         if self._mic_enabled:
                             self._drain_mic(ws)
@@ -283,6 +316,7 @@ class VoiceClient:
         finally:
             self._connected.clear()
             self._running = False
+            self._input_stream = None
             self._playback.clear()
             self._emit({"type": "status", "text": "Voice stopped"})
 

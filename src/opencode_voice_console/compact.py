@@ -31,10 +31,18 @@ class ParticleSphere(QWidget):
         self.angle = 0.0
         self.time = 0.0
         self.dark = True
-        self._points: list[tuple[float, float, float, float, float]] = []
-        for row in range(9):
-            lat = -1.42 + row * 2.84 / 8
-            count = max(3, round(16 * math.cos(lat)))
+        self._points: list[tuple[float, float, float, float, float, int]] = []
+        suits = (
+            self._heart_path(),
+            self._diamond_path(),
+            self._club_path(),
+            self._spade_path(),
+        )
+        self._suits = suits
+        index = 0
+        for row in range(10):
+            lat = -1.45 + row * 2.9 / 9
+            count = max(3, round(18 * math.cos(lat)))
             for column in range(count):
                 lon = 2 * math.pi * column / count
                 self._points.append(
@@ -44,8 +52,10 @@ class ParticleSphere(QWidget):
                         math.cos(lat) * math.cos(lon),
                         lat,
                         lon,
+                        index % len(suits),
                     )
                 )
+                index += 1
         self.clock = QElapsedTimer()
         self.clock.start()
         self.timer = QTimer(self)
@@ -133,6 +143,92 @@ class ParticleSphere(QWidget):
         self.level += (target - self.level) * (1 - math.exp(-dt / tau))
         self.update()
 
+    # -- suit glyphs -----------------------------------------------
+
+    @staticmethod
+    def _heart_path() -> QPainterPath:
+        path = QPainterPath()
+        path.moveTo(0, 0.92)
+        path.cubicTo(-0.5, 0.4, -1.1, -0.05, -1.0, -0.55)
+        path.cubicTo(-0.92, -0.95, -0.35, -1.02, 0, -0.55)
+        path.cubicTo(0.35, -1.02, 0.92, -0.95, 1.0, -0.55)
+        path.cubicTo(1.1, -0.05, 0.5, 0.4, 0, 0.92)
+        path.closeSubpath()
+        return path
+
+    @staticmethod
+    def _diamond_path() -> QPainterPath:
+        path = QPainterPath()
+        path.moveTo(0, -1)
+        path.lineTo(0.78, 0)
+        path.lineTo(0, 1)
+        path.lineTo(-0.78, 0)
+        path.closeSubpath()
+        return path
+
+    @staticmethod
+    def _club_path() -> QPainterPath:
+        path = QPainterPath()
+        path.addEllipse(QRectF(-0.9, -0.2, 0.86, 0.86))
+        path.addEllipse(QRectF(0.04, -0.2, 0.86, 0.86))
+        path.addEllipse(QRectF(-0.43, -1.0, 0.86, 0.86))
+        path.addRect(QRectF(-0.2, 0.36, 0.4, 0.9))
+        path.setFillRule(Qt.FillRule.WindingFill)
+        return path
+
+    @staticmethod
+    def _spade_path() -> QPainterPath:
+        path = QPainterPath()
+        path.moveTo(0, -1.02)
+        path.cubicTo(0.55, -0.45, 1.05, -0.1, 0.98, 0.32)
+        path.cubicTo(0.92, 0.7, 0.45, 0.8, 0, 0.48)
+        path.cubicTo(-0.45, 0.8, -0.92, 0.7, -0.98, 0.32)
+        path.cubicTo(-1.05, -0.1, -0.55, -0.45, 0, -1.02)
+        path.closeSubpath()
+        stem = QPainterPath()
+        stem.moveTo(-0.24, 0.3)
+        stem.lineTo(0.24, 0.3)
+        stem.lineTo(0.13, 1.0)
+        stem.lineTo(-0.13, 1.0)
+        stem.closeSubpath()
+        path.addPath(stem)
+        path.setFillRule(Qt.FillRule.WindingFill)
+        return path
+
+    # -- painting --------------------------------------------------
+
+    def _draw_wave_ring(
+        self,
+        painter: QPainter,
+        ink: QColor,
+        activity: float,
+        breathe: float,
+        swallow: float,
+        squash: float,
+    ) -> None:
+        path = QPainterPath()
+        count = 72
+        for index in range(count):
+            phi = math.tau * index / count
+            wave = activity * (
+                0.055 * math.sin(phi * 3 + self.time * 7)
+                + 0.028 * math.sin(phi * 5 - self.time * 5)
+            )
+            radius = 66 * (1 + breathe + swallow + wave)
+            radius = max(54.0, min(81.0, radius))
+            px = radius * math.cos(phi) * squash
+            py = radius * math.sin(phi)
+            if index == 0:
+                path.moveTo(px, py)
+            else:
+                path.lineTo(px, py)
+        path.closeSubpath()
+        ring = QColor(ink)
+        ring.setAlpha(48)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(ring, 0.9))
+        painter.drawPath(path)
+
     def paintEvent(self, _event: Any) -> None:  # noqa: N802
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -142,32 +238,51 @@ class ParticleSphere(QWidget):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor("#f5f5f5") if self.dark else QColor("#000000"))
         cosine, sine = math.cos(self.angle), math.sin(self.angle)
-        activity = self.level if self.state in ("speaking", "listening") else 0.0
-        for x, y, z, lat, lon in self._points:
+        active = self.state in ("speaking", "listening")
+        activity = min(1.0, self.level * 3.0) if active else 0.0
+        breathe = 0.018 * math.sin(self.time * 1.6)
+        swallow = activity * 0.06 * math.sin(self.time * 6.5)
+        squash = 1.0 + activity * 0.035 * math.sin(self.time * 3.2)
+        self._draw_wave_ring(
+            painter,
+            QColor("#f5f5f5") if self.dark else QColor("#000000"),
+            activity,
+            breathe,
+            swallow,
+            squash,
+        )
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#f5f5f5") if self.dark else QColor("#000000"))
+        for x, y, z, lat, lon, suit in self._points:
             xx, zz = x * cosine + z * sine, z * cosine - x * sine
             if zz <= 0:
                 continue
-            wave = (
-                0.14 * activity
-                if self.state == "speaking"
-                else 0.05 * activity
-                if self.state == "listening"
-                else 0.025
-                if self.state == "thinking"
-                else 0.0
+            ripple = activity * (
+                0.13 * math.sin(lat * 5 + lon * 2 + self.time * 7)
+                + 0.05 * math.sin(lat * 9 - self.time * 11 + lon * 3)
             )
-            radius = 66 * (
-                1
-                + 0.012 * math.sin(self.time * math.tau / 4)
-                + 0.04 * activity
-                + wave * math.sin(lat * 8 + self.time * 9 + lon * 2)
-            )
-            dot = (1 + 6.5 * zz) * (1 + 0.25 * activity)
-            radial = dot * (0.35 + 0.65 * zz)
+            if self.state == "thinking":
+                ripple += 0.02 * math.sin(self.time * 4 + lat * 4)
+            radius = 66 * (1 + breathe + swallow + ripple)
+            radius = max(54.0, min(81.0, radius))
+            px = radius * xx * squash
+            py = radius * y
+            px += activity * 3.8 * math.sin(lat * 6 + self.time * 8)
+            py += activity * 2.6 * math.sin(lon * 3 + self.time * 5)
+            size = (1.2 + 4.4 * zz) * (1 + 0.38 * activity)
+            size *= 1 + 0.05 * math.sin(self.time * 2.2 + lat * 3)
+            size = max(0.7, size)
+            sx = size * (0.42 + 0.58 * zz)
+            dlat_x = -math.sin(lat) * math.sin(lon)
+            dlat_z = -math.sin(lat) * math.cos(lon)
+            screen_dx = dlat_x * cosine + dlat_z * sine
+            screen_dy = math.cos(lat)
+            tilt = math.degrees(math.atan2(-screen_dx, screen_dy)) * 0.30
             painter.save()
-            painter.translate(radius * xx, radius * y)
-            painter.rotate(math.degrees(math.atan2(y, xx)))
-            painter.drawEllipse(QRectF(-radial, -dot, 2 * radial, 2 * dot))
+            painter.translate(px, py)
+            painter.rotate(tilt)
+            painter.scale(max(0.1, sx), max(0.1, size))
+            painter.drawPath(self._suits[suit])
             painter.restore()
         painter.end()
 
@@ -294,14 +409,9 @@ class LokiCard(QWidget):
         painter.drawPath(path)
         self._fading_line(painter, (24, 409), (83, 409), ink, solid_at_start=True)
 
-        # Bottom-right short strokes, mirroring the top-left pair.
-        self._fading_line(painter, (289, 395), (289, 305), ink, solid_at_start=True)
-        path = QPainterPath()
-        path.moveTo(289, 395)
-        path.quadTo(289, 409, 276, 409)
-        painter.setPen(QPen(ink, 1.1))
-        painter.drawPath(path)
-        self._fading_line(painter, (276, 409), (217, 409), ink, solid_at_start=True)
+        # Bottom-right short strokes, stopping before the jester hat.
+        self._fading_line(painter, (289, 305), (289, 370), ink, solid_at_start=True)
+        self._fading_line(painter, (246, 409), (217, 409), ink, solid_at_start=True)
 
     def _draw_divider(self, painter: QPainter, ink: QColor) -> None:
         self._fading_line(painter, (103, 266), (141, 266), ink, solid_at_start=False)

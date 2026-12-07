@@ -1,0 +1,70 @@
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import threading
+from queue import Queue
+from typing import Any
+
+
+def capture_is_active(payload: dict[str, Any]) -> bool:
+    """Interpret `hex status --json` without assuming one exact version."""
+    capture = payload.get("capture") or {}
+    meeting = payload.get("meeting") or {}
+    if capture.get("recording"):
+        return True
+    if str(capture.get("state") or "").lower() in (
+        "recording",
+        "starting",
+        "capturing",
+    ):
+        return True
+    if str(meeting.get("state") or "").lower() in ("recording", "starting"):
+        return True
+    return False
+
+
+class HexMicWatcher(threading.Thread):
+    """Watch Hex's owner-only CLI so Loki can yield the microphone."""
+
+    def __init__(
+        self,
+        events: "Queue[dict[str, Any]]",
+        stop_event: threading.Event,
+        *,
+        interval: float = 2.5,
+        hex_path: str | None = None,
+    ) -> None:
+        super().__init__(name="hex-mic-watcher", daemon=True)
+        self.events = events
+        self.stop_event = stop_event
+        self.interval = interval
+        self.hex_path = hex_path or shutil.which("hex") or "/home/fay/.local/bin/hex"
+
+    def probe(self) -> bool:
+        try:
+            result = subprocess.run(
+                [self.hex_path, "status", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=2.5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if result.returncode != 0:
+            return False
+        try:
+            payload = json.loads(result.stdout)
+        except (TypeError, ValueError):
+            return False
+        return capture_is_active(payload)
+
+    def run(self) -> None:
+        last: bool | None = None
+        while not self.stop_event.is_set():
+            busy = self.probe()
+            if busy != last:
+                self.events.put({"type": "hex_mic", "busy": busy})
+                last = busy
+            self.stop_event.wait(self.interval)

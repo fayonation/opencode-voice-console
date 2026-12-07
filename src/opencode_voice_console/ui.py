@@ -13,7 +13,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from PySide6.QtCore import QEvent, QSettings, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QGuiApplication
+from PySide6.QtGui import QActionGroup, QColor, QFont, QGuiApplication
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSizePolicy,
@@ -37,11 +38,14 @@ from PySide6.QtWidgets import (
 from .assets import BODY_FONT, DISPLAY_FONT, MONO_FONT, chevron_path, icon
 from .compact import CARD_HEIGHT, CARD_WIDTH, LokiCard, ParticleSphere, StatusPill
 from .config import Config
+from .hex_mic import HexMicWatcher
 from .opencode import Message, OpenCodeClient, OpenCodeError, Session
 from .prompts import build_instructions, sanitize_for_speech
 from .state import SessionState
 from .tools import ToolExecutor
 from .voice import VoiceClient
+from .voice_profile import apply_voice_profile, running_lang, running_voice, unit_voice
+from .voices import DEFAULT_VOICE, VOICE_BY_ID, VOICE_OPTIONS, voice_option
 
 
 @dataclass
@@ -76,6 +80,19 @@ class MainWindow(QMainWindow):
         self._model_loading = False
         self._last_session_render: tuple[Session | None, list[Message]] = (None, [])
         self.settings = QSettings("opencode-voice-console", "voice-console")
+        configured_voice = str(self.settings.value("voice_name", "") or "")
+        self.voice_name = (
+            configured_voice if configured_voice in VOICE_BY_ID else DEFAULT_VOICE
+        )
+        self.voice_lang = voice_option(self.voice_name).lang
+        self._voice_switching = False
+        self._voice_restart_after_switch = False
+        self.hex_mic_busy = False
+        self.manual_muted = False
+        self._hex_stop = threading.Event()
+        self._hex_watcher = HexMicWatcher(
+            self.ui_events, self._hex_stop, interval=3.0
+        )
         self.dark = self._initial_dark()
         self.muted = False
         self._compact = False
@@ -88,11 +105,13 @@ class MainWindow(QMainWindow):
         self.resize(1180, 760)
         self.setMinimumSize(900, 560)
         self._build_ui()
+        self._sync_voice_widgets()
         self.apply_theme(self.dark, save=False)
         self._install_timers()
         self._set_voice_state(False)
         self._update_mute_buttons()
         self.refresh_sessions()
+        self._hex_watcher.start()
 
     # -- layout -----------------------------------------------------
 
@@ -164,6 +183,14 @@ class MainWindow(QMainWindow):
         self.stop_voice_btn.clicked.connect(self.stop_voice)
         self.mute_btn = QPushButton("Mute")
         self.mute_btn.clicked.connect(self.toggle_mute)
+        self.voice_combo = QComboBox()
+        self.voice_combo.setToolTip(
+            "Kokoro voice. Changing it restarts the voice service when Loki is awake."
+        )
+        self.voice_combo.setMinimumWidth(158)
+        for option in VOICE_OPTIONS:
+            self.voice_combo.addItem(option.label, option.id)
+        self.voice_combo.currentIndexChanged.connect(self._on_voice_combo)
         self.compact_btn = QPushButton("Compact")
         self.compact_btn.clicked.connect(lambda: self.set_compact(True))
         self.theme_btn = QPushButton("Light")
@@ -173,6 +200,7 @@ class MainWindow(QMainWindow):
         controls.addWidget(self.start_voice_btn)
         controls.addWidget(self.stop_voice_btn)
         controls.addWidget(self.mute_btn)
+        controls.addWidget(self.voice_combo)
         controls.addWidget(self.compact_btn)
         controls.addWidget(self.theme_btn)
         controls.addWidget(self.voice_status, 1)
@@ -265,6 +293,9 @@ class MainWindow(QMainWindow):
             self.compact_power,
         ):
             widget.raise_()
+        card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        card.customContextMenuRequested.connect(self._show_compact_menu)
+        card.setToolTip("Drag to move · Right-click for voice and actions")
         return card
 
     def _install_timers(self) -> None:
@@ -633,20 +664,67 @@ class MainWindow(QMainWindow):
         if self.voice is None or not self.voice.running:
             self._status("Start voice first.", error=True)
             return
-        self.muted = not self.muted
-        self.voice.set_muted(self.muted)
+        if self.hex_mic_busy:
+            self._set_voice_status("Hex has the microphone")
+            self._status("Hex is using the microphone. Loki will resume automatically.")
+            return
+        self.manual_muted = not self.manual_muted
+        self._apply_mute_state()
+        self._status(
+            "Microphone muted" if self.manual_muted else "Microphone live"
+        )
+
+    def _apply_mute_state(self) -> None:
+        running = self.voice is not None and self.voice.running
+        effective = self.manual_muted or self.hex_mic_busy
+        changed = effective != self.muted
+        self.muted = effective
+        if running and self.voice is not None:
+            self.voice.set_muted(effective)
         self._update_mute_buttons()
-        self.orb.set_state("muted" if self.muted else "listening")
-        self._set_voice_status("Microphone muted" if self.muted else "Listening")
-        self._status("Microphone muted" if self.muted else "Microphone live")
+        if not running:
+            return
+        if self.hex_mic_busy:
+            self.orb.set_state("muted")
+            self._set_voice_status("Hex has the microphone")
+        elif self.manual_muted:
+            self.orb.set_state("muted")
+            self._set_voice_status("Microphone muted")
+        elif changed:
+            if self._assistant_live:
+                self.orb.set_state("speaking")
+                self._set_voice_status("Speaking…")
+            else:
+                self.orb.set_state("listening")
+                self._set_voice_status("Listening")
+
+    def _on_hex_mic(self, busy: bool) -> None:
+        if busy == self.hex_mic_busy:
+            return
+        self.hex_mic_busy = busy
+        running = self.voice is not None and self.voice.running
+        if busy and running and self.voice is not None:
+            self.voice.cancel_response()
+            self._append_voice(
+                "system", "Hex has the microphone; Loki paused."
+            )
+        self._apply_mute_state()
+        if busy:
+            self._status("Hex has the microphone; Loki paused.")
+        elif not self.manual_muted:
+            self._status("Hex released the microphone; Loki listening.")
 
     def _update_mute_buttons(self) -> None:
         running = self.voice is not None and self.voice.running
-        self.mute_btn.setText("Unmute" if self.muted else "Mute")
+        self.mute_btn.setText("Unmute" if self.manual_muted else "Mute")
         if not running:
             self.compact_mic.setIcon(icon("mic", self._card, 18))
             self.compact_mic.setToolTip("Wake up")
             self.compact_status.setToolTip("Wake up")
+        elif self.hex_mic_busy:
+            self.compact_mic.setIcon(icon("mic-off", self._ink, 18))
+            self.compact_mic.setToolTip("Hex has the mic")
+            self.compact_status.setToolTip("Hex has the mic")
         elif self.muted:
             self.compact_mic.setIcon(icon("mic-off", self._ink, 18))
             self.compact_mic.setToolTip("Unmute")
@@ -721,6 +799,142 @@ class MainWindow(QMainWindow):
     def _short_title(title: str, limit: int = 11) -> str:
         clean = " ".join(title.split())
         return clean if len(clean) <= limit else clean[: limit - 1].rstrip() + "…"
+
+    # -- voice selection -------------------------------------------
+
+    def _sync_voice_widgets(self) -> None:
+        index = self.voice_combo.findData(self.voice_name)
+        if index >= 0 and self.voice_combo.currentIndex() != index:
+            self.voice_combo.blockSignals(True)
+            self.voice_combo.setCurrentIndex(index)
+            self.voice_combo.blockSignals(False)
+        option = voice_option(self.voice_name)
+        self.voice_combo.setToolTip(
+            f"{option.label}. "
+            + (
+                "Replies in French."
+                if option.lang == "f"
+                else "British English voice."
+            )
+            + " Changing it restarts the voice service when Loki is awake."
+        )
+
+    def _on_voice_combo(self, index: int) -> None:
+        if index < 0:
+            return
+        voice_id = str(self.voice_combo.itemData(index) or "")
+        if voice_id and voice_id != self.voice_name:
+            self._select_voice(voice_id)
+
+    def _select_voice(self, voice_id: str) -> None:
+        option = VOICE_BY_ID.get(voice_id)
+        if option is None:
+            return
+        if self._voice_switching:
+            self._sync_voice_widgets()
+            self._status("A voice change is already in progress.", error=True)
+            return
+        if voice_id == self.voice_name:
+            self._sync_voice_widgets()
+            return
+
+        was_running = self.voice is not None and self.voice.running
+        self.voice_name = voice_id
+        self.voice_lang = option.lang
+        self.settings.setValue("voice_name", voice_id)
+        self._sync_voice_widgets()
+
+        if was_running:
+            self.stop_voice()
+            self._voice_restart_after_switch = True
+            self._switch_voice_profile()
+        else:
+            self._voice_restart_after_switch = False
+            self._status(f"Voice set to {option.label}. Wake Loki to use it.")
+
+    def _ensure_voice_profile(self) -> bool:
+        """Return True when the service is running or configured with this voice."""
+        desired = self.voice_name
+        live = running_voice()
+        live_lang = running_lang() if live else None
+        if live == desired and (live_lang in (None, self.voice_lang)):
+            return True
+        if live is None:
+            configured = unit_voice()
+            if configured in (None, desired):
+                return True
+        if self._voice_switching:
+            return False
+        self._voice_restart_after_switch = True
+        self._switch_voice_profile()
+        return False
+
+    def _switch_voice_profile(self) -> None:
+        if self._voice_switching:
+            return
+        self._voice_switching = True
+        self.voice_combo.setEnabled(False)
+        self._set_voice_status("Switching voice…")
+        port = urlparse(self.config.voice_url).port or 8766
+        threading.Thread(
+            target=self._voice_profile_worker,
+            args=(self.voice_name, self.voice_lang, port),
+            name="voice-profile",
+            daemon=True,
+        ).start()
+
+    def _voice_profile_worker(self, voice: str, lang: str, port: int) -> None:
+        try:
+            ok, detail = apply_voice_profile(voice, lang, port)
+        except Exception as exc:
+            ok, detail = False, f"{type(exc).__name__}: {exc}"
+        self.ui_events.put(
+            {"type": "voice_profile", "ok": ok, "detail": str(detail)[-500:]}
+        )
+
+    def _show_compact_menu(self, position: Any) -> None:
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            f"""
+            QMenu {{
+                background: {self._card};
+                color: {self._ink};
+                border: 1px solid {self._ink};
+                padding: 4px;
+            }}
+            QMenu::item {{ padding: 6px 22px 6px 18px; }}
+            QMenu::item:selected {{
+                background: {self._ink};
+                color: {self._card};
+            }}
+            QMenu::separator {{ height: 1px; background: {self._ink}; margin: 4px 8px; }}
+            """
+        )
+        voice_menu = menu.addMenu("Voice")
+        group = QActionGroup(voice_menu)
+        group.setExclusive(True)
+        for option in VOICE_OPTIONS:
+            action = voice_menu.addAction(option.label)
+            action.setCheckable(True)
+            action.setChecked(option.id == self.voice_name)
+            action.triggered.connect(
+                lambda _checked=False, voice_id=option.id: self._select_voice(voice_id)
+            )
+            group.addAction(action)
+        menu.addSeparator()
+        running = self.voice is not None and self.voice.running
+        if self.hex_mic_busy:
+            paused = menu.addAction("Hex is using the mic")
+            paused.setEnabled(False)
+        elif running:
+            menu.addAction("Unmute" if self.manual_muted else "Mute", self.toggle_mute)
+        else:
+            menu.addAction("Wake voice", self.start_voice)
+        if running:
+            menu.addAction("Stop voice", self.stop_voice)
+        menu.addAction("Expand", lambda: self.set_compact(False))
+        menu.addAction("Switch theme", self.toggle_theme)
+        menu.exec(self.compact_card.mapToGlobal(position))
 
     def _sync_compact_selection(self) -> None:
         combo = self.compact_combo
@@ -826,7 +1040,9 @@ class MainWindow(QMainWindow):
         self._prime_active_messages()
         self._sync_compact_selection()
         if self.voice is not None and self.voice.running:
-            self.voice.set_instructions(build_instructions(session))
+            self.voice.set_instructions(
+                build_instructions(session, language=self.voice_lang)
+            )
         self._status(f"Active session: {session.title}")
 
     def _update_header(self, session: Session) -> None:
@@ -960,6 +1176,8 @@ class MainWindow(QMainWindow):
                 "check ~/.config/opencode/service.json.",
             )
             return
+        if not self._ensure_voice_profile():
+            return
         if not self._ensure_voice_ready():
             return
 
@@ -988,19 +1206,23 @@ class MainWindow(QMainWindow):
         )
         self.voice = VoiceClient(
             self.config.voice_url,
-            build_instructions(active),
+            build_instructions(active, language=self.voice_lang),
             executor.execute,
             self.voice_events,
             send_rate=self.config.send_rate,
             recv_rate=self.config.recv_rate,
             playback_buffer_ms=self.config.playback_buffer_ms,
         )
-        self.muted = False
+        self.manual_muted = False
+        self.muted = self.hex_mic_busy
         self._update_mute_buttons()
-        self.voice.set_muted(False)
+        self.voice.set_muted(self.muted)
         self._voice_retry_pending = False
         self._set_voice_state(True)
-        self._set_voice_status("Connecting…")
+        self._set_voice_status(
+            "Hex has the microphone" if self.hex_mic_busy else "Connecting…"
+        )
+        self._hex_watcher.interval = 0.8
         self.voice.start()
         self._status("Voice starting…")
 
@@ -1008,7 +1230,9 @@ class MainWindow(QMainWindow):
         if self.voice is not None:
             self.voice.stop()
             self.voice = None
+        self.manual_muted = False
         self.muted = False
+        self._hex_watcher.interval = 3.0
         self._voice_retry_pending = False
         self._set_voice_state(False)
         self._set_voice_status("Voice off")
@@ -1172,6 +1396,7 @@ class MainWindow(QMainWindow):
                 elif text == "Voice stopped":
                     self._set_voice_state(False)
                     self.voice = None
+                    self._hex_watcher.interval = 3.0
                     if self._voice_retry_pending and self._voice_retries < 5:
                         self._voice_retries += 1
                         self._voice_retry_pending = False
@@ -1190,21 +1415,36 @@ class MainWindow(QMainWindow):
                 else:
                     self._set_voice_status("Thinking…")
             elif kind == "assistant_start":
-                self._assistant_live = True
-                self._append_voice("assistant", "")
-                self._set_voice_status("Speaking…")
+                if self.hex_mic_busy:
+                    if self.voice is not None:
+                        self.voice.cancel_response()
+                    self._assistant_live = False
+                    self._set_voice_status("Hex has the microphone")
+                else:
+                    self._assistant_live = True
+                    self._append_voice("assistant", "")
+                    self._set_voice_status("Speaking…")
             elif kind == "assistant_delta":
-                self._update_last_assistant(str(event.get("text") or ""))
-                self._set_voice_status("Speaking…")
+                if self.hex_mic_busy:
+                    self._set_voice_status("Hex has the microphone")
+                else:
+                    self._update_last_assistant(str(event.get("text") or ""))
+                    self._set_voice_status("Speaking…")
             elif kind == "assistant":
-                self._update_last_assistant(str(event.get("text") or ""))
+                if not self.hex_mic_busy:
+                    self._update_last_assistant(str(event.get("text") or ""))
                 self._assistant_live = False
             elif kind == "tool_call":
                 self._set_voice_status("Thinking…")
             elif kind == "tool_result":
                 self._set_voice_status("Working…")
             elif kind == "speech_started":
-                self._set_voice_status("Hearing you…")
+                if self.hex_mic_busy:
+                    if self.voice is not None:
+                        self.voice.cancel_response()
+                    self._set_voice_status("Hex has the microphone")
+                else:
+                    self._set_voice_status("Hearing you…")
             elif kind == "done":
                 self._set_voice_status("Listening")
             elif kind == "warning":
@@ -1343,7 +1583,9 @@ class MainWindow(QMainWindow):
 
     def _set_voice_status(self, text: str, *, error: bool = False) -> None:
         display = text
-        if self.muted and text in ("Listening", "Voice connected"):
+        if self.hex_mic_busy and text in ("Listening", "Voice connected"):
+            display = "Hex has the microphone"
+        elif self.manual_muted and text in ("Listening", "Voice connected"):
             display = "Microphone muted"
         self.voice_status.setText(display)
         color = "#dc2626" if error else ("#9ca3af" if self.dark else "#6b7280")
@@ -1362,6 +1604,8 @@ class MainWindow(QMainWindow):
 
     def _sphere_state(self, text: str) -> str:
         lowered = text.lower()
+        if "hex has the microphone" in lowered:
+            return "muted"
         if "error" in lowered or "failed" in lowered or "closed" in lowered:
             return "error"
         if "speaking" in lowered or "announc" in lowered:
@@ -1377,7 +1621,14 @@ class MainWindow(QMainWindow):
             return "thinking"
         if any(
             word in lowered
-            for word in ("waking", "loading", "connecting", "retrying", "reconnect")
+            for word in (
+                "waking",
+                "loading",
+                "connecting",
+                "retrying",
+                "reconnect",
+                "switching voice",
+            )
         ):
             return "connecting"
         return "ready"
@@ -1385,12 +1636,16 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _compact_status_text(text: str) -> str:
         lowered = text.lower()
+        if "hex has the microphone" in lowered:
+            return "○ Hex has mic"
         if "hearing" in lowered:
             return "● Hearing you..."
         if "speaking" in lowered or "announc" in lowered:
             return "● Speaking..."
         if any(word in lowered for word in ("thinking", "working", "using")):
             return "● Thinking..."
+        if "switching voice" in lowered:
+            return "○ Switching voice..."
         if "muted" in lowered:
             return "○ Muted"
         if any(
@@ -1495,18 +1750,36 @@ class MainWindow(QMainWindow):
                 action = str(event.get("action") or "")
                 if action == "muted" and self.voice is not None and self.voice.running:
                     desired = bool(event.get("value"))
-                    if desired != self.muted:
-                        self.muted = desired
-                        self.voice.set_muted(desired)
-                        self._update_mute_buttons()
-                        self.orb.set_state("muted" if desired else "listening")
-                        self._set_voice_status(
-                            "Microphone muted" if desired else "Listening"
+                    if self.hex_mic_busy:
+                        self._set_voice_status("Hex has the microphone")
+                        self._append_voice(
+                            "system",
+                            "Hex has the microphone; Loki is already paused.",
                         )
+                    else:
+                        self.manual_muted = desired
+                        self._apply_mute_state()
                         self._append_voice(
                             "system",
                             "Microphone muted." if desired else "Microphone live.",
                         )
+            elif kind == "hex_mic":
+                self._on_hex_mic(bool(event.get("busy")))
+            elif kind == "voice_profile":
+                self._voice_switching = False
+                self.voice_combo.setEnabled(True)
+                ok = bool(event.get("ok"))
+                detail = str(event.get("detail") or "")
+                if ok:
+                    if self._voice_restart_after_switch:
+                        self._voice_restart_after_switch = False
+                        self.start_voice()
+                    else:
+                        self._status(f"Voice ready: {detail}")
+                else:
+                    self._voice_restart_after_switch = False
+                    self._set_voice_status("Voice switch failed", error=True)
+                    self._status(f"Voice switch: {detail}", error=True)
             elif kind == "model_ready":
                 self._model_loading = False
                 self.start_voice()
@@ -1533,6 +1806,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: Any) -> None:  # noqa: N802
         try:
             self._remember_compact_position()
+            self._hex_stop.set()
             if self.voice is not None:
                 self.voice.stop()
             self.client.close()

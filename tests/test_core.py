@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+from pathlib import Path
+
+from opencode_voice_console.hex_mic import capture_is_active
 from opencode_voice_console.opencode import Message, Session
 from opencode_voice_console.prompts import build_instructions, sanitize_for_speech
 from opencode_voice_console.tools import TOOL_SCHEMAS, ToolExecutor
 from opencode_voice_console.ui import MainWindow
 from opencode_voice_console.voice import PlaybackBuffer
+from opencode_voice_console.voice_profile import ensure_unit_env, unit_voice, write_voice_env
+from opencode_voice_console.voices import VOICE_BY_ID
 
 
 def test_user_message_uses_top_level_text() -> None:
@@ -180,3 +185,46 @@ def test_voice_tool_schemas_do_not_expose_session_ids() -> None:
     for tool in TOOL_SCHEMAS:
         properties = tool.get("parameters", {}).get("properties", {})
         assert "session_id" not in properties, tool["name"]
+
+
+def test_hex_capture_state_is_interpreted() -> None:
+    assert not capture_is_active({"capture": {"state": "idle"}})
+    assert capture_is_active({"capture": {"state": "recording"}})
+    assert capture_is_active({"capture": {"recording": {"id": "x"}}})
+    assert capture_is_active({"meeting": {"state": "recording"}})
+    assert not capture_is_active({"capture": {"state": "transcribing"}})
+
+
+def test_voice_profile_templates_unit_and_env(tmp_path: Path) -> None:
+    unit = tmp_path / "s2s-agent.service"
+    env = tmp_path / "voice.env"
+    unit.write_text(
+        "[Service]\n"
+        "EnvironmentFile=/home/fay/.config/systemd/user/s2s-agent.env\n"
+        "ExecStart=/usr/bin/speech-to-speech serve "
+        "--tts kokoro --kokoro_voice bm_george --kokoro_lang_code b\n",
+        encoding="utf-8",
+    )
+    ok, detail = ensure_unit_env(unit, env, reload=False)
+    assert ok, detail
+    text = unit.read_text(encoding="utf-8")
+    assert "${S2S_KOKORO_VOICE}" in text
+    assert "${S2S_KOKORO_LANG}" in text
+    assert "voice.env" in text
+    write_voice_env("ff_siwis", "f", env)
+    assert unit_voice(unit, env) == "ff_siwis"
+
+
+def test_french_voice_adds_language_instruction() -> None:
+    session = Session(
+        id="ses_test",
+        title="Demo",
+        directory="/tmp/demo",
+        model="m",
+        provider="p",
+        busy=False,
+        updated=0,
+        raw={},
+    )
+    assert "Speak French" in build_instructions(session, language="f")
+    assert "ff_siwis" in VOICE_BY_ID

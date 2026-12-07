@@ -112,6 +112,49 @@ theme. Toggle light/dark from the card or the full window. When no local model
 is resident, the console starts `liquid-fusion-2b-pool3` as the voice model
 before connecting; if another local model is resident, it adds Fusion alongside.
 
+## Voices
+
+Kokoro is the TTS engine. These voices are downloaded into the local Hugging
+Face cache; the repo does not bundle model weights and nothing is fetched at
+runtime:
+
+| Voice | Language | Notes |
+| --- | --- | --- |
+| `bm_george` | British English | approved default |
+| `bf_emma` | British English | best British grade in the Kokoro table |
+| `bm_fable` | British English | |
+| `bf_isabella` | British English | |
+| `bm_lewis` | British English | |
+| `bf_alice` | British English | |
+| `bf_lily` | British English | |
+| `bm_daniel` | British English | |
+| `ff_siwis` | French | replies in French |
+
+Pick a voice from the **Voice** dropdown in the expanded window, or right-click
+the compact card and use **Voice**. The choice is saved. When Loki is awake, a
+change restarts the speech-to-speech service so the new Kokoro voice is loaded;
+the app then reconnects by itself.
+
+The first voice change updates the user's `s2s-agent.service` to read
+`S2S_KOKORO_VOICE` / `S2S_KOKORO_LANG` from
+`~/.config/opencode-voice-console/voice.env`. The original unit is kept as
+`s2s-agent.service.voice-backup`; the OpenCode/LLM key file is untouched.
+
+## Hex and the microphone
+
+Hex owns push-to-talk on this machine. The console polls `hex status --json` and
+yields automatically while Hex is recording:
+
+- Loki's microphone stream is stopped, not just ignored.
+- Any reply already being spoken is cancelled and its audio buffer cleared.
+- The card shows `○ Hex has mic`.
+- When Hex stops recording, Loki's stream reopens and it listens again.
+- A manual mute is preserved; if you muted Loki yourself, it stays muted after
+  Hex finishes.
+
+Clicking mute while Hex holds the microphone explains that Hex is using it
+instead of fighting for the device.
+
 ## How it works
 
 ```text
@@ -155,8 +198,10 @@ The compact card follows the supplied Loki handoff:
 
 - 300×420 logical pixels, 20px rounded card, transparent exterior corners
 - Pirata One (name), Inter (controls), Space Mono (status)
-- particle-sphere widget with mic/TTS activity, muted and error states
+- card-suit sphere (hearts, clubs, spades, diamonds) that ripples and deforms
+  with microphone and TTS levels; muted/error states freeze it
 - filled mic, outlined session/expand/theme/power controls
+- corner strokes stop short of the jester ornaments instead of running under them
 
 The fonts are bundled under `src/opencode_voice_console/assets/fonts` with their
 OFL licenses. Icons are bundled under `assets/icons`; the simple shell follows
@@ -171,7 +216,9 @@ the handoff/Lucide style. Nothing is downloaded at runtime.
 - [x] Announce completed work
 - [x] Voice-only controls (no extra text inputs)
 - [x] Mute button and voice-command mute
-- [x] Compact Loki card with particle sphere, theme toggle, wake pill, session selector, expand
+- [x] Compact Loki card with card-suit sphere, theme toggle, wake pill, session selector, expand
+- [x] British and French Kokoro voice picker
+- [x] Automatic Hex microphone handoff (pause, cancel speech, resume)
 - [x] Frameless rounded card with transparent corners and compositor drag
 - [x] Starts compact by default; desktop launcher raises the live instance
 - [x] Desktop launcher and systemd user service
@@ -191,6 +238,8 @@ the handoff/Lucide style. Nothing is downloaded at runtime.
 - The fast voice model is a concierge. It can read, send, switch, wait, and
   interrupt sessions; it does not edit files or run commands itself.
 - Session creation and model switching are not in this MVP yet.
+- `ff_siwis` is a French **TTS** voice. The current Parakeet STT profile is
+  English; speaking French into it needs a multilingual ASR model.
 
 ## Security / privacy
 

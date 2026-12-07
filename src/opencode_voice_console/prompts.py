@@ -15,7 +15,7 @@ except OSError:
     )
 
 
-def build_instructions(active: Session | None) -> str:
+def build_instructions(active: Session | None, *, language: str = "en") -> str:
     if active is None:
         active_text = (
             "No OpenCode session is selected yet. Ask the user which session they want, "
@@ -27,6 +27,13 @@ def build_instructions(active: Session | None) -> str:
             f'in the project "{active.project_name}", using {active.model_label}. '
             f"It is currently {'working' if active.busy else 'idle'}."
         )
+    language_line = (
+        "The selected voice is French. Speak French naturally unless the user asks "
+        "for another language. Keep tool calls and session titles in their original "
+        "form; never read identifiers."
+        if language == "f"
+        else "Speak English."
+    )
 
     return f"""You are the voice concierge for OpenCode on this workstation.
 
@@ -35,6 +42,8 @@ session does the real work with its own model and tools. Your job is to talk
 naturally, understand what the user wants, and drive sessions with tools.
 
 {active_text}
+
+{language_line}
 
 Rules:
 - Never claim that a file was created, code was changed, a command ran, or a task
