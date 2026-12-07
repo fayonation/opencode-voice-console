@@ -109,7 +109,7 @@ class VoiceClient:
         self._running = False
         self._muted = False
         self._mic_count = 0
-        self._audio_count = 0
+        self._speaker_count = 0
 
     # -- public API -------------------------------------------------
 
@@ -255,6 +255,7 @@ class VoiceClient:
                     if status:
                         self._emit({"type": "warning", "text": f"Speaker: {status}"})
                     self._playback.write(outdata)
+                    self._sample_playback_level(outdata)
 
                 with ExitStack() as stack:
                     output_stream = stack.enter_context(
@@ -419,9 +420,6 @@ class VoiceClient:
                 except ValueError:
                     self._emit({"type": "warning", "text": "Bad audio chunk from voice server"})
                     return
-                self._audio_count += 1
-                if self._audio_count % 4 == 0:
-                    self._emit({"type": "audio_level", "value": _pcm_level(audio)})
                 self._playback.append(audio)
             return
 
@@ -464,6 +462,19 @@ class VoiceClient:
                 }
             )
             return
+
+    def _sample_playback_level(self, outdata: Any) -> None:
+        """Feed the orb the level of audio actually reaching the speakers.
+
+        Socket chunks arrive in a burst at the start of a reply, so sampling
+        them makes the sphere jump once and then go quiet while the sentence is
+        still playing. The output callback runs for the whole sentence instead.
+        """
+        self._speaker_count += 1
+        if self._speaker_count % 2 == 0:
+            self._emit(
+                {"type": "audio_level", "value": _pcm_level(bytes(outdata))}
+            )
 
     def _emit(self, event: dict[str, Any]) -> None:
         try:

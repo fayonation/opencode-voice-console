@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import queue
 from pathlib import Path
 
 from opencode_voice_console.hex_mic import capture_is_active
@@ -7,7 +8,7 @@ from opencode_voice_console.opencode import Message, Session
 from opencode_voice_console.prompts import build_instructions, sanitize_for_speech
 from opencode_voice_console.tools import TOOL_SCHEMAS, ToolExecutor
 from opencode_voice_console.ui import MainWindow
-from opencode_voice_console.voice import PlaybackBuffer
+from opencode_voice_console.voice import PlaybackBuffer, VoiceClient
 from opencode_voice_console.voice_preview import preview_path, preview_text
 from opencode_voice_console.voice_profile import (
     ensure_unit_env,
@@ -88,6 +89,31 @@ def test_playback_buffer_primes_and_finishes() -> None:
     out = bytearray(4000)
     buffer.write(out)
     buffer.clear()
+
+
+def test_playback_level_is_sampled_from_output_audio() -> None:
+    client = VoiceClient.__new__(VoiceClient)
+    client._events = queue.Queue()
+    client._speaker_count = 0
+    loud = bytearray(b"\xff\x7f" * 64)
+    client._sample_playback_level(loud)
+    assert client._events.empty()
+    client._sample_playback_level(loud)
+    event = client._events.get_nowait()
+    assert event["type"] == "audio_level"
+    assert event["value"] > 0.5
+
+
+def test_joker_app_icon_is_installed_by_launcher() -> None:
+    root = Path(__file__).resolve().parent.parent
+    icon = root / "src" / "opencode_voice_console" / "assets" / "icons" / "app-icon.svg"
+    markup = icon.read_text(encoding="utf-8")
+    assert "<rect" in markup  # the playing card
+    assert "Q11 25 13 20" in markup  # the jester cap
+    assert markup.count("<circle") == 3  # the three bells
+    installer = (root / "scripts" / "install-desktop.sh").read_text(encoding="utf-8")
+    assert "install-icon.py" in installer
+    assert "Icon=audio-input-microphone" not in installer
 
 
 def test_sanitize_for_speech_hides_screen_only_material() -> None:

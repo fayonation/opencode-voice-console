@@ -2,6 +2,11 @@
 set -e
 REPO=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 "$REPO/scripts/install-service.sh"
+if [ -x "$REPO/.venv/bin/python" ]; then
+  "$REPO/.venv/bin/python" "$REPO/scripts/install-icon.py" || true
+else
+  python3 "$REPO/scripts/install-icon.py" || true
+fi
 DESKTOP_DIR="$HOME/.local/share/applications"
 mkdir -p "$DESKTOP_DIR"
 ENTRY="$DESKTOP_DIR/opencode-voice-console.desktop"
@@ -12,7 +17,7 @@ Name=OpenCode Voice Console
 Comment=Local voice console for OpenCode sessions
 Exec=$REPO/scripts/show.sh
 Path=$REPO
-Icon=audio-input-microphone
+Icon=opencode-voice-console
 Terminal=false
 StartupNotify=true
 Categories=Development;Utility;AudioVideo;

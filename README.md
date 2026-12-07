@@ -112,6 +112,16 @@ theme. Toggle light/dark from the card or the full window. When no local model
 is resident, the console starts `liquid-fusion-2b-pool3` as the voice model
 before connecting; if another local model is resident, it adds Fusion alongside.
 
+The app icon is a Joker playing card — a three-pointed jester cap with bells and
+two diamond pips. `scripts/install-desktop.sh` installs it into the user's
+`hicolor` icon theme (scalable SVG plus PNG sizes) and points the launcher at
+`opencode-voice-console`.
+
+The card-suit sphere is driven by the level of audio actually reaching the
+speakers, not by websocket chunk arrivals. While Loki speaks, the hearts,
+clubs, spades and diamonds deform, jitter and tumble with the whole sentence —
+including a small floor between syllables so they never go slack.
+
 ## Voices
 
 Kokoro is the TTS engine. These voices are downloaded into the local Hugging

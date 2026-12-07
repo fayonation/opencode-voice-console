@@ -1566,6 +1566,10 @@ class MainWindow(QMainWindow):
                 return
             kind = event.get("type")
             if kind in ("mic_level", "audio_level"):
+                if kind == "mic_level" and self.orb.state == "speaking":
+                    # Barge-in keeps the mic live; room noise must not flatten
+                    # the wave that is driving the sphere during a reply.
+                    continue
                 self.orb.set_activity(float(event.get("value") or 0.0))
             elif kind == "status":
                 text = str(event.get("text") or "")

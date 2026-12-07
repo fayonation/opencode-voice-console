@@ -219,11 +219,12 @@ class ParticleSphere(QWidget):
         for index in range(count):
             phi = math.tau * index / count
             wave = activity * (
-                0.055 * math.sin(phi * 3 + self.time * 7)
-                + 0.028 * math.sin(phi * 5 - self.time * 5)
+                0.095 * math.sin(phi * 3 + self.time * 9)
+                + 0.05 * math.sin(phi * 5 - self.time * 7)
+                + 0.024 * math.sin(phi * 9 + self.time * 12)
             )
             radius = 66 * (1 + breathe + swallow + wave)
-            radius = max(54.0, min(81.0, radius))
+            radius = max(54.0, min(80.0, radius))
             px = radius * math.cos(phi) * squash
             py = radius * math.sin(phi)
             if index == 0:
@@ -247,10 +248,17 @@ class ParticleSphere(QWidget):
         painter.setBrush(QColor("#f5f5f5") if self.dark else QColor("#000000"))
         cosine, sine = math.cos(self.angle), math.sin(self.angle)
         active = self.state in ("speaking", "listening")
-        activity = min(1.0, self.level * 3.0) if active else 0.0
+        if active:
+            gain = 5.0 if self.state == "speaking" else 4.0
+            activity = min(1.0, self.level * gain)
+            if self.state == "speaking":
+                # Never let the cards go slack between syllables.
+                activity = max(0.34, activity)
+        else:
+            activity = 0.0
         breathe = 0.018 * math.sin(self.time * 1.6)
-        swallow = activity * 0.06 * math.sin(self.time * 6.5)
-        squash = 1.0 + activity * 0.035 * math.sin(self.time * 3.2)
+        swallow = activity * 0.10 * math.sin(self.time * 9.0)
+        squash = 1.0 + activity * 0.075 * math.sin(self.time * 4.5)
         self._draw_wave_ring(
             painter,
             QColor("#f5f5f5") if self.dark else QColor("#000000"),
@@ -266,26 +274,28 @@ class ParticleSphere(QWidget):
             if zz <= 0:
                 continue
             ripple = activity * (
-                0.13 * math.sin(lat * 5 + lon * 2 + self.time * 7)
-                + 0.05 * math.sin(lat * 9 - self.time * 11 + lon * 3)
+                0.17 * math.sin(lat * 5 + lon * 2 + self.time * 9)
+                + 0.08 * math.sin(lat * 9 - self.time * 13 + lon * 3)
+                + 0.04 * math.sin(lon * 7 + self.time * 15)
             )
             if self.state == "thinking":
                 ripple += 0.02 * math.sin(self.time * 4 + lat * 4)
             radius = 66 * (1 + breathe + swallow + ripple)
-            radius = max(54.0, min(81.0, radius))
+            radius = max(54.0, min(80.0, radius))
             px = radius * xx * squash
             py = radius * y
-            px += activity * 3.8 * math.sin(lat * 6 + self.time * 8)
-            py += activity * 2.6 * math.sin(lon * 3 + self.time * 5)
-            size = (1.2 + 4.4 * zz) * (1 + 0.38 * activity)
-            size *= 1 + 0.05 * math.sin(self.time * 2.2 + lat * 3)
+            px += activity * 7.2 * math.sin(lat * 6 + self.time * 11)
+            py += activity * 5.0 * math.sin(lon * 3 + self.time * 8)
+            size = (1.2 + 4.4 * zz) * (1 + 0.55 * activity)
+            size *= 1 + 0.12 * math.sin(self.time * 4.5 + lat * 3 + lon * 2)
             size = max(0.7, size)
             sx = size * (0.42 + 0.58 * zz)
             dlat_x = -math.sin(lat) * math.sin(lon)
             dlat_z = -math.sin(lat) * math.cos(lon)
             screen_dx = dlat_x * cosine + dlat_z * sine
             screen_dy = math.cos(lat)
-            tilt = math.degrees(math.atan2(-screen_dx, screen_dy)) * 0.30
+            tilt = math.degrees(math.atan2(-screen_dx, screen_dy)) * 0.55
+            tilt += activity * 18.0 * math.sin(lat * 4 + lon * 3 + self.time * 10)
             painter.save()
             painter.translate(px, py)
             painter.rotate(tilt)

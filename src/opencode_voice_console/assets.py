@@ -45,6 +45,24 @@ def svg_markup(name: str, color: str) -> bytes:
     return text.encode("utf-8")
 
 
+@lru_cache(maxsize=8)
+def app_icon() -> QIcon:
+    """The Joker-card app icon, used for the window and the desktop launcher."""
+    if not QApplication.instance():
+        return QIcon()
+    scale = 3
+    pixels = 64 * scale
+    pixmap = QPixmap(pixels, pixels)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    renderer = QSvgRenderer(icon_path("app-icon").read_bytes())
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    renderer.render(painter, QRectF(0, 0, pixels, pixels))
+    painter.end()
+    pixmap.setDevicePixelRatio(float(scale))
+    return QIcon(pixmap)
+
+
 @lru_cache(maxsize=64)
 def icon(name: str, color: str, size: int = 18) -> QIcon:
     """Render a bundled SVG in the requested ink colour at high DPI."""

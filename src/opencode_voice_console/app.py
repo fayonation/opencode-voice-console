@@ -7,7 +7,7 @@ from PySide6.QtCore import QIODevice, QTimer
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication
 
-from .assets import load_fonts
+from .assets import app_icon, load_fonts
 from .config import load_config
 from .ui import DARK_QSS, MainWindow
 
@@ -35,6 +35,7 @@ def main() -> None:
     app = QApplication(sys.argv)
     app.setApplicationName("OpenCode Voice Console")
     app.setApplicationDisplayName("OpenCode Voice Console")
+    app.setWindowIcon(app_icon())
     app.setStyle("Fusion")
     app.setStyleSheet(DARK_QSS)
     load_fonts()
