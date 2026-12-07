@@ -17,5 +17,11 @@ StartupNotify=true
 Categories=Development;Utility;AudioVideo;
 EOF
 chmod +x "$ENTRY"
+if [ -d "$HOME/Desktop" ]; then
+  SHORTCUT="$HOME/Desktop/OpenCode Voice Console.desktop"
+  cp "$ENTRY" "$SHORTCUT"
+  chmod +x "$SHORTCUT"
+  printf 'Installed desktop shortcut %s\n' "$SHORTCUT"
+fi
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
 printf 'Installed %s\n' "$ENTRY"
