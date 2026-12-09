@@ -1,40 +1,70 @@
 # OpenCode Voice Console
 
-A small, local, fast voice console for [OpenCode](https://opencode.ai) sessions.
+A local, low-latency voice front end for [OpenCode](https://opencode.ai)
+sessions. Speak an instruction, hear it accepted within a few hundred
+milliseconds, and hear the result read back when the session finishes.
 
-It gives a fast local voice model ears and a mouth, and lets it work through your
-existing OpenCode sessions. You can switch between sessions live, ask for status,
-send work, and hear a short announcement when a background task finishes.
+Everything on the voice path runs on this machine. OpenCode sessions keep
+their own models, tools and permission model; the voice layer only binds an
+utterance to one session, forwards it verbatim, and narrates what happened.
 
-The voice loop is local. The voice model is local. OpenCode sessions keep their
-own models and tools.
+## What it is
 
-## Why
+- **A concierge, not a coder.** The voice layer never edits files or runs
+  commands. It lists, reads, sends to, waits on and interrupts OpenCode
+  sessions. The OpenCode agent owns the actual work.
+- **One utterance → one session.** At speech start a turn binds immutably to
+  the selected session. Duplicate ASR finals are deduped, and a completion
+  that lands after you switched away stays labelled with the session it
+  belongs to.
+- **Audible ack, then silence.** You get an acknowledgement within the
+  deadline, then sparse fillers only every ≥20 s while the session works, then
+  the final result once. Intermediate agent chatter is *shown* in the UI but
+  not spoken (see `CONVFILL_PROGRESS_RELAY`).
+- **Two talker backends.** `convfill` (default) is a warm Qwen-0.6B-ConvFill
+  sidecar plus Kokoro. `legacy` is the old LFM3 responses-API concierge, kept
+  byte-for-byte as the rollback path.
 
-OpenCode's web UI is excellent for text. Its built-in voice call is a separate
-cloud realtime experience. This project is the local alternative:
+## What it is using
 
-- Kokoro / Parakeet / Qwen4 voice stack already running on this machine
-- OpenCode's HTTP API on `127.0.0.1:49374`
-- a small desktop window with a session list (most recently opened first) and live captions
-- no account login for the voice console
-- no secrets in this repository
+| Layer | Component | Where it runs |
+| --- | --- | --- |
+| GUI | PySide6 (compact Loki card + expanded window) | this project, `.venv` |
+| Realtime audio | `speech-to-speech` OpenAI-Realtime-compatible WebSocket server | `s2s-agent.service`, `:8766` |
+| STT | NVIDIA Parakeet TDT (`parakeet-tdt`, CPU) | inside s2s-agent |
+| TTS | Kokoro-82M (`kokoro`, CPU, British/French voices) | inside s2s-agent **and** the talker sidecar |
+| VAD / turn taking | s2s VAD + Smart Turn v3.2 | inside s2s-agent |
+| Concierge talker | Qwen-0.6B-ConvFill (`vysri/Qwen-0.6B-ConvFill`, bf16) | `convfill-talker.service`, `:18090` |
+| Legacy talker | LFM3-1.7B-heretic Q4_K_M via llama-server | `local-lfm3.service`, `:18088` |
+| Session API | OpenCode HTTP API (Basic auth) | OpenCode server, `:49374` |
+| WebSocket client | `websockets` (sync) | this project |
+| Audio device | `sounddevice` (PortAudio) | this project |
+
+Model weights are **not** bundled and nothing is fetched at runtime. They live
+in the local Hugging Face cache / model store.
 
 ## Requirements
 
-- Linux desktop (developed on KDE Wayland)
+- Linux desktop, developed on KDE Wayland (X11 works with `QT_QPA_PLATFORM=xcb`)
 - Python 3.12+
-- OpenCode server running locally (`opencode serve` / the OpenCode desktop service)
-- A local speech-to-speech server exposing the OpenAI Realtime WebSocket API
+- A running OpenCode server (`opencode serve` or the desktop service)
+- A running speech-to-speech server exposing the OpenAI Realtime API
+- `systemctl --user` (for the sidecar and voice unit), and a Python with
+  `torch` + `transformers` + `kokoro` for the sidecar (this machine:
+  `/home/fay/.venvs/s2s/bin/python`)
 
-The default endpoints are:
+Default endpoints:
 
 ```text
-OpenCode   http://127.0.0.1:49374
-Voice      ws://127.0.0.1:8766/v1/realtime
+OpenCode        http://127.0.0.1:49374
+Voice (s2s)     ws://127.0.0.1:8766/v1/realtime
+Talker sidecar  http://127.0.0.1:18090
+LFM3 (legacy)   http://127.0.0.1:18088
 ```
 
-## Install
+## Setup
+
+### 1. Install the console
 
 ```bash
 cd /path/to/opencode-voice-console
@@ -49,250 +79,241 @@ python3.12 -m venv .venv
 .venv/bin/pip install -e .
 ```
 
-## Run
+### 2. Install the talker sidecar unit
+
+The sidecar must run under a Python that has `torch`, `transformers` and
+`kokoro` (the s2s venv here). Point the unit at your ConvFill snapshot:
 
 ```bash
-./scripts/run.sh
+# scripts/convfill-sidecar.sh
+export CONVFILL_MODEL_DIR=~/Models/store/huggingface/hub/models--vysri--Qwen-0.6B-ConvFill/snapshots/<rev>
+export CONVFILL_PORT=18090
+export CONVFILL_THREADS=6
 ```
-
-The app starts as the compact Loki card. Click the status pill (or the mic) to
-wake voice. Expand with the arrow button.
-
-Start expanded:
 
 ```bash
-./scripts/run.sh --full
+systemctl --user link "$PWD/../../.config/systemd/user/convfill-talker.service"  # or copy it
+systemctl --user enable --now convfill-talker.service
+curl -s http://127.0.0.1:18090/health    # {"ready": true, ...}
 ```
 
-Start listening immediately:
+The sidecar loads the model once (≈2–6 s), warms Kokoro for both voice
+families, and then serves `/health`, `/session/reset`, `/turn/start`,
+`/turn/thought` (NDJSON sentence stream with PCM) and `/turn/commit`,
+`/turn/cancel`.
 
-```bash
-./scripts/run.sh --voice
-```
-
-or set `OPENCODE_VOICE_AUTOSTART=1`.
-
-Compact mode is the default; `--compact` is still accepted:
-
-```bash
-./scripts/run.sh --compact
-```
-
-The card follows the desktop theme (KDE `kdeglobals` first, then the platform
-palette). The sun/moon button flips light and dark and remembers the choice.
-
-Install a user service and desktop launcher:
+### 3. Install the console service and launcher
 
 ```bash
 ./scripts/install-service.sh
 ./scripts/install-desktop.sh
 ```
 
-The service starts compact with voice off. Click the status pill or mic to wake
-it. The desktop entry raises the existing window through a local single-instance
-socket, so clicking it does not start a second voice client. Stop the service
-with `systemctl --user stop opencode-voice-console.service`.
+The unit starts compact with voice off; click the status pill or mic to wake
+it. The desktop entry raises the existing window over a local single-instance
+socket instead of starting a second voice client.
 
-The app reads the OpenCode service password from
-`~/.config/opencode/service.json` at runtime. It is never written to this repo
-and never logged.
-
-Environment overrides:
+### 4. Run it directly (optional)
 
 ```bash
-OPENCODE_URL=http://127.0.0.1:49374
-VOICE_URL=ws://127.0.0.1:8766/v1/realtime
-VOICE_MODEL=liquid-fusion-2b-pool3
-OPENCODE_PASSWORD=...          # optional; otherwise service.json
-QT_QPA_PLATFORM=wayland        # or xcb
+./scripts/run.sh            # compact card
+./scripts/run.sh --full     # expanded
+./scripts/run.sh --voice    # start listening immediately
 ```
 
-The compact card is a monochrome black/white design that follows the desktop
-theme. Toggle light/dark from the card or the full window. When no local model
-is resident, the console starts `liquid-fusion-2b-pool3` as the voice model
-before connecting; if another local model is resident, it adds Fusion alongside.
+### 5. Verify
 
-The app icon is a Joker playing card — a three-pointed jester cap with bells and
-two diamond pips. `scripts/install-desktop.sh` installs it into the user's
-`hicolor` icon theme (scalable SVG plus PNG sizes) and points the launcher at
-`opencode-voice-console`.
+```bash
+curl -s http://127.0.0.1:18090/health            # sidecar ready
+curl -s http://127.0.0.1:18088/health            # LFM3 (legacy only)
+systemctl --user is-active s2s-agent.service opencode-voice-console.service
+.venv/bin/python -m pytest tests/ -q             # 54 tests, offline
+curl -s localhost:49374/api/session -u opencode:<password>   # OpenCode reachable
+```
 
-The card-suit sphere is driven by the level of audio actually reaching the
-speakers, not by websocket chunk arrivals. While Loki speaks, the hearts,
-clubs, spades and diamonds deform, jitter and tumble with the whole sentence —
-including a small floor between syllables so they never go slack.
+## Configuration
+
+Everything is environment-driven (`Config` in `config.py`).
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `OPENCODE_URL` | `http://127.0.0.1:49374` | OpenCode HTTP API |
+| `OPENCODE_PASSWORD` | from `~/.config/opencode/service.json` | Basic auth password |
+| `VOICE_URL` | `ws://127.0.0.1:8766/v1/realtime` | Realtime voice WebSocket |
+| `VOICE_TALKER` | `convfill` | `convfill` \| `legacy` (rollback) |
+| `CONVFILL_URL` | `http://127.0.0.1:18090` | Talker sidecar |
+| `CONVFILL_ACK_DEADLINE_MS` | `250` | First-sentence budget before cached-Kokoro ack |
+| `CONVFILL_FIRST_FILLER_MS` | `5000` | First filler after the ack |
+| `CONVFILL_REPEAT_FILLER_MS` | `20000` | Minimum repeat filler interval |
+| `CONVFILL_PROGRESS_RELAY` | off | Speak intermediate assistant messages mid-turn |
+| `CONVFILL_TURN_TTL_S` | `1800` | Sidecar reaps turns with no activity |
+| `VOICE_MAIN_SESSION` | empty | Session to forward to (id or title); empty = active |
+| `VOICE_MODEL` / `VOICE_MODEL_UNIT` | `lfm3-1.7b-heretic` / `local-lfm3.service` | Legacy voice LLM |
+| `VOICE_LLM_URL` | `http://127.0.0.1:18088` | Legacy LLM telemetry |
+
+Voice profile (`S2S_KOKORO_VOICE` / `_LANG` / `_SPEED`) is written to
+`~/.config/opencode-voice-console/voice.env` and read by `s2s-agent.service`;
+the original unit is preserved as `s2s-agent.service.voice-backup`.
+
+### Rollback
+
+`VOICE_TALKER=legacy` restores the LFM3 concierge path unchanged. Wiring it
+into the unit and restarting is enough — no code changes.
+
+## Architecture
+
+```text
+┌───────────────────────────────────────────────┐
+│  Voice Console (PySide6)                      │
+│  sessions · captions · mic · tool executor    │
+│  └── TurnCoordinator                          │
+│        binding · dispatch · dedup · ack       │
+│        fillers · progress · latency stats     │
+└───────┬───────────────┬───────────────────────┘
+        │ Realtime WS   │ HTTP
+        ▼               ▼
+  s2s-agent :8766    convfill-talker :18090
+  Parakeet STT         Qwen-0.6B-ConvFill (bf16)
+  Kokoro TTS           Kokoro (warm KPipeline)
+  Smart Turn VAD       per-session dialogue state
+        │
+        │ responses API (legacy path only)
+        ▼
+  local-lfm3 :18088
+
+        │ HTTP + Basic auth
+        ▼
+  OpenCode :49374 — sessions · prompts · messages
+```
+
+`TurnCoordinator` (`talker.py`) owns the lifecycle:
+
+1. `speech_started` → `begin_utterance(session)` binds a `Turn` to the session.
+2. ASR final → verbatim `client.prompt(session, text)`; duplicates inside 2 s
+   are dropped.
+3. Ack thread races the sidecar against `CONVFILL_ACK_DEADLINE_MS`; on timeout
+   it plays the cached Kokoro ack instead (never both).
+4. Watch thread polls the session once a second: committed assistant messages
+   become `reasoner.progress` events; when the session goes idle the final
+   text is spoken and the sidecar turn is committed.
+5. Fillers (`<sil>` knowledge calls) fire only after `FIRST_FILLER_MS` and at
+   most every `REPEAT_FILLER_MS`, and never while our own audio is playing.
+6. Barge-in / session switch cancels the sidecar generation immediately.
 
 ## Voices
 
-Kokoro is the TTS engine. These voices are downloaded into the local Hugging
-Face cache; the repo does not bundle model weights and nothing is fetched at
-runtime:
+Kokoro voices are downloaded into the local Hugging Face cache at install time
+(the repo bundles no weights):
 
 | Voice | Language | Notes |
 | --- | --- | --- |
 | `bm_george` | British English | approved default |
-| `bf_emma` | British English | best British grade in the Kokoro table |
-| `bm_fable` | British English | |
-| `bf_isabella` | British English | |
-| `bm_lewis` | British English | |
-| `bf_alice` | British English | |
-| `bf_lily` | British English | |
-| `bm_daniel` | British English | |
-| `ff_siwis` | French | replies in French |
+| `bf_emma` | British English | strongest British grade |
+| `bm_fable`, `bm_lewis`, `bm_daniel` | British English | |
+| `bf_isabella`, `bf_alice`, `bf_lily` | British English | |
+| `ff_siwis` | French | replies in French (needs multilingual ASR) |
 
-Pick a voice from the **Voice** dropdown in the expanded window, or right-click
-the compact card and use **Voice**. The choice is saved. When Loki is awake, a
-change restarts the speech-to-speech service so the new Kokoro voice is loaded;
-the app then reconnects by itself.
-
-The **Speed** dropdown sets Kokoro's speaking rate. The default is **1.15×**,
-a little quicker than the stock 1.0. Like a voice change, a speed change while
-Loki is awake restarts the voice service and reconnects.
-
-Press **Preview**, or use **right-click card → Preview voice**, to hear a cached
-sample without changing the active voice. Samples are generated locally with
-the same Kokoro setup and stored under
-`~/.local/share/opencode-voice-console/voice-previews`. If Kokoro is not in
-`~/.venvs/s2s`, set `KOKORO_PYTHON` to the Python that has `kokoro` installed.
-
-The first voice or speed change updates the user's `s2s-agent.service` to read
-`S2S_KOKORO_VOICE` / `S2S_KOKORO_LANG` / `S2S_KOKORO_SPEED` from
-`~/.config/opencode-voice-console/voice.env`. The original unit is kept as
-`s2s-agent.service.voice-backup`; the OpenCode/LLM key file is untouched.
+Pick a voice or speed in the expanded window, or right-click the compact card.
+While Loki is awake a change restarts `s2s-agent` and reconnects. **Preview**
+generates a cached sample under
+`~/.local/share/opencode-voice-console/voice-previews`; set `KOKORO_PYTHON` if
+Kokoro is not in `~/.venvs/s2s`.
 
 ## Hex and the microphone
 
-Hex owns push-to-talk on this machine. The console polls `hex status --json` and
-yields automatically while Hex is recording:
-
-- Loki's microphone stream is stopped, not just ignored.
-- Any reply already being spoken is cancelled and its audio buffer cleared.
-- The card shows `○ Hex has mic`.
-- When Hex stops recording, Loki's stream reopens and it listens again.
-- A manual mute is preserved; if you muted Loki yourself, it stays muted after
-  Hex finishes.
-
-Clicking mute while Hex holds the microphone explains that Hex is using it
-instead of fighting for the device.
+Hex owns push-to-talk. The console polls `hex status --json` and yields while
+Hex records: the mic stream stops, queued speech is cancelled, the card shows
+`○ Hex has mic`, and a manual mute is preserved across the handoff.
 
 ## Loki's personality
 
-The concierge is **Loki**, a playful trickster with a joker's timing — not a
-clown. The prompt asks for dry wit, one light touch per turn, a little theatrical
-relish, and card/heist imagery used sparingly. It never jokes about failures,
-security, private data, lost work, or the user's frustration; when something is
-serious, the act drops immediately and the answer is plain and useful. Session
-replies are still summarized for the ear, never read as code or IDs.
+Loki is a playful trickster with a joker's timing, not a clown — dry wit, one
+light touch per turn, card/heist imagery used sparingly. It never jokes about
+failures, security, private data or lost work, and drops the act entirely when
+something is serious. Session replies are summarized for the ear: no code, no
+paths, no identifiers.
 
-## How it works
+## Voice tools
 
-```text
-┌──────────────────────────────┐
-│  Voice Console (PySide6)     │
-│  sessions · captions · mic   │
-│  tool executor               │
-└────────────┬─────────────────┘
-             │  Realtime WebSocket        HTTP + Basic auth
-             ▼                            ▼
-   speech-to-speech server         OpenCode server (:49374)
-   Kokoro · Parakeet · local model sessions · prompts · messages
-```
+`list_sessions`, `select_session`, `send_message`, `read_session`,
+`session_status`, `wait_for_session`, `interrupt_session`, `set_microphone`.
 
-The fast voice model is a **concierge**, not the coder. It has tools:
+Tool results omit session and message IDs on purpose, so the voice model has
+nothing long to read aloud and addresses sessions by title.
 
-- `list_sessions`
-- `select_session`
-- `send_message`
-- `read_session`
-- `session_status`
-- `wait_for_session`
-- `interrupt_session`
-- `set_microphone` (mute/unmute the app immediately)
+Saying "mute", "be quiet", "hush" or "stop listening" mutes without a
+confirmation round-trip; the intent is also intercepted from the transcript so
+it works even if the model misses the tool call.
 
-For a long task it sends the work, says a short filler, and returns control.
-The app watches the selected session and announces the result when it becomes
-idle. For a quick status question it reads the session and summarizes.
+## Things that are deliberately not spoken
 
-Tool results deliberately omit session/message IDs: the voice model addresses
-sessions by title, so it has nothing long to read aloud.
+- Hidden reasoning / chain-of-thought.
+- Intermediate agent status chatter (shown in the UI, `CONVFILL_PROGRESS_RELAY`
+  re-enables speech).
+- Raw tool logs, file paths, session/message IDs, URLs, code blocks.
+- Fabricated percentages, ETAs or step counts (REQ-4.2).
 
-Both the list in the full window and the compact card's session dropdown are
-ordered by **most recently opened**, so you can pick up where you left off.
-Sessions created by background agents are never opened in the UI; they fall
-below the ones you have actually used, ordered by their last activity. Hover a
-session to see when it was last opened, and the voice `list_sessions` tool
-returns the same order with a `last_opened` field.
+## Measured behaviour (this machine)
 
-Saying "mute", "be quiet", "hush", or "stop listening" mutes the microphone
-without a confirmation round-trip. The same intent is also intercepted from the
-transcript, so the app mutes even if the small voice model misses the tool call.
-Unmute by clicking the mic/status pill, since a muted microphone cannot hear you.
+| Metric | Gate | Measured |
+| --- | --- | --- |
+| Dispatch after ASR final | p95 ≤ 100 ms | 54 ms |
+| Audible ack (warm / cached) | p95 ≤ 500 ms | 295 ms |
+| Playback clear on barge-in | p95 ≤ 200 ms | <1 ms |
+| Cancel round-trip on new turn | p95 ≤ 200 ms | 10 ms |
+| Cross-session / duplicate delivery | 0 | 0 |
+| Leaked boundary tokens spoken | 0 | 0 |
+| Main-inference (LFM3) degradation | ≤ 5% | 4.7% |
 
-## Design assets
-
-The compact card follows the supplied Loki handoff:
-
-- 300×420 logical pixels, 20px rounded card, transparent exterior corners
-- Pirata One (name), Inter (controls), Space Mono (status)
-- card-suit sphere (hearts, clubs, spades, diamonds) that ripples and deforms
-  with microphone and TTS levels; muted/error states freeze it
-- filled mic, outlined session/expand/theme/power controls
-- corner strokes stop short of the jester ornaments instead of running under them
-
-The fonts are bundled under `src/opencode_voice_console/assets/fonts` with their
-OFL licenses. Icons are bundled under `assets/icons`; the simple shell follows
-the handoff/Lucide style. Nothing is downloaded at runtime.
+Test suite: 54 offline tests (`tests/test_core.py`). A live harness,
+`/tmp/opencode/real_session_regression.py`, drives real OpenCode + sidecar
+through the failure matrix and prints the gate table.
 
 ## MVP scope
 
 - [x] Session list with status, project, model, search
 - [x] Live voice transcript and session transcript
-- [x] Voice model tool calls for session control
+- [x] Voice tool calls for session control
 - [x] Send work to the selected session
 - [x] Announce completed work
-- [x] Voice-only controls (no extra text inputs)
 - [x] Mute button and voice-command mute
-- [x] Compact Loki card with card-suit sphere, theme toggle, wake pill, session selector, expand
-- [x] British and French Kokoro voice picker
-- [x] Adjustable Kokoro speed (default 1.15×) with local voice previews
-- [x] Loki trickster/joker personality with a serious-mode escape hatch
-- [x] Automatic Hex microphone handoff (pause, cancel speech, resume)
-- [x] Frameless rounded card with transparent corners and compositor drag
-- [x] Starts compact by default; desktop launcher raises the live instance
+- [x] Compact Loki card (card-suit sphere, theme toggle, wake pill)
+- [x] British and French Kokoro voices, adjustable speed, previews
+- [x] Automatic Hex microphone handoff
 - [x] Desktop launcher and systemd user service
-- [x] Conversational speech style (no code/paths/IDs read aloud)
-- [x] Liquid Fusion voice-model preflight (start or add alongside)
+- [x] ConvFill talker: verbatim dispatch, 250 ms ack, sparse fillers
+- [x] Per-session dialogue state, replay dedup, labelled background results
+- [x] Latency instrumentation (`[voice-stats]`, p50/p95, cache rate)
 - [ ] Device pickers
 - [ ] Session creation / model picker
-- [ ] Deeper progress narration
 - [ ] Packaging
 
 ## Known limitations
 
-- The speech-to-speech server has one pipeline slot. Run one voice client at a time
-  (this app, the terminal client, or the test browser page).
-- The app does not echo-cancel. Use headphones for reliable barge-in; otherwise
-  speakers can be picked up as speech.
-- The fast voice model is a concierge. It can read, send, switch, wait, and
-  interrupt sessions; it does not edit files or run commands itself.
-- Session creation and model switching are not in this MVP yet.
-- `ff_siwis` is a French **TTS** voice. The current Parakeet STT profile is
-  English; speaking French into it needs a multilingual ASR model.
+- The speech-to-speech server has one pipeline slot — run one voice client at
+  a time.
+- No echo cancellation: use headphones for reliable barge-in.
+- The voice layer is a concierge; it does not edit files or run commands.
+- `ff_siwis` is a French TTS voice; Parakeet STT here is English-only.
+- The sidecar's knowledge feed is synchronous, so a long multi-sentence
+  response delays the next filler tick (interval always stays ≥20 s).
+- Two local patches to the `speech_to_speech` package must be re-applied after
+  any upgrade: the `_input_terminal_disposition` ASR-final stall fix and
+  `responses_api_request_timeout_s` 75 s.
 
 ## Security / privacy
 
-- Audio is processed locally by the speech-to-speech server.
-- The app talks only to loopback endpoints.
-- OpenCode credentials are read from the user's own service file.
-- No credentials, tokens, logs, or user sessions are committed here.
-- The voice model can only list/read/send/interrupt OpenCode sessions. It cannot
-  run shell commands itself; the OpenCode agent owns its own tools and permission
-  model.
+- Audio is processed locally; the app talks only to loopback endpoints.
+- OpenCode credentials come from the user's own service file, are never
+  committed, and are never logged.
+- The voice model can list/read/send/interrupt sessions; it cannot run shell
+  commands. The OpenCode agent owns its own tools and permissions.
 
 ## License
 
 MIT. See `LICENSE`.
 
 The speech-style skill is adapted from the "soul" prompt in
-[fluxions-ai/vui](https://github.com/fluxions-ai/vui), Apache-2.0. Bundled fonts
-are under the SIL Open Font License; see the `OFL-*.txt` files next to them.
+[fluxions-ai/vui](https://github.com/fluxions-ai/vui), Apache-2.0. Bundled
+fonts are under the SIL Open Font License; see the `OFL-*.txt` files beside
+them.
