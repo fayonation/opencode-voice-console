@@ -1,0 +1,28 @@
+[Unit]
+Description=OpenCode Voice Console
+After=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=10
+
+[Service]
+Type=simple
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=WAYLAND_DISPLAY=wayland-0
+Environment=QT_QPA_PLATFORM=wayland
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+Environment=PYTHONUNBUFFERED=1
+Environment=VOICE_MODEL=lfm3-1.7b-heretic
+Environment=VOICE_MODEL_UNIT=local-lfm3.service
+Environment=VOICE_LLM_URL=http://127.0.0.1:18088
+# Session that voice work requests get forwarded to (session id or title
+# substring). Empty = the currently active session.
+Environment=VOICE_MAIN_SESSION=
+Environment=OPENCODE_VOICE_AUTOSTART=1
+
+WorkingDirectory=/home/fay/Projects/opencode-voice-console
+ExecStart=/home/fay/Projects/opencode-voice-console/.venv/bin/python -m opencode_voice_console --compact
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import queue
+import sys
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -200,6 +201,20 @@ class VoiceClient:
     def clear_playback(self) -> None:
         self._playback.clear()
 
+    def play_pcm(self, pcm: bytes) -> bool:
+        """Queue Talker-side audio (24 kHz mono int16) into the playback buffer.
+
+        Acknowledgements and fillers produced by the convfill sidecar go
+        through the same single playback owner as the s2s response audio.
+        """
+        if not pcm:
+            return False
+        self._playback.append(pcm)
+        return True
+
+    def playback_active(self) -> bool:
+        return self._playback.is_active()
+
     # -- session update --------------------------------------------
 
     def _session_update(self) -> dict[str, Any]:
@@ -284,12 +299,28 @@ class VoiceClient:
                         input_stream.start()
                     self._emit({"type": "status", "text": "Listening"})
 
+                    _t_prev = time.monotonic()
                     while not self._stop.is_set():
+                        _t_sync_start = time.monotonic()
                         self._sync_input_stream()
+                        _t_sync = time.monotonic() - _t_sync_start
+                        _t_ctrl_start = time.monotonic()
                         self._drain_controls(ws)
+                        _t_ctrl = time.monotonic() - _t_ctrl_start
+                        _t_mic_start = time.monotonic()
                         if self._mic_enabled:
                             self._drain_mic(ws)
+                        _t_mic = time.monotonic() - _t_mic_start
+                        _t_tools_start = time.monotonic()
                         self._drain_tool_results(ws)
+                        _t_tools = time.monotonic() - _t_tools_start
+                        if _t_sync + _t_ctrl + _t_mic + _t_tools > 0.3:
+                            print(
+                                f"[voice-recv] slow steps: sync={_t_sync:.2f}s "
+                                f"ctrl={_t_ctrl:.2f}s mic={_t_mic:.2f}s tools={_t_tools:.2f}s",
+                                file=sys.stderr,
+                                flush=True,
+                            )
                         try:
                             raw = ws.recv(timeout=0.1)
                         except TimeoutError:
@@ -306,6 +337,15 @@ class VoiceClient:
                             event = json.loads(raw)
                         except (TypeError, ValueError):
                             continue
+                        _t_now = time.monotonic()
+                        if _t_now - _t_prev > 0.5:
+                            print(
+                                f"[voice-recv] gap {_t_now - _t_prev:.2f}s "
+                                f"before {event.get('type')}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        _t_prev = _t_now
                         self._handle_event(event)
         except Exception as exc:
             self._emit(
@@ -389,7 +429,7 @@ class VoiceClient:
         if kind == "conversation.item.input_audio_transcription.completed":
             text = str(event.get("transcript") or "").strip()
             if text:
-                self._emit({"type": "user", "text": text})
+                self._emit({"type": "user", "text": text, "_t_recv": time.monotonic()})
             return
 
         if kind == "response.created":

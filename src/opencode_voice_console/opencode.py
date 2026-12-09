@@ -172,6 +172,13 @@ class OpenCodeClient:
             raise OpenCodeError(f"Session {session_id} was not returned by OpenCode")
         return Session.from_api(row)
 
+    def create_session(self, title: str) -> Session:
+        payload = self._json("POST", "/api/session", json={"title": title})
+        row = payload.get("data")
+        if not isinstance(row, dict):
+            raise OpenCodeError("OpenCode did not return a session object")
+        return Session.from_api(row)
+
     def messages(
         self,
         session_id: str,

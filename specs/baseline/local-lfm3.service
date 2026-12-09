@@ -1,0 +1,58 @@
+[Unit]
+Description=Local LFM3-1.7B-heretic voice LLM — CPU-only on E-cores, loopback :18088
+# Deliberate: same crash philosophy as local-embed / local-model backends —
+# a crash stays failed until an operator acts (no retry loops).
+StartLimitIntervalSec=5min
+StartLimitBurst=3
+
+[Service]
+Type=exec
+WorkingDirectory=/home/fay
+# CPU-only by construction: an empty CUDA_VISIBLE_DEVICES hides the GPU so this
+# service can never touch VRAM or contend with the resident Qwen4 backend.
+Environment=CUDA_VISIBLE_DEVICES=
+# Pinned to E-cores (8-19) so P-cores stay free for s2s-agent ASR/TTS,
+# the desktop and the Strata engine. Measured 26.9 t/s decode (vs 30.0
+# unpinned) — the ~10% loss buys zero interference with P-core workloads.
+# NOTE: s2s-agent is pinned 0-13, so it shares E-cores 8-13 with this unit;
+# Nice=5 here starved the voice model to ~8.7 t/s during real turns
+# (measured 2026-12-08). Equal priority on the shared cores is the
+# compromise: voice stays responsive, s2s keeps its CPUQuota cap.
+CPUAffinity=8-19
+Nice=0
+ExecStart=/home/fay/.unsloth/llama.cpp/build/bin/llama-server \
+  -m /home/fay/Models/store/huggingface/hub/models--saidutta69--LFM3-1.7B-heretic/snapshots/08500aa2ace425b6208fc566eee1fdfb70880dd3/LFM3-1.7B-heretic-Q4_K_M.gguf \
+  --host 127.0.0.1 --port 18088 \
+  --alias lfm3-1.7b-heretic \
+  -ngl 0 -c 32768 --jinja -t 12 -tb 12 --metrics
+TimeoutStartSec=5min
+TimeoutStopSec=60
+Restart=no
+OOMPolicy=stop
+KillMode=control-group
+UMask=0077
+# Q4_K_M weights are 1.02 GiB (swapped from Q8_0 2026-12-08: decode 27.3 ->
+# 41.0 tok/s, prefill 210 -> 300 tok/s on the pinned E-cores, llama-bench
+# -p 2048 -n 128, -r 3). Q8_0 file kept beside it for instant rollback.
+MemoryAccounting=yes
+MemoryHigh=5G
+MemoryMax=6G
+# Same sandbox as the other local model units.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=default.target

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import html
+import json
 import queue
 import shutil
 import socket
+import sys
 import subprocess
 import threading
 import time
@@ -44,11 +46,20 @@ from .prompts import (
     build_instructions,
     looks_like_leaked_reasoning,
     sanitize_for_speech,
+    session_digest,
 )
 from .state import SessionState
+from .talker import TalkerClient, TurnCoordinator
 from .tools import ToolExecutor
 from .voice import VoiceClient
-from .voice_preview import generate_preview, play_preview, preview_path
+from .voice_preview import (
+    ACK_PHRASES,
+    ensure_ack_phrases,
+    generate_preview,
+    phrase_path,
+    play_preview,
+    preview_path,
+)
 from .voice_profile import (
     apply_voice_profile,
     running_lang,
@@ -65,6 +76,13 @@ from .voices import (
     VOICE_OPTIONS,
     speed_label,
     voice_option,
+)
+from .voice_stats import (
+    VoiceStatsPoller,
+    badge_stylesheet,
+    fmt_bytes,
+    fmt_tokens,
+    stats_tooltip,
 )
 
 
@@ -89,7 +107,10 @@ class MainWindow(QMainWindow):
         self.voice_events: "queue.Queue[dict[str, Any]]" = queue.Queue()
         self.ui_events: "queue.Queue[dict[str, Any]]" = queue.Queue()
         self.pending: dict[str, PendingSend] = {}
-        self.voice_history: list[dict[str, str]] = []
+        # One Loki conversation per selected session, created lazily and
+        # restored from persistent storage on selection.
+        self.voice_histories: dict[str, list[dict[str, str]]] = {}
+        self._selection_generation = 0
         self._list_signature: tuple[Any, ...] = ()
         self._compact_combo_signature: tuple[Any, ...] = ()
         self._session_signature: tuple[Any, ...] | None = None
@@ -121,6 +142,34 @@ class MainWindow(QMainWindow):
         self._hex_watcher = HexMicWatcher(
             self.ui_events, self._hex_stop, interval=3.0
         )
+        self.stats_events: "queue.Queue[dict[str, Any]]" = queue.Queue()
+        self._stats_stop = threading.Event()
+        self._last_stats: dict[str, Any] | None = None
+        # Recent messages of the active session, cached for the voice
+        # prompt's session digest (orientation after a session switch).
+        self._active_messages: list[Message] = []
+        # Immediate spoken acknowledgements while the main session works.
+        self._ack_proc: subprocess.Popen[bytes] | None = None
+        self._ack_last_ts = 0.0
+        self._ack_index = 0
+        # ConvFill talker path (VOICE_TALKER=convfill): deterministic
+        # verbatim dispatch + warm sidecar acks/fillers/knowledge.
+        self.coordinator: TurnCoordinator | None = None
+        if self.config.voice_talker == "convfill":
+            self.coordinator = TurnCoordinator(
+                self.client,
+                TalkerClient(self.config.convfill_url),
+                first_filler_ms=self.config.convfill_first_filler_ms,
+                repeat_filler_ms=self.config.convfill_repeat_filler_ms,
+                progress_relay=self.config.convfill_progress_relay,
+                ui_events=self.ui_events,
+            )
+        self._stats_poller = VoiceStatsPoller(
+            self.stats_events,
+            self._stats_stop,
+            llm_url=self.config.voice_llm_url,
+            unit=self.config.voice_model_unit,
+        )
         self.dark = self._initial_dark()
         self.muted = False
         self._compact = False
@@ -140,6 +189,7 @@ class MainWindow(QMainWindow):
         self._update_mute_buttons()
         self.refresh_sessions()
         self._hex_watcher.start()
+        self._stats_poller.start()
 
     # -- layout -----------------------------------------------------
 
@@ -159,6 +209,11 @@ class MainWindow(QMainWindow):
         self.search.setPlaceholderText("Filter sessions…")
         self.search.textChanged.connect(self._rebuild_list)
         left_layout.addWidget(self.search)
+
+        new_session_btn = QPushButton("New session")
+        new_session_btn.setToolTip("Create a fresh OpenCode session")
+        new_session_btn.clicked.connect(self._create_new_session)
+        left_layout.addWidget(new_session_btn)
 
         self.list = QListWidget()
         self.list.setAlternatingRowColors(False)
@@ -232,6 +287,8 @@ class MainWindow(QMainWindow):
         self.compact_btn.clicked.connect(lambda: self.set_compact(True))
         self.theme_btn = QPushButton("Light")
         self.theme_btn.clicked.connect(self.toggle_theme)
+        self.stats_label = QLabel("–")
+        self.stats_label.setToolTip("Voice model stats")
         self.voice_status = QLabel("Voice idle")
         self.voice_status.setStyleSheet("color: #9ca3af;")
         controls.addWidget(self.start_voice_btn)
@@ -241,6 +298,7 @@ class MainWindow(QMainWindow):
         controls.addWidget(self.speed_combo)
         controls.addWidget(self.preview_btn)
         controls.addWidget(self.compact_btn)
+        controls.addWidget(self.stats_label)
         controls.addWidget(self.theme_btn)
         controls.addWidget(self.voice_status, 1)
         right_layout.addLayout(controls)
@@ -321,6 +379,14 @@ class MainWindow(QMainWindow):
         self.compact_power.setToolTip("Start voice")
         self.compact_power.clicked.connect(self.toggle_voice_power)
 
+        self.compact_stats = QLabel(card)
+        self.compact_stats.setObjectName("compactStats")
+        self.compact_stats.setAccessibleName("Voice model speed and status")
+        # Same box as the theme/power buttons (24x24 at y=30) so the
+        # ring's edges and center line up exactly with them.
+        self.compact_stats.setGeometry(200, 30, 24, 24)
+        self.compact_stats.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
         for widget in (
             self.orb,
             self.compact_title,
@@ -330,6 +396,7 @@ class MainWindow(QMainWindow):
             self.compact_expand,
             self.compact_theme,
             self.compact_power,
+            self.compact_stats,
         ):
             widget.raise_()
         card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -357,6 +424,11 @@ class MainWindow(QMainWindow):
         self.activity_timer.setInterval(2500)
         self.activity_timer.timeout.connect(self._tick_activity)
         self.activity_timer.start()
+
+        self.stats_timer = QTimer(self)
+        self.stats_timer.setInterval(1000)
+        self.stats_timer.timeout.connect(self._drain_stats)
+        self.stats_timer.start()
 
     # -- compact window / theme / mute -----------------------------
 
@@ -420,6 +492,8 @@ class MainWindow(QMainWindow):
         if session is not None or messages:
             self._render_session(session, messages)
         self._render_voice()
+        if self._last_stats is not None:
+            self._apply_stats(self._last_stats)
         if save:
             self.settings.setValue("theme", "dark" if self.dark else "light")
 
@@ -767,7 +841,7 @@ class MainWindow(QMainWindow):
             already = any(
                 entry.get("role") == "system"
                 and entry.get("text") == "Hex has the microphone; Loki paused."
-                for entry in self.voice_history[-4:]
+                for entry in self._current_history()[-4:]
             )
             if not already:
                 self._append_voice(
@@ -1189,6 +1263,16 @@ class MainWindow(QMainWindow):
         self._rebuild_compact_sessions()
         self._status(f"OpenCode connected · {len(sessions)} sessions")
 
+    def _create_new_session(self) -> None:
+        try:
+            session = self.client.create_session("New session")
+        except (OpenCodeError, Exception) as exc:
+            self._status(f"OpenCode: {exc}", error=True)
+            return
+        self.refresh_sessions()
+        self.select_session(session)
+        self._status(f"Created session: {session.title}")
+
     def _find_session(self, session_id: str | None) -> Session | None:
         if not session_id:
             return None
@@ -1243,18 +1327,164 @@ class MainWindow(QMainWindow):
         if session is not None and session.id != self.active_id:
             self.select_session(session)
 
+    def _main_session(self) -> Session | None:
+        """The session work gets forwarded to.
+
+        Configured via VOICE_MAIN_SESSION (session id or title substring);
+        falls back to the active session.
+        """
+        want = self.config.voice_main_session.strip()
+        if want:
+            for session in self.sessions:
+                if session.id == want or want.lower() in session.title.lower():
+                    return session
+        return self._active_session()
+
+    def _voice_instructions(self, session: Session | None) -> str:
+        """Build the voice system prompt, including the session digest.
+
+        The digest of the active session's recent conversation lets Loki
+        orient right after a session switch instead of answering blind.
+        """
+        digest = session_digest(self._active_messages) if session else ""
+        main = self._main_session()
+        return build_instructions(
+            session,
+            language=self.voice_lang,
+            digest=digest,
+            main_title=main.title if main else "",
+            auto_relay=self.coordinator is not None,
+        )
+
+    def _prefetch_ack_phrases(self) -> None:
+        """Generate the short ack WAVs in the background (once per run)."""
+        voice_id, lang, speed = self.voice_name, self.voice_lang, self.voice_speed
+
+        def work() -> None:
+            try:
+                ensure_ack_phrases(voice_id, lang, speed)
+            except Exception:
+                pass
+
+        threading.Thread(target=work, name="ack-phrases", daemon=True).start()
+
+    def _maybe_speak_ack(self) -> None:
+        """Play a canned 'on it' straight off disk when the user finishes
+        speaking, so there is no dead air while the main session works.
+        Deliberately independent of the voice model: zero latency, and it
+        still happens when the model is slow or misbehaving.
+        """
+        if self.voice is None or not self.voice.running:
+            return
+        if self.muted or self.hex_mic_busy:
+            return
+        now = time.monotonic()
+        if now - self._ack_last_ts < 2.5:
+            return
+        if self._ack_proc is not None and self._ack_proc.poll() is None:
+            return
+        ready = [
+            path
+            for path in (
+                phrase_path(
+                    self.voice_name,
+                    self.voice_speed,
+                    text,
+                )
+                for text in ACK_PHRASES.get(
+                    "f" if self.voice_lang == "f" else "en",
+                    ACK_PHRASES["en"],
+                )
+            )
+            if path.exists() and path.stat().st_size > 500
+        ]
+        if not ready:
+            return
+        path = ready[self._ack_index % len(ready)]
+        self._ack_index += 1
+        self._ack_last_ts = now
+        self._ack_proc = play_preview(path)
+
+    # -- convfill talker path --------------------------------------
+
+    def _ensure_convfill_sidecar(self) -> None:
+        """Start convfill-talker.service if the sidecar is not answering."""
+        if self.coordinator is None:
+            return
+        if self.coordinator.talker.health() is not None:
+            return
+        try:
+            subprocess.run(
+                ["systemctl", "--user", "start", "convfill-talker.service"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except Exception:
+            pass
+
+    def _coordinator_user_final(self, text: str) -> None:
+        """Dispatch verbatim + start the parallel Talker acknowledgement."""
+        turn = self.coordinator.current
+        if turn is None or turn.dead:
+            turn = self.coordinator.begin_utterance(self._main_session())
+        if turn is None:
+            self._append_voice(
+                "system",
+                "No session is selected. Pick one and Loki forwards it.",
+            )
+            return
+        voice = self.voice
+        self.coordinator.on_user_final(
+            turn,
+            text,
+            voice=self.voice_name,
+            lang=self.voice_lang,
+            speed=self.voice_speed,
+            playback_active=lambda: bool(
+                voice is not None and voice.playback_active()
+            ),
+            play_pcm=lambda pcm: (
+                voice.play_pcm(pcm) if voice is not None else None
+            ),
+            play_cache=self._maybe_speak_ack,
+        )
+
     def select_session(self, session: Session) -> None:
+        # Atomic switch: persist the outgoing conversation, invalidate any
+        # in-progress voice turn, then switch session and conversation.
+        self._selection_generation += 1
+        previous_id = self.active_id
+        self._persist_history()
         self.active_id = session.id
         self.state.set(session)
         self.settings.setValue("active_session_id", session.id)
-        self._update_header(session)
+        # Prime first so the digest in the instructions below describes
+        # the NEW session, not the one we are leaving.
         self._session_signature = None
         self._prime_active_messages()
-        self._sync_compact_selection()
         if self.voice is not None and self.voice.running:
-            self.voice.set_instructions(
-                build_instructions(session, language=self.voice_lang)
-            )
+            # Stop stale audio and cancel the old turn so it is not delivered
+            # into the new session's conversation.
+            self.voice.cancel_response()
+            self._assistant_live = False
+            self.voice.set_instructions(self._voice_instructions(session))
+        if self.coordinator is not None and self.coordinator.current is not None:
+            # Invalidate old-session speech and cancel stale filler generation;
+            # the running main-session work is preserved by OpenCode itself.
+            stale = self.coordinator.current
+            stale.dead = True
+            self.coordinator.talker.cancel(stale.turn_id)
+        if (
+            self.coordinator is not None
+            and previous_id
+            and previous_id != session.id
+        ):
+            # Fresh sidecar dialogue state for the session we are leaving so
+            # the next visit starts clean (no stale history bleed-over).
+            self.coordinator.reset_session(previous_id)
+        self._update_header(session)
+        self._sync_compact_selection()
         self._status(f"Active session: {session.title}")
 
     def _update_header(self, session: Session) -> None:
@@ -1287,8 +1517,10 @@ class MainWindow(QMainWindow):
         try:
             messages = self.client.recent_text_messages(session.id, limit=12)
         except (OpenCodeError, Exception) as exc:
+            self._active_messages = []
             self._status(f"Session read failed: {exc}", error=True)
             return
+        self._active_messages = messages
         for message in messages:
             if message.role == "assistant" and message.text:
                 self._last_assistant[session.id] = message
@@ -1309,6 +1541,7 @@ class MainWindow(QMainWindow):
                 session.id, limit=20, message_type="assistant"
             )
         except (OpenCodeError, Exception) as exc:
+            self._active_messages = []
             self._status(f"Session read failed: {exc}", error=True)
             return
         assistant_texts = [message for message in assistants if message.text]
@@ -1321,6 +1554,7 @@ class MainWindow(QMainWindow):
         if cached is not None:
             merged.setdefault(cached.id, cached)
         messages = sorted(merged.values(), key=lambda message: message.created)[-12:]
+        self._active_messages = messages
         signature = self._messages_signature(session, messages)
         if signature == self._session_signature:
             return
@@ -1419,7 +1653,7 @@ class MainWindow(QMainWindow):
         )
         self.voice = VoiceClient(
             self.config.voice_url,
-            build_instructions(active, language=self.voice_lang),
+            self._voice_instructions(active),
             executor.execute,
             self.voice_events,
             send_rate=self.config.send_rate,
@@ -1430,6 +1664,8 @@ class MainWindow(QMainWindow):
         self.muted = self.hex_mic_busy
         self._update_mute_buttons()
         self.voice.set_muted(self.muted)
+        self._prefetch_ack_phrases()
+        self._ensure_convfill_sidecar()
         self._voice_retry_pending = False
         self._set_voice_state(True)
         self._set_voice_status(
@@ -1471,7 +1707,10 @@ class MainWindow(QMainWindow):
         return result.stdout.strip() == "active"
 
     def _voice_model_loaded(self) -> bool:
-        unit = f"local-model@{self.config.voice_model}.service"
+        unit = (
+            self.config.voice_model_unit
+            or f"local-model@{self.config.voice_model}.service"
+        )
         try:
             result = subprocess.run(
                 ["systemctl", "--user", "is-active", unit],
@@ -1500,6 +1739,9 @@ class MainWindow(QMainWindow):
         return False
 
     def _load_voice_model(self) -> None:
+        if self.config.voice_model_unit:
+            self._ensure_voice_llm_unit()
+            return
         model = self.config.voice_model
         local_model = shutil.which("local-model") or str(
             Path.home() / ".local" / "bin" / "local-model"
@@ -1537,6 +1779,59 @@ class MainWindow(QMainWindow):
                     )
                     return
             if not self._ensure_voice_service_running(restart=not was_loaded):
+                self.ui_events.put(
+                    {
+                        "type": "model_failed",
+                        "detail": "The voice service did not become ready.",
+                    }
+                )
+                return
+            self.ui_events.put({"type": "model_ready"})
+        except Exception as exc:
+            self.ui_events.put(
+                {"type": "model_failed", "detail": f"{type(exc).__name__}: {exc}"}
+            )
+
+    def _ensure_voice_llm_unit(self) -> None:
+        """Start the dedicated voice LLM unit (VOICE_MODEL_UNIT, e.g. the
+        CPU-only LFM service) and the s2s service, then report ready/failed.
+        Unlike the legacy local-model@ path this never loads a GPU model —
+        the voice LLM is a standalone unit that just needs to be running."""
+        unit = self.config.voice_model_unit
+        try:
+            subprocess.run(
+                ["systemctl", "--user", "reset-failed", unit],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            subprocess.run(
+                ["systemctl", "--user", "start", unit],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            active = False
+            for _ in range(30):
+                result = subprocess.run(
+                    ["systemctl", "--user", "is-active", unit],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if result.stdout.strip() == "active":
+                    active = True
+                    break
+                time.sleep(1)
+            if not active:
+                self.ui_events.put(
+                    {
+                        "type": "model_failed",
+                        "detail": f"{unit} did not become active.",
+                    }
+                )
+                return
+            if not self._ensure_voice_service_running(restart=False):
                 self.ui_events.put(
                     {
                         "type": "model_failed",
@@ -1621,6 +1916,14 @@ class MainWindow(QMainWindow):
                         QTimer.singleShot(2500, self.start_voice)
             elif kind == "user":
                 text = str(event.get("text") or "")
+                t_recv = float(event.get("_t_recv") or 0.0)
+                if t_recv:
+                    print(
+                        f"[voice-latency] user event drained {time.monotonic() - t_recv:.3f}s "
+                        f"after ws recv: {text[:40]!r}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 self._append_voice("user", text)
                 if (
                     not self.muted
@@ -1631,6 +1934,10 @@ class MainWindow(QMainWindow):
                     self.toggle_mute()
                 else:
                     self._set_voice_status("Thinking…")
+                    if self.coordinator is not None:
+                        self._coordinator_user_final(text)
+                    else:
+                        self._maybe_speak_ack()
             elif kind == "assistant_start":
                 self._leak_retried = False
                 if self.hex_mic_busy:
@@ -1674,6 +1981,10 @@ class MainWindow(QMainWindow):
             elif kind == "tool_result":
                 self._set_voice_status("Working…")
             elif kind == "speech_started":
+                if self.coordinator is not None:
+                    # Immutable binding: the turn locks onto the selection
+                    # that was active when speech started (REQ-2.1).
+                    self.coordinator.begin_utterance(self._main_session())
                 if self.hex_mic_busy:
                     if self.voice is not None:
                         self.voice.cancel_response()
@@ -1687,8 +1998,11 @@ class MainWindow(QMainWindow):
             elif kind == "error":
                 message = str(event.get("text") or "Voice error")
                 self._set_voice_status(message, error=True)
-                if "session slots" in message.lower():
-                    self._voice_retry_pending = True
+                # Any voice-side error (service restart, closed socket, session
+                # slots) arms the retry: when the voice thread ends with
+                # "Voice stopped", start_voice re-checks the service and wakes
+                # it if needed. Only a fresh "Listening" resets the counter.
+                self._voice_retry_pending = True
             else:
                 continue
 
@@ -1756,25 +2070,56 @@ class MainWindow(QMainWindow):
                     return "unmute" not in rest
         return False
 
+    def _history_key(self) -> str:
+        return self.active_id or "global"
+
+    def _current_history(self) -> list[dict[str, str]]:
+        """The active session's Loki conversation, lazily created or restored
+        from persistent storage. One conversation per selected session."""
+        key = self._history_key()
+        history = self.voice_histories.get(key)
+        if history is None:
+            saved = str(self.settings.value(f"voice_history_{key}", "") or "")
+            history = []
+            if saved:
+                try:
+                    history = json.loads(saved)
+                except (TypeError, ValueError):
+                    history = []
+            self.voice_histories[key] = history
+        return history
+
+    def _persist_history(self, key: str | None = None) -> None:
+        key = key or self._history_key()
+        history = self.voice_histories.get(key)
+        if history is None:
+            return
+        self.settings.setValue(f"voice_history_{key}", json.dumps(history))
+
     def _append_voice(self, role: str, text: str) -> None:
-        self.voice_history.append({"role": role, "text": text})
-        if len(self.voice_history) > 60:
-            self.voice_history = self.voice_history[-60:]
+        history = self._current_history()
+        history.append({"role": role, "text": text})
+        if len(history) > 60:
+            del history[: len(history) - 60]
+        self._persist_history()
         self._render_voice()
 
     def _update_last_assistant(self, text: str) -> None:
         # Captions are screen text, but they must not show leaked reasoning
         # or raw screen-only material either.
         text = sanitize_for_speech(text)
-        if self.voice_history and self.voice_history[-1]["role"] == "assistant":
-            self.voice_history[-1]["text"] = text
+        history = self._current_history()
+        if history and history[-1]["role"] == "assistant":
+            history[-1]["text"] = text
         else:
-            self.voice_history.append({"role": "assistant", "text": text})
+            history.append({"role": "assistant", "text": text})
+        self._persist_history()
         self._render_voice()
 
     def _render_voice(self) -> None:
         body = "#d1d5db" if self.dark else "#111111"
-        if not self.voice_history:
+        history = self._current_history()
+        if not history:
             empty = "#6b7280" if self.dark else "#555555"
             self.voice_view.setHtml(
                 f"<div style='color:{empty};font-style:italic'>Start voice and talk.</div>"
@@ -1784,7 +2129,7 @@ class MainWindow(QMainWindow):
             f"<html><body style='color:{body};font-family:system-ui,sans-serif;font-size:13px'>"
         ]
         palette = self._conversation_palette()
-        for turn in self.voice_history[-40:]:
+        for turn in history[-40:]:
             role = turn["role"]
             color = palette.get(role, palette["system"])
             label = {
@@ -1939,21 +2284,101 @@ class MainWindow(QMainWindow):
             text = reply.text.strip()
             if len(text) > 1800:
                 text = text[:1800].rstrip() + "…"
-            if self.voice is not None and self.voice.running:
-                spoken = sanitize_for_speech(text)
-                self.voice.announce(
-                    f'Session "{pending.title}" finished. Its latest reply: "{spoken}" '
-                    "Give the gist in one or two conversational sentences. Do not read "
-                    "code, paths, IDs, URLs, or long quotes."
-                )
-                self._append_voice("system", f'Background task finished: {pending.title}')
-                self._set_voice_status("Announcing result…")
-            else:
+            spoken = sanitize_for_speech(text)
+            if pending.session_id == self.active_id:
+                # Surface the result in the active conversation, clearly
+                # labeled; the originating session is the one in focus.
                 self._append_voice(
                     "system",
-                    f'Session "{pending.title}" finished. Open it to read the reply.',
+                    f"Session {pending.title} finished. Latest reply: {spoken}",
                 )
-                self._status(f"Session finished: {pending.title}")
+                self._set_voice_status("Announcing result…")
+            else:
+                # Route the late result to its originating session's history
+                # without contaminating the active conversation or interrupting
+                # its audio.
+                history = self.voice_histories.setdefault(pending.session_id, [])
+                history.append(
+                    {
+                        "role": "system",
+                        "text": f"Session {pending.title} finished. Latest reply: {spoken}",
+                    }
+                )
+                if len(history) > 60:
+                    del history[: len(history) - 60]
+                self.settings.setValue(
+                    f"voice_history_{pending.session_id}", json.dumps(history)
+                )
+                self._status(f"Background session {pending.title} finished.")
+
+    # -- voice stats badge ------------------------------------------
+
+    def _drain_stats(self) -> None:
+        latest = None
+        while True:
+            try:
+                latest = self.stats_events.get_nowait()
+            except queue.Empty:
+                break
+        if latest is not None:
+            self._last_stats = latest
+            self._apply_stats(latest)
+
+    def _apply_stats(self, stats: dict[str, Any]) -> None:
+        ok = bool(stats.get("ok"))
+        tps = stats.get("decode_tps")
+        generating = bool(stats.get("generating"))
+        unit = self.config.voice_model_unit
+        tooltip = stats_tooltip(stats, unit=unit)
+        if not ok:
+            text, border, color, background = "–", "#dc2626", "#dc2626", "transparent"
+        elif generating:
+            text = f"{tps:.0f}" if tps else "•"
+            border, color, background = self._ink, self._card, self._ink
+        elif tps:
+            text = f"{tps:.0f}"
+            border = "rgba(245, 245, 245, 0.45)" if self.dark else "rgba(17, 17, 17, 0.45)"
+            color, background = self._ink, "transparent"
+        else:
+            text = "–"
+            border = "rgba(245, 245, 245, 0.45)" if self.dark else "rgba(17, 17, 17, 0.45)"
+            color, background = "#9ca3af", "transparent"
+        compact_stats = getattr(self, "compact_stats", None)
+        if compact_stats is not None:
+            compact_stats.setText(text)
+            compact_stats.setStyleSheet(
+                badge_stylesheet(
+                    background=background, color=color, border=border
+                )
+            )
+        stats_label = getattr(self, "stats_label", None)
+        if stats_label is not None:
+            if not ok:
+                label_text = "voice model down"
+            elif tps:
+                # The expanded window carries the full detail; the compact
+                # card shows only the speed number.
+                parts = [f"{tps:.0f} tok/s"]
+                prefill = stats.get("prefill_tps")
+                if prefill:
+                    parts.append(f"prefill {prefill:.0f}/s")
+                ctx = int(stats.get("ctx_tokens") or 0)
+                ctx_max = int(stats.get("ctx_max") or 0)
+                if ctx_max:
+                    parts.append(
+                        f"ctx {fmt_tokens(ctx)}/{fmt_tokens(ctx_max)}"
+                    )
+                ram = stats.get("ram_bytes")
+                if ram:
+                    parts.append(f"RAM {fmt_bytes(ram)}")
+                label_text = " · ".join(parts)
+            else:
+                label_text = "voice model idle"
+            stats_label.setText(label_text)
+            stats_label.setStyleSheet(
+                f"color: {'#dc2626' if not ok else '#9ca3af'};"
+            )
+            stats_label.setToolTip(tooltip)
 
     # -- UI events from tools --------------------------------------
 
@@ -2038,6 +2463,25 @@ class MainWindow(QMainWindow):
                 detail = str(event.get("detail") or "model did not start")
                 self._set_voice_status("Voice model failed", error=True)
                 self._status(f"Voice model: {detail}", error=True)
+            elif kind == "voice_event":
+                ev = event.get("event") or {}
+                etype = str(ev.get("type") or "")
+                text = str(ev.get("text") or "")
+                if etype == "dispatch.queued":
+                    self._set_voice_status("Queued behind current work")
+                elif etype == "dispatch.failed":
+                    self._set_voice_status("Dispatch failed", error=True)
+                    self._status(f"Dispatch failed: {text}", error=True)
+                elif etype == "reasoner.question" and text:
+                    # The main session asked something: relay the real question.
+                    self._append_voice("system", text)
+                elif etype == "reasoner.completed" and text:
+                    # Label completions from a non-active session so the
+                    # voice chat never confuses which session finished.
+                    title = str(ev.get("sessionTitle") or "")
+                    same = str(ev.get("sessionId") or "") == self.active_id
+                    label = "" if same or not title else f"[{title}] "
+                    self._append_voice("system", f"{label}{text}")
 
     # -- direct send ------------------------------------------------
 

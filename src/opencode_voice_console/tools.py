@@ -245,6 +245,20 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
 ]
 
+# Tools that act on one selected session; every such call is validated against
+# the authoritative routing key server-side, not only by the prompt.
+_SESSION_SCOPE_TOOLS = frozenset(
+    {
+        "send_message",
+        "read_session",
+        "search_session",
+        "ask_session",
+        "wait_for_session",
+        "interrupt_session",
+        "session_status",
+    }
+)
+
 
 class ToolExecutor:
     """Executes the voice model's OpenCode tools in the client process."""
@@ -267,32 +281,50 @@ class ToolExecutor:
         self.on_app_control = on_app_control
 
     def execute(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        # The selected session ID is the authoritative routing key, captured
+        # here at dispatch time and validated server-side on every call.
+        dispatch_id = getattr(self.state, "id", None)
         try:
             if name == "list_sessions":
-                return self._list_sessions(arguments)
-            if name == "select_session":
-                return self._select_session(arguments)
-            if name == "send_message":
-                return self._send_message(arguments)
-            if name == "read_session":
-                return self._read_session(arguments)
-            if name == "search_session":
-                return self._search_session(arguments)
-            if name == "ask_session":
-                return self._ask_session(arguments)
-            if name == "session_status":
-                return self._session_status(arguments)
-            if name == "wait_for_session":
-                return self._wait_for_session(arguments)
-            if name == "interrupt_session":
-                return self._interrupt_session(arguments)
-            if name == "set_microphone":
-                return self._set_microphone(arguments)
-            return {"error": f"Unknown tool: {name}"}
+                result = self._list_sessions(arguments)
+            elif name == "select_session":
+                result = self._select_session(arguments)
+            elif name == "send_message":
+                result = self._send_message(arguments)
+            elif name == "read_session":
+                result = self._read_session(arguments)
+            elif name == "search_session":
+                result = self._search_session(arguments)
+            elif name == "ask_session":
+                result = self._ask_session(arguments)
+            elif name == "session_status":
+                result = self._session_status(arguments)
+            elif name == "wait_for_session":
+                result = self._wait_for_session(arguments)
+            elif name == "interrupt_session":
+                result = self._interrupt_session(arguments)
+            elif name == "set_microphone":
+                result = self._set_microphone(arguments)
+            else:
+                result = {"error": f"Unknown tool: {name}"}
         except (OpenCodeError, ValueError) as exc:
-            return {"error": str(exc)}
+            result = {"error": str(exc)}
         except Exception as exc:  # keep the voice loop alive
-            return {"error": f"{type(exc).__name__}: {exc}"}
+            result = {"error": f"{type(exc).__name__}: {exc}"}
+        # Server-side routing enforcement: validate the immutable session ID
+        # on every session-scoped call. A selection change mid-execution marks
+        # the request stale; its completion belongs to the session it was
+        # dispatched in and is never redirected into the newly selected
+        # conversation.
+        if name in _SESSION_SCOPE_TOOLS:
+            current = getattr(self.state, "id", None)
+            if current != dispatch_id:
+                result["stale"] = True
+                result["note"] = (
+                    "The selection changed while this call ran; this result "
+                    "belongs to the session it was dispatched in."
+                )
+        return result
 
     # -- session resolution ----------------------------------------
 
@@ -398,9 +430,9 @@ class ToolExecutor:
             "title": session.title,
             "status": "working" if session.busy else "idle",
             "summary": {
-                "last_user_request": clean(users[-1].text, 220) if users else "",
-                "agent_last_reply": clean(replies[-1].text, 320) if replies else "",
-                "earlier_user_requests": [clean(u.text, 120) for u in users[-4:-1]],
+                "last_user_request": clean(users[-1].text, 160) if users else "",
+                "agent_last_reply": clean(replies[-1].text, 240) if replies else "",
+                "earlier_user_requests": [clean(u.text, 90) for u in users[-4:-1]],
             },
             "note": (
                 "Digest of the conversation. Summarize it in your own words; "
@@ -421,7 +453,7 @@ class ToolExecutor:
         rows = [
             {
                 "role": message.role,
-                "text": sanitize_for_speech(_truncate(message.text, 600), limit=200),
+                "text": sanitize_for_speech(_truncate(message.text, 400), limit=150),
                 "when": _iso_time(message.created),
             }
             for message in messages
@@ -454,7 +486,7 @@ class ToolExecutor:
             "title": session.title,
             "question": question,
             "reply": (
-                sanitize_for_speech(_truncate(reply.text, 900), limit=500)
+                sanitize_for_speech(_truncate(reply.text, 600), limit=400)
                 if reply
                 else ""
             ),
