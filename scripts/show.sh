@@ -3,6 +3,10 @@
 # it is not running; otherwise asks the live instance to come to the front.
 set -e
 REPO=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+set -a
+# shellcheck disable=SC1091
+. "$REPO/scripts/console-voice.env"
+set +a
 
 systemctl --user start opencode-voice-console.service >/dev/null 2>&1 || true
 i=0

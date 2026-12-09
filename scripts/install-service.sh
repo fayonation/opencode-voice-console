@@ -44,6 +44,7 @@ Environment=WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-}
 Environment=QT_QPA_PLATFORM=$QT_QPA_PLATFORM
 Environment=DBUS_SESSION_BUS_ADDRESS=$DBUS
 Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=$REPO/scripts/console-voice.env
 $EXTRA
 WorkingDirectory=$REPO
 ExecStart=$PY -m opencode_voice_console --compact
