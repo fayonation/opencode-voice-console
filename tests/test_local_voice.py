@@ -78,7 +78,9 @@ def test_one_utterance_submits_once_and_speaks_result():
     v, events, _ = voice(audio, backend)
     said = []
     v._say = said.append
-    v._finish({'session': 'A', 'generation': 'gen-1', 'pending': None}, [loud(8000)], force=False)
+    bound = {'session': 'A', 'generation': 'gen-1', 'pending': None}
+    text = v._examine(bound, [loud(8000)], force=False)
+    v._dispatch(bound, text)
     assert len(backend.submitted) == 1
     assert backend.submitted[0]['route'] == 'chat'
     assert backend.submitted[0]['text'] == 'what session is selected'
@@ -106,7 +108,6 @@ def test_session_switch_discards_capture_without_submitting():
     current['value'] = ('B', 'gen-2')
     v._loop(frames) if False else None
     # A bound turn must not cross a selection generation.
-    v._finish  # noqa: B018 - documented surface
     bound = {'session': 'A', 'generation': 'gen-1', 'pending': None}
     assert bound['generation'] != current['value'][1]
     assert backend.submitted == []
@@ -117,8 +118,8 @@ def test_pending_answer_is_bound_to_exact_prompt():
     v, events, _ = voice(audio, backend)
     v._say = lambda text: None
     prompt = {'id': 'p1', 'fingerprint': 'fp1'}
-    v._finish({'session': 'A', 'generation': 'gen-1', 'pending': prompt},
-              [loud(8000)], force=False)
+    bound = {'session': 'A', 'generation': 'gen-1', 'pending': prompt}
+    v._dispatch(bound, v._examine(bound, [loud(8000)], force=False))
     payload = backend.submitted[0]
     assert payload['route'] == 'answer'
     assert payload['prompt_id'] == 'p1' and payload['fingerprint'] == 'fp1'
@@ -127,8 +128,8 @@ def test_pending_answer_is_bound_to_exact_prompt():
 def test_error_state_is_not_spoken_as_success():
     audio, backend = Audio(), Backend(state='error', result='HTTP 502')
     v, events, _ = voice(audio, backend)
-    v._finish({'session': 'A', 'generation': 'gen-1', 'pending': None},
-              [loud(8000)], force=False)
+    bound = {'session': 'A', 'generation': 'gen-1', 'pending': None}
+    v._dispatch(bound, v._examine(bound, [loud(8000)], force=False))
     assert audio.speech_calls == []
     statuses = [e.get('text') for e in drain(events) if e['type'] == 'status']
     assert any('502' in (s or '') for s in statuses)
@@ -214,9 +215,10 @@ def test_incomplete_turn_keeps_listening_instead_of_discarding():
     v._say = said.append
     bound = {'session': 'A', 'generation': 'gen-1', 'pending': None}
     clip = [loud(8000)]
-    assert v._finish(bound, clip, force=False) is False
+    assert v._examine(bound, clip, force=False) is None
     assert backend.submitted == [], 'incomplete thought must not dispatch'
-    assert v._finish(bound, clip, force=False) is True
+    text = v._examine(bound, clip, force=False)
+    v._dispatch(bound, text)
     assert backend.submitted and backend.submitted[0]['text'] == 'the rest of my thought'
 
 

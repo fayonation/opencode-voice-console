@@ -116,7 +116,8 @@ class LocalVoice:
         self._stream = None
         self._inflight = 0.0
         self._speech_cache: dict[tuple[str, str, float], bytes] = {}
-        self._silence_needed = int(SAMPLE_RATE * 1.0)
+        self._silence_needed = int(SAMPLE_RATE * 0.7)
+        self._hold = None
 
     # -- lifecycle -------------------------------------------------
     @property
@@ -146,6 +147,7 @@ class LocalVoice:
 
     def hush(self) -> None:
         self._epoch += 1
+        self._hold = None
         while True:
             try:
                 self._play.get_nowait()
@@ -324,6 +326,7 @@ class LocalVoice:
                 if not speech:
                     continue
                 self.hush()  # barge-in: Loki stops when the person starts
+                self._hold = None
                 current = self.session_getter()
                 if current is None:
                     continue
@@ -340,20 +343,43 @@ class LocalVoice:
             current = self.session_getter()
             if current is None or current[1] != bound["generation"]:
                 clip.clear(); clip_bytes = 0; bound = None
+                self._hold = None
                 continue
             clip.append(block)
             clip_bytes += len(block)
             silence = 0 if voiced else silence + len(block)
+            if voiced and self._hold is not None:
+                # They carried on: the "finished" guess was wrong.
+                self._hold = None
+            if (
+                self._hold is not None
+                and not voiced
+                and time.monotonic() >= self._hold["until"]
+            ):
+                self._dispatch(bound, self._hold["text"])
+                self._hold = None
+                clip.clear(); clip_bytes = 0; bound = None
+                silence = 0
+                self._silence_needed = int(SAMPLE_RATE * 0.7)
+                continue
             if silence >= self._silence_needed and clip_bytes >= 8000:
-                if self._finish(bound, clip, force=False):
-                    clip.clear(); clip_bytes = 0; bound = None
-                else:
+                outcome = self._examine(bound, clip, force=False)
+                if outcome is None:
                     # Not a finished thought: keep the audio and keep listening.
                     silence = 0
                     self._emit("status", text="Hearing you…")
+                elif self._hold is None:
+                    # Sounds finished, but confirm they have not paused to think.
+                    self._hold = {"text": outcome, "until": time.monotonic() + .8}
+                    self._emit("status", text="Hearing you…")
+                    silence = 0
             elif clip_bytes >= SAMPLE_RATE * 2 * 55:
-                self._finish(bound, clip, force=True)
+                text = self._examine(bound, clip, force=True)
+                if text:
+                    self._dispatch(bound, text)
+                self._hold = None
                 clip.clear(); clip_bytes = 0; bound = None
+                self._silence_needed = int(SAMPLE_RATE * 0.7)
 
     def _one_pending(self, session_id: str):
         try:
@@ -362,29 +388,27 @@ class LocalVoice:
             return None
         return pending[0] if len(pending) == 1 else None
 
-    def _finish(self, bound, clip, force=False) -> bool:
+    def _examine(self, bound, clip, force=False):
+        """Return the finished text, or None when the thought is incomplete."""
         self._emit("status", text="Thinking…")
         try:
             result = self.audio.transcribe(_to_float32(b"".join(clip)), final=force)
         except Exception as exc:
             self._emit("status", text=f"Recognition failed: {exc}")
             self._emit("done")
-            return True
+            return ""
         text = str(result.get("text") or "").strip()
         if not result.get("complete") or looks_unfinished(text):
-            # Wait much longer before trying again: the person is thinking.
             self._silence_needed = int(SAMPLE_RATE * 4.0)
-            return False
+            return None
         if not text or not self._capturing():
             self._emit("done")
             if self.running:
                 self._emit("status", text="Listening")
-            return True
-        if self._inflight and time.monotonic() < self._inflight:
-            # Do not let a second action merge into the first execution.
-            self._emit("status", text="Still working on the last request.")
-            self._emit("done")
-            return True
+            return ""
+        return text
+
+    def _dispatch(self, bound, text: str) -> None:
         prompt = bound.get("pending")
         route = "answer" if prompt else "chat"
         payload = {"browser": self.browser, "session": bound["session"],
@@ -394,8 +418,6 @@ class LocalVoice:
             payload["prompt_id"] = prompt["id"]
             payload["fingerprint"] = prompt["fingerprint"]
         if route == "action":
-            # A busy session merges queued inputs into one execution; wait for
-            # the current run to finish so this request keeps its own result.
             deadline = time.monotonic() + 180
             while not self._stop.is_set() and time.monotonic() < deadline:
                 try:
@@ -409,17 +431,14 @@ class LocalVoice:
         try:
             turn = self.backend.submit(**payload)
         except Exception as exc:
-            # A changed question must never become a new worker instruction.
             self._emit("system", text=str(exc))
             self._emit("status", text=str(exc))
             self._emit("done")
-            return True
-        self._silence_needed = int(SAMPLE_RATE * 1.0)
+            return
+        self._silence_needed = int(SAMPLE_RATE * 0.7)
         if route == "action":
-            # Tell the user the work was accepted; real progress comes later.
             threading.Thread(target=self._ack, daemon=True).start()
         self._watch(bound["session"], turn["id"])
-        return True
 
     def _watch(self, session: str, turn_id: str) -> None:
         spoken = False
