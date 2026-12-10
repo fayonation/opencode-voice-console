@@ -34,6 +34,26 @@ def _rms(pcm16: bytes) -> float:
     return (total / len(samples)) ** 0.5 / 32768.0
 
 
+_DANGLING = {
+    "uh", "um", "er", "ah", "hmm", "and", "or", "but", "so", "because", "if",
+    "when", "while", "with", "without", "for", "to", "of", "at", "in", "on",
+    "the", "a", "an", "my", "our", "your", "we", "i", "maybe", "like", "let",
+    "lets", "let's", "me", "think", "want", "wanna", "gonna", "is", "are",
+    "was", "that", "this", "it", "them", "then", "than", "about", "into",
+}
+
+
+def looks_unfinished(text: str) -> bool:
+    """True when the tail shows the speaker has not finished the thought."""
+    clean = " ".join(str(text or "").strip().split())
+    if not clean:
+        return True
+    if clean.endswith((",", "—", "-", ":", "…")):
+        return True
+    last = clean.lower().rstrip(".!?").split()[-1] if clean.split() else ""
+    return last in _DANGLING
+
+
 SENTENCE_END = ("M.", "Mr.", "Mrs.", "Ms.", "Dr.", "vs.", "e.g.", "i.e.", "etc.")
 
 
@@ -295,7 +315,7 @@ class LocalVoice:
             clip.append(block)
             clip_bytes += len(block)
             silence = 0 if voiced else silence + len(block)
-            if silence >= SAMPLE_RATE * 1.0 and clip_bytes >= 8000:
+            if silence >= SAMPLE_RATE * 1.3 and clip_bytes >= 8000:
                 if self._finish(bound, clip, force=False):
                     clip.clear(); clip_bytes = 0; bound = None
                 else:
@@ -322,7 +342,7 @@ class LocalVoice:
             self._emit("done")
             return True
         text = str(result.get("text") or "").strip()
-        if not result.get("complete"):
+        if not result.get("complete") or looks_unfinished(text):
             return False  # the thought is not finished; keep the audio
         if not text or not self._capturing():
             self._emit("done")

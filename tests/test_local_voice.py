@@ -214,3 +214,12 @@ def test_incomplete_turn_keeps_listening_instead_of_discarding():
     assert backend.submitted == [], 'incomplete thought must not dispatch'
     assert v._finish(bound, clip, force=False) is True
     assert backend.submitted and backend.submitted[0]['text'] == 'the rest of my thought'
+
+
+def test_dangling_endings_are_not_treated_as_finished():
+    from opencode_voice_console.local_voice import looks_unfinished
+    for text in ['Okay, so for the next power up, let me think. Um maybe we',
+                 'I want to add a', 'and then', 'so um', 'maybe we']:
+        assert looks_unfinished(text), text
+    for text in ['Add a score display.', 'That looks good!', 'Thanks, done.']:
+        assert not looks_unfinished(text), text
