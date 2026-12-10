@@ -11,16 +11,25 @@ from .assets import app_icon, load_fonts
 from .config import load_config
 from .ui import DARK_QSS, MainWindow
 
-SOCKET_NAME = f"opencode-voice-console-{os.getuid()}"
+# Main keeps the default name. This branch's launcher sets VOICE_INSTANCE so
+# its window does not raise, or get raised by, the main-branch console.
+_instance = os.environ.get("VOICE_INSTANCE", "opencode-voice-console")
+SOCKET_NAME = f"{_instance}-{os.getuid()}"
 
 
 def _send_show() -> bool:
+    """Raise a live instance. A stale socket file must NOT count as live."""
     socket = QLocalSocket()
-    socket.connectToServer(SOCKET_NAME, QIODevice.OpenModeFlag.WriteOnly)
+    socket.connectToServer(SOCKET_NAME, QIODevice.OpenModeFlag.ReadWrite)
     if not socket.waitForConnected(250):
         return False
     socket.write(b"show")
     socket.waitForBytesWritten(500)
+    # A live instance answers; a leftover socket file never does.
+    live = bool(socket.waitForReadyRead(400))
+    if not live:
+        socket.abort()
+        return False
     socket.disconnectFromServer()
     return True
 
@@ -31,6 +40,10 @@ def main() -> None:
         raise SystemExit(0 if _send_show() else 1)
     if _send_show():
         raise SystemExit(0)
+
+    # Probe failed: any socket file left behind is stale. Clear it before
+    # listening so a crashed/stopped instance cannot lock out new launches.
+    QLocalServer.removeServer(SOCKET_NAME)
 
     app = QApplication(sys.argv)
     app.setApplicationName("OpenCode Voice Console")
@@ -52,6 +65,9 @@ def main() -> None:
             connection.waitForReadyRead(250)
             connection.readAll()
             window.present()
+            # Answer the probe so the caller knows this instance is alive.
+            connection.write(b"ok")
+            connection.waitForBytesWritten(200)
             connection.disconnectFromServer()
             connection.deleteLater()
 

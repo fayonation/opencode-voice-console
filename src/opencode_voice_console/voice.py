@@ -32,6 +32,8 @@ class PlaybackBuffer:
         self._lock = threading.Lock()
         self._playing = False
         self._finished = False
+        # Times playback ran dry mid-stream: audible as clipping.
+        self.underruns = 0
 
     def append(self, audio: bytes) -> None:
         if not audio:
@@ -70,6 +72,8 @@ class PlaybackBuffer:
             if available < needed:
                 outdata[available:] = b"\x00" * (needed - available)
                 self._playing = False
+                if not self._finished:
+                    self.underruns += 1
             if not self._audio and self._finished:
                 self._playing = False
 

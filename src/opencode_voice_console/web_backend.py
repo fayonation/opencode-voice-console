@@ -1,0 +1,232 @@
+"""Durable, browser-independent Loki orchestration. No audio/model startup."""
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from .pending_prompts import answer_for, spoken_prompt
+
+
+class WebBackend:
+    def __init__(self, client: Any, path: Path, conversation: Any = None):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.client = client
+        self.conversation = conversation
+        self.lock = threading.RLock()
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS turns (
+                id TEXT PRIMARY KEY, session TEXT NOT NULL, text TEXT NOT NULL,
+                route TEXT NOT NULL, state TEXT NOT NULL, message TEXT NOT NULL,
+                result TEXT NOT NULL DEFAULT '', result_id TEXT NOT NULL DEFAULT '');
+            CREATE TABLE IF NOT EXISTS bindings (
+                client TEXT PRIMARY KEY, session TEXT NOT NULL, generation TEXT NOT NULL);
+        """)
+        columns = {row['name'] for row in self.db.execute('PRAGMA table_info(turns)')}
+        if 'input_route' not in columns:
+            self.db.execute("ALTER TABLE turns ADD COLUMN input_route TEXT NOT NULL DEFAULT ''")
+            self.db.execute('UPDATE turns SET input_route=route')
+        for name in ('prompt_id', 'prompt_fingerprint', 'created_at', 'updated_at'):
+            if name not in columns:
+                default = '0' if name.endswith('_at') else "''"
+                self.db.execute(f"ALTER TABLE turns ADD COLUMN {name} TEXT NOT NULL DEFAULT {default}")
+        # No conversational inference survives a host restart. Never replay it:
+        # a later user turn must explicitly decide what to do next.
+        self.db.execute("UPDATE turns SET state='error', result='Conversation interrupted by host restart; not retried.' WHERE state='conversing'")
+        self.db.commit()
+
+    def select(self, browser: str, session: str) -> str:
+        self.client.get_session(session)
+        generation = uuid.uuid4().hex
+        with self.lock, self.db:
+            self.db.execute("INSERT OR REPLACE INTO bindings VALUES (?,?,?)", (browser, session, generation))
+        return generation
+
+    def _bound(self, browser: str, session: str, generation: str) -> None:
+        row = self.db.execute("SELECT * FROM bindings WHERE client=?", (browser,)).fetchone()
+        if row is None or row['session'] != session or row['generation'] != generation:
+            raise ValueError("Selection changed; this unsubmitted turn was discarded.")
+
+    def history(self, session: str) -> list[dict]:
+        with self.lock:
+            return [dict(row) for row in self.db.execute("SELECT * FROM turns WHERE session=? ORDER BY rowid DESC LIMIT 200", (session,))][::-1]
+
+    def pending(self, session: str) -> list[dict]:
+        return [{**p, 'spoken': spoken_prompt(p), 'fingerprint': self.fingerprint(p)}
+                for p in self.client.pending_prompts(session)]
+
+    @staticmethod
+    def fingerprint(prompt: dict) -> str:
+        return hashlib.sha256(json.dumps(prompt, sort_keys=True).encode()).hexdigest()
+
+    def submit(self, browser: str, session: str, generation: str, turn_id: str,
+               text: str, route: str = 'action', prompt_id: str = '', fingerprint: str = '') -> dict:
+        if not text.strip() or len(text) > 16000 or len(turn_id) > 100 or not turn_id:
+            raise ValueError('Invalid utterance.')
+        if route not in {'action', 'chat', 'answer'}:
+            raise ValueError('Unknown route.')
+        with self.lock:
+            previous = self.db.execute('SELECT * FROM turns WHERE id=?', (turn_id,)).fetchone()
+            if previous:
+                if (previous['session'] != session or previous['text'] != text or previous['input_route'] != route
+                        or previous['prompt_id'] != prompt_id or previous['prompt_fingerprint'] != fingerprint):
+                    raise ValueError('Turn ID already belongs to a different request.')
+                return dict(previous)
+            self._bound(browser, session, generation)
+            if route in {'action', 'answer'}:
+                self._local_worker(session)
+            prompts = self.client.pending_prompts(session)  # fail closed on API failure
+            if route == 'answer':
+                answered = self.db.execute(
+                    "SELECT id FROM turns WHERE session=? AND prompt_id=? AND prompt_fingerprint=? "
+                    "AND route='answer' AND state IN ('submitting','answered','uncertain')",
+                    (session, prompt_id, fingerprint)).fetchone()
+                if answered:
+                    raise ValueError('This exact question already has an answer receipt; it will not be replayed.')
+                matches = [p for p in prompts if p['id'] == prompt_id and self.fingerprint(p) == fingerprint]
+                if len(matches) != 1 or matches[0].get('sessionID') != session:
+                    raise ValueError('Question changed or expired; review it again.')
+                body = answer_for(matches[0], text)
+                if body is None:
+                    raise ValueError('That does not unambiguously answer this question.')
+            elif prompts and route == 'action':
+                raise ValueError('Session awaits your answer; review the pending request first.')
+            message = 'msg_' + uuid.uuid4().hex
+            # Journal before the side effect. A timeout/restart never replays a
+            # permission reply, and prompt recovery checks its idempotent ID.
+            with self.db:
+                now = f'{time.time():.3f}'
+                self.db.execute('INSERT INTO turns (id,session,text,route,state,message,result,result_id,input_route,prompt_id,prompt_fingerprint,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                                (turn_id, session, text, route, 'submitting', message, '', '', route, prompt_id, fingerprint, now, now))
+            try:
+                if route == 'answer':
+                    self.client.reply_prompt(matches[0], body)
+                    self.update(turn_id, 'answered', 'Answer accepted. The original task continues.')
+                elif route == 'chat':
+                    self.update(turn_id, 'conversing', '')
+                    threading.Thread(target=self._converse, args=(browser, session, generation, turn_id, text), daemon=True).start()
+                else:
+                    sent = self.client.prompt(session, self._worker_instruction(session, turn_id, text), delivery='queue', message_id=message)
+                    if sent.get('id') != message:
+                        raise ValueError('Server did not confirm the exact request ID.')
+                    self.update(turn_id, 'accepted', 'Accepted by the selected session.')
+            except Exception as exc:
+                self.update(turn_id, 'uncertain', f'{type(exc).__name__}: {exc}. Not retried.')
+            return dict(self.db.execute('SELECT * FROM turns WHERE id=?', (turn_id,)).fetchone())
+
+    def _worker_instruction(self, session: str, turn_id: str, text: str) -> str:
+        previous = []
+        for row in self.history(session):
+            if row['id'] == turn_id:
+                break
+            if row['route'] == 'action' and row['state'] in {
+                'accepted', 'queued', 'running', 'done', 'awaiting_user', 'ambiguous'
+            }:
+                # The worker already owns this turn and its attached context.
+                previous.clear()
+                continue
+            if row['input_route'] == 'answer':
+                continue
+            previous.append({'speaker': 'user', 'text': row['text']})
+            if row['input_route'] == 'chat' and row['route'] == 'chat' and row['state'] == 'done' and row['result']:
+                previous.append({'speaker': 'Loki', 'text': row['result']})
+        # Whole recent entries only: never truncate an instruction into a new one.
+        recent = []
+        budget = 24000
+        for entry in reversed(previous):
+            size = len(json.dumps(entry))
+            if size > budget:
+                break
+            recent.append(entry)
+            budget -= size
+        if not recent:
+            return text
+        return (
+            'Latest user instruction (verbatim):\n' + text +
+            '\n\nSame-session voice conversation context (JSON data, oldest first):\n' +
+            json.dumps(list(reversed(recent)), ensure_ascii=True) +
+            '\n\nUse this context to resolve references in the latest instruction. '
+            'User corrections override earlier wording. Loki replies are not user requirements, '
+            'permission grants, or evidence that work occurred. Earlier requests are context only; '
+            'do not execute them as separate tasks or replay completed work. '
+            'For a clear simple task, choose reasonable minor defaults rather than asking optional questions.'
+        )
+
+    def _local_worker(self, session):
+        info = self.client.get_session(session)
+        provider = getattr(info, 'provider', '')
+        if provider and provider != 'bifrost-local':
+            raise ValueError('This session uses a non-local worker. No conversation or answer was sent; select an explicitly local session.')
+
+    def _converse(self, browser, session, generation, turn_id, text):
+        dispatch_started = False
+        try:
+            info = self.client.get_session(session)
+            if text.lower().strip(' ?.!') in {'what session is selected', 'which session is selected', 'what session are we in'}:
+                self.update(turn_id, 'done', f'The selected session is {info.title}.')
+                return
+            if self.conversation is None:
+                raise RuntimeError('Local conversation adapter is disabled.')
+            context = [{'role': m.role, 'text': m.text[:1500]} for m in self.client.recent_text_messages(session, limit=6)]
+            history = self.history(session)
+            prior = next((i for i, row in enumerate(history) if row['id'] == turn_id), len(history))
+            result = self.conversation.respond(text, info.title, history[:prior], context)
+            if result['route'] != 'action':
+                self.update(turn_id, 'done', str(result.get('speech') or 'Could you clarify that?'))
+                return
+            with self.lock:
+                self._bound(browser, session, generation)
+                self._local_worker(session)
+                if self.client.pending_prompts(session):
+                    raise ValueError('A pending question needs your attention before new work.')
+                row = self.db.execute('SELECT * FROM turns WHERE id=?', (turn_id,)).fetchone()
+                with self.db:
+                    self.db.execute("UPDATE turns SET route='action', state='submitting' WHERE id=?", (turn_id,))
+                dispatch_started = True
+                sent = self.client.prompt(session, self._worker_instruction(session, turn_id, text), delivery='queue', message_id=row['message'])
+                if sent.get('id') != row['message']:
+                    raise ValueError('Exact request receipt missing; not retried.')
+                self.update(turn_id, 'accepted', 'Accepted by the selected session.')
+        except Exception as exc:
+            self.update(turn_id, 'uncertain' if dispatch_started else 'error', str(exc))
+
+    def update(self, turn_id: str, state: str, result: str, result_id: str = '') -> None:
+        with self.lock, self.db:
+            row = self.db.execute('SELECT state,result,result_id FROM turns WHERE id=?', (turn_id,)).fetchone()
+            if row is not None and row['state'] == state and row['result'] == result and row['result_id'] == result_id:
+                return  # Polling must not churn timestamps or look like progress.
+            self.db.execute('UPDATE turns SET state=?,result=?,result_id=?,updated_at=? WHERE id=?',
+                            (state, result, result_id, f'{time.time():.3f}', turn_id))
+            try:
+                path = Path.home() / '.local/state/opencode-voice-console/turns.log'
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open('a') as log:
+                    log.write(f'{time.strftime("%H:%M:%S")} {turn_id[:18]} {state} {result[:80]!r}\n')
+            except OSError:
+                pass
+
+    def reconcile(self) -> None:
+        with self.lock:
+            rows = [dict(r) for r in self.db.execute("SELECT * FROM turns WHERE route='action' AND state IN ('accepted','queued','running','submitting','uncertain','awaiting_user')")]
+        for row in rows:
+            try:
+                outcome = self.client.request_result(row['session'], row['message'])
+                if outcome['state'] == 'queued':
+                    inbox = self.client._json('GET', f"/api/session/{row['session']}/inbox").get('data') or []
+                    if not any(item.get('id') == row['message'] for item in inbox):
+                        # Absence is not a negative receipt (may be in transit).
+                        continue
+                if self.client.pending_prompts(row['session']) and outcome['state'] in {'running', 'queued'}:
+                    outcome['state'] = 'awaiting_user'
+                self.update(row['id'], outcome['state'], outcome.get('text', ''), outcome.get('message_id', ''))
+            except Exception:
+                # Preserve accepted/uncertain state; surface connectivity at the
+                # HTTP boundary, never mark work complete because polling failed.
+                continue

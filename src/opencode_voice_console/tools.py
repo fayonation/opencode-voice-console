@@ -3,7 +3,7 @@ from __future__ import annotations
 import time
 from typing import Any, Callable
 
-from .opencode import Message, OpenCodeClient, OpenCodeError, Session
+from .opencode import OpenCodeClient, OpenCodeError, Session
 from .prompts import sanitize_for_speech
 from .state import SessionState
 

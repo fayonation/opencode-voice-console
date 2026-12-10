@@ -1,4 +1,6 @@
 #!/bin/sh
+# Install this branch's user service only. The main-branch unit
+# opencode-voice-console.service is left as it is.
 set -e
 REPO=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 UID_NUM=$(id -u)
@@ -29,10 +31,10 @@ Environment=XAUTHORITY=$XAUTHORITY"
 fi
 UNIT_DIR="$HOME/.config/systemd/user"
 mkdir -p "$UNIT_DIR"
-UNIT="$UNIT_DIR/opencode-voice-console.service"
+UNIT="$UNIT_DIR/opencode-voice-console-haru.service"
 cat > "$UNIT" <<EOF
 [Unit]
-Description=OpenCode Voice Console
+Description=OpenCode Voice Console (Haru, this checkout)
 After=graphical-session.target
 StartLimitIntervalSec=60
 StartLimitBurst=10
@@ -44,7 +46,7 @@ Environment=WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-}
 Environment=QT_QPA_PLATFORM=$QT_QPA_PLATFORM
 Environment=DBUS_SESSION_BUS_ADDRESS=$DBUS
 Environment=PYTHONUNBUFFERED=1
-EnvironmentFile=$REPO/scripts/console-voice.env
+EnvironmentFile=$REPO/scripts/haru-voice.env
 $EXTRA
 WorkingDirectory=$REPO
 ExecStart=$PY -m opencode_voice_console --compact
@@ -55,5 +57,5 @@ RestartSec=3
 WantedBy=default.target
 EOF
 systemctl --user daemon-reload
-systemctl --user enable --now opencode-voice-console.service
-systemctl --user --no-pager status opencode-voice-console.service | sed -n '1,8p'
+printf 'Installed %s\n' "$UNIT"
+printf 'Main unit opencode-voice-console.service was not changed.\n'

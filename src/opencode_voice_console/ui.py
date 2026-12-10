@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 from PySide6.QtCore import QEvent, QSettings, QSize, Qt, QTimer
 from PySide6.QtGui import QActionGroup, QColor, QFont, QGuiApplication
 from PySide6.QtWidgets import (
+    QSizePolicy,
     QApplication,
     QComboBox,
     QGroupBox,
@@ -29,7 +30,6 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
-    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QTextBrowser,
@@ -39,18 +39,32 @@ from PySide6.QtWidgets import (
 
 from .assets import BODY_FONT, DISPLAY_FONT, MONO_FONT, chevron_path, icon
 from .compact import CARD_HEIGHT, CARD_WIDTH, LokiCard, ParticleSphere, SessionCombo, StatusPill
+from .local_voice import LocalVoice
 from .config import Config
 from .hex_mic import HexMicWatcher
 from .opencode import Message, OpenCodeClient, OpenCodeError, Session
 from .prompts import (
+    HARU_SEED,
+    HARU_VOICES,
     build_instructions,
+    haru_card,
     looks_like_leaked_reasoning,
     sanitize_for_speech,
     session_digest,
 )
 from .state import SessionState
-from .talker import TalkerClient, TurnCoordinator
+from .talker import HaruReadbackTalker, TalkerClient, TurnCoordinator
 from .tools import ToolExecutor
+from .haru_voice import (
+    HaruVoiceClient,
+    haru_dialogue_ready,
+    haru_fits_beside_loaded_gpu,
+    haru_log_path,
+    haru_log_tail,
+    haru_server_pids,
+    process_rss_mib,
+    stop_haru_server,
+)
 from .voice import VoiceClient
 from .voice_preview import (
     ACK_PHRASES,
@@ -86,6 +100,34 @@ from .voice_stats import (
 )
 
 
+HARU_DEVICE_LABELS = {"Vulkan1": "Intel", "Vulkan0": "NVIDIA", "gpu": "NVIDIA", "CPU": "CPU"}
+
+
+def wake_failure_label(detail: str) -> str:
+    """Short cause for the compact pill. Never the idle 'Voice off' line."""
+    text = " ".join((detail or "").split())
+    lowered = text.lower()
+    if not text:
+        return "Voice failed"
+    if "device unavailable" in lowered or "portaudio" in lowered:
+        return "Mic: Device unavailable"
+    if lowered.startswith("mic:") or "invalid input device" in lowered or "microphone" in lowered:
+        return "Mic: Device unavailable"
+    if (
+        "vulkan1" in lowered
+        or "intel" in lowered
+        or "mib free" in lowered
+        or "mib is free" in lowered
+        or "gpu busy" in lowered
+    ):
+        return "Intel GPU busy"
+    if "8080" in lowered or "no haru" in lowered or "haru-4b" in lowered:
+        return "No Haru on :8080"
+    if len(text) > 42:
+        text = text[:42].rsplit(" ", 1)[0]
+    return text or "Voice failed"
+
+
 @dataclass
 class PendingSend:
     session_id: str
@@ -107,6 +149,17 @@ class MainWindow(QMainWindow):
         self.voice_events: "queue.Queue[dict[str, Any]]" = queue.Queue()
         self.ui_events: "queue.Queue[dict[str, Any]]" = queue.Queue()
         self.pending: dict[str, PendingSend] = {}
+        # Native local voice (VOICE_TALKER=local): the same durable CPU
+        # pipeline the browser client uses, without a browser or Haru.
+        self._local_audio = None
+        self._local_loading = False
+        self._local_generation = ""
+        self._local_browser = "desktop"
+        self._local_backend = None
+        if config.voice_talker == "local":
+            from .backend_link import HttpBackend
+
+            self._local_backend = HttpBackend()
         # One Loki conversation per selected session, created lazily and
         # restored from persistent storage on selection.
         self.voice_histories: dict[str, list[dict[str, str]]] = {}
@@ -154,22 +207,36 @@ class MainWindow(QMainWindow):
         self._ack_index = 0
         # ConvFill talker path (VOICE_TALKER=convfill): deterministic
         # verbatim dispatch + warm sidecar acks/fillers/knowledge.
+        # Haru acknowledges by itself; its talker only reads the gist of each
+        # finished OpenCode reply aloud through the speech server.
         self.coordinator: TurnCoordinator | None = None
-        if self.config.voice_talker == "convfill":
+        if self.config.voice_talker in ("convfill", "haru"):
             self.coordinator = TurnCoordinator(
                 self.client,
-                TalkerClient(self.config.convfill_url),
+                HaruReadbackTalker(
+                    self.config.haru_readback_url,
+                    self.config.haru_readback_voice,
+                )
+                if self.config.voice_talker == "haru"
+                else TalkerClient(self.config.convfill_url),
                 first_filler_ms=self.config.convfill_first_filler_ms,
                 repeat_filler_ms=self.config.convfill_repeat_filler_ms,
                 progress_relay=self.config.convfill_progress_relay,
                 ui_events=self.ui_events,
             )
-        self._stats_poller = VoiceStatsPoller(
-            self.stats_events,
-            self._stats_stop,
-            llm_url=self.config.voice_llm_url,
-            unit=self.config.voice_model_unit,
-        )
+        self._stats_poller = None
+        if self.config.voice_talker != "haru":
+            self._stats_poller = VoiceStatsPoller(
+                self.stats_events,
+                self._stats_stop,
+                llm_url=self.config.voice_llm_url,
+                unit=self.config.voice_model_unit,
+            )
+        self._haru_seed = HARU_SEED
+        self._haru_gender = ""
+        self._haru_unloaded = False
+        self._haru_unloading = False
+        self._haru_greeted = False
         self.dark = self._initial_dark()
         self.muted = False
         self._compact = False
@@ -185,23 +252,32 @@ class MainWindow(QMainWindow):
         self._sync_voice_widgets()
         self.apply_theme(self.dark, save=False)
         self._install_timers()
+        if self.config.voice_talker == "haru":
+            self._haru_state_timer = QTimer(self)
+            self._haru_state_timer.timeout.connect(self._refresh_haru_state)
+            self._haru_state_timer.start(1500)
+            self._refresh_haru_state()
         self._set_voice_state(False)
         self._update_mute_buttons()
         self.refresh_sessions()
         self._hex_watcher.start()
-        self._stats_poller.start()
+        if self._stats_poller is not None:
+            self._stats_poller.start()
 
     # -- layout -----------------------------------------------------
 
     def _build_ui(self) -> None:
         root = QSplitter(Qt.Orientation.Horizontal)
         root.setChildrenCollapsible(False)
+        root.setHandleWidth(6)
 
         left = QWidget()
+        left.setMinimumWidth(170)
+        left.setMaximumWidth(520)
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(10, 10, 10, 10)
         left_layout.setSpacing(8)
-        title = QLabel("OpenCode sessions")
+        title = QLabel("Sessions")
         title.setStyleSheet("font-size: 16px; font-weight: 600;")
         left_layout.addWidget(title)
 
@@ -215,7 +291,18 @@ class MainWindow(QMainWindow):
         new_session_btn.clicked.connect(self._create_new_session)
         left_layout.addWidget(new_session_btn)
 
+        self.session_combo = QComboBox()
+        self.session_combo.setToolTip("Selected session")
+        self.session_combo.setMinimumWidth(0)
+        self.session_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.session_combo.setMinimumContentsLength(6)
+        self.session_combo.currentIndexChanged.connect(self._on_session_combo)
+        left_layout.addWidget(self.session_combo)
+
         self.list = QListWidget()
+        self.list.setMinimumWidth(0)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list.setAlternatingRowColors(False)
         self.list.setWordWrap(False)
         self.list.itemSelectionChanged.connect(self._on_selection)
@@ -226,6 +313,7 @@ class MainWindow(QMainWindow):
         left_layout.addWidget(refresh)
 
         right = QWidget()
+        right.setMinimumWidth(420)
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(12, 10, 12, 10)
         right_layout.setSpacing(8)
@@ -233,37 +321,101 @@ class MainWindow(QMainWindow):
         self.header = QLabel("No session selected")
         self.header.setWordWrap(True)
         self.header.setStyleSheet("font-size: 17px; font-weight: 600;")
-        right_layout.addWidget(self.header)
 
         self.meta = QLabel("")
         self.meta.setWordWrap(True)
         self.meta.setStyleSheet("color: #9ca3af;")
-        right_layout.addWidget(self.meta)
+
+        titles = QVBoxLayout()
+        titles.setContentsMargins(0, 0, 0, 0)
+        titles.setSpacing(2)
+        titles.addWidget(self.header)
+        titles.addWidget(self.meta)
+        head = QHBoxLayout()
+        head.setSpacing(16)
+        head.addLayout(titles, 1)
 
         panes = QSplitter(Qt.Orientation.Vertical)
         panes.setChildrenCollapsible(False)
+        panes.setHandleWidth(6)
 
         session_box = QGroupBox("Session activity")
         session_layout = QVBoxLayout(session_box)
         self.session_view = QTextBrowser()
         self.session_view.setOpenExternalLinks(False)
         session_layout.addWidget(self.session_view)
-        panes.addWidget(session_box)
+        session_box.hide()
+        self._session_box = session_box
 
-        voice_box = QGroupBox("Voice")
+        voice_box = QGroupBox("Conversation")
         voice_layout = QVBoxLayout(voice_box)
+
+        self.pending_box = QGroupBox("Waiting for your answer")
+        pending_layout = QVBoxLayout(self.pending_box)
+        self.pending_label = QLabel("")
+        self.pending_label.setWordWrap(True)
+        self.pending_answer = QLineEdit()
+        self.pending_answer.setPlaceholderText("Answer this exact request…")
+        self.pending_send = QPushButton("Answer this request")
+        self.pending_send.clicked.connect(self._answer_pending)
+        pending_row = QHBoxLayout()
+        pending_row.addWidget(self.pending_answer, 1)
+        pending_row.addWidget(self.pending_send)
+        pending_layout.addWidget(self.pending_label)
+        pending_layout.addLayout(pending_row)
+        self.pending_box.hide()
+        voice_layout.addWidget(self.pending_box)
+
         self.voice_view = QTextBrowser()
         self.voice_view.setOpenExternalLinks(False)
-        voice_layout.addWidget(self.voice_view)
-        panes.addWidget(voice_box)
-        panes.setSizes([380, 260])
-        right_layout.addWidget(panes, 1)
+        self.voice_view.verticalScrollBar().rangeChanged.connect(self._on_thread_range)
+        self.voice_view.verticalScrollBar().valueChanged.connect(self._on_thread_scroll)
+        voice_layout.addWidget(self.voice_view, 1)
 
-        controls = QHBoxLayout()
+        self.composer = QLineEdit()
+        self.composer.setPlaceholderText("Talk to Loki or type here…")
+        self.composer.returnPressed.connect(self._send_typed)
+        self.route_combo = QComboBox()
+        self.route_combo.addItem("Conversation · auto route", "chat")
+        self.route_combo.addItem("Ask worker to act", "action")
+        self.composer_send = QPushButton("Send")
+        self.composer_send.clicked.connect(self._send_typed)
+        compose_row = QHBoxLayout()
+        compose_row.addWidget(self.composer, 1)
+        compose_row.addWidget(self.route_combo)
+        compose_row.addWidget(self.composer_send)
+        voice_layout.addLayout(compose_row)
+
+        self.latest_btn = QPushButton("Latest ↓")
+        self.latest_btn.setToolTip("Jump to the newest conversation entry")
+        self.latest_btn.clicked.connect(
+            lambda: self.voice_view.verticalScrollBar().setValue(
+                self.voice_view.verticalScrollBar().maximum())
+        )
+        thread_head = QHBoxLayout()
+        thread_head.addStretch(1)
+        thread_head.addWidget(self.latest_btn)
+        voice_layout.insertLayout(1, thread_head)
+
+        panes.addWidget(voice_box)
+        panes.addWidget(session_box)
+        panes.setSizes([560, 0])
+        self._panes = panes
+        self.activity_toggle = QPushButton("Session activity")
+        self.activity_toggle.setCheckable(True)
+        self.activity_toggle.setChecked(False)
+        self.activity_toggle.toggled.connect(self._toggle_activity)
+
         self.start_voice_btn = QPushButton("Start voice")
         self.start_voice_btn.clicked.connect(self.start_voice)
         self.stop_voice_btn = QPushButton("Stop")
         self.stop_voice_btn.clicked.connect(self.stop_voice)
+        self.end_voice_btn = QPushButton("End voice")
+        self.end_voice_btn.setToolTip("Release the microphone; accepted work continues")
+        self.end_voice_btn.clicked.connect(self.stop_voice)
+        self.hush_btn = QPushButton("Stop talking")
+        self.hush_btn.setToolTip("Silence Loki now without cancelling work")
+        self.hush_btn.clicked.connect(self._hush_voice)
         self.mute_btn = QPushButton("Mute")
         self.mute_btn.clicked.connect(self.toggle_mute)
         self.voice_combo = QComboBox()
@@ -291,21 +443,45 @@ class MainWindow(QMainWindow):
         self.stats_label.setToolTip("Voice model stats")
         self.voice_status = QLabel("Voice idle")
         self.voice_status.setStyleSheet("color: #9ca3af;")
+        head.addWidget(self.voice_status, 0, Qt.AlignmentFlag.AlignTop)
+        controls = QHBoxLayout()
+        controls.setSpacing(6)
         controls.addWidget(self.start_voice_btn)
-        controls.addWidget(self.stop_voice_btn)
         controls.addWidget(self.mute_btn)
+        controls.addWidget(self.hush_btn)
+        controls.addWidget(self.end_voice_btn)
+        controls.addSpacing(10)
         controls.addWidget(self.voice_combo)
         controls.addWidget(self.speed_combo)
         controls.addWidget(self.preview_btn)
-        controls.addWidget(self.compact_btn)
-        controls.addWidget(self.stats_label)
-        controls.addWidget(self.theme_btn)
-        controls.addWidget(self.voice_status, 1)
+        controls.addStretch(1)
+
+        status_row = QHBoxLayout()
+        status_row.setSpacing(10)
+        self.worker_status = QLabel("Worker unknown")
+        self.worker_status.setStyleSheet("color: #9ca3af;")
+        self.activity_status = QLabel("Ready")
+        self.activity_status.setStyleSheet("color: #9ca3af;")
+        for label in (self.worker_status, self.activity_status):
+            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        status_row.addWidget(self.worker_status)
+        status_row.addWidget(self.activity_status)
+        status_row.addStretch(1)
+        status_row.addWidget(self.activity_toggle)
+        status_row.addWidget(self.compact_btn)
+        status_row.addWidget(self.theme_btn)
+        if self.config.voice_talker == "haru":
+            head.addWidget(self._build_haru_bar(), 0, Qt.AlignmentFlag.AlignTop)
+        right_layout.addLayout(head)
         right_layout.addLayout(controls)
+        right_layout.addLayout(status_row)
+        right_layout.addWidget(panes, 1)
 
         root.addWidget(left)
         root.addWidget(right)
-        root.setSizes([340, 840])
+        root.setStretchFactor(0, 0)
+        root.setStretchFactor(1, 1)
+        root.setSizes([260, 920])
         self.full_widget = root
         self.compact_card = self._build_compact()
         self.stack = QStackedWidget(self)
@@ -317,6 +493,334 @@ class MainWindow(QMainWindow):
 
         self._render_voice()
         self._render_session(None, [])
+
+    def _refresh_local_pending(self) -> None:
+        if not self.active_id or self._local_backend is None:
+            self.pending_box.hide()
+            return
+        try:
+            data = self._local_backend.state(self.active_id)
+        except Exception:
+            return
+        rows = list(data.get("history") or [])
+        pending = list(data.get("pending") or [])
+        busy = bool(data.get("busy"))
+        self.worker_status.setText("Worker active" if busy else "Worker idle")
+        self._render_local_history(rows)
+        messages = data.get("messages") or []
+        signature = json.dumps([[m.get("role"), m.get("text")] for m in messages])[:4000]
+        if signature != getattr(self, "_worker_sig", None):
+            self._worker_sig = signature
+            self.session_view.setHtml("".join(
+                f"<p><b>{html.escape(str(m.get('role')))}</b><br>{html.escape(str(m.get('text'))[:1200])}</p>"
+                for m in messages) or "<p>No recent session messages.</p>")
+        if len(pending) != 1:
+            self._pending_prompt = None
+            self.pending_box.hide()
+            return
+        prompt = pending[0]
+        self._pending_prompt = {"id": prompt["id"], "fingerprint": prompt["fingerprint"]}
+        self.worker_status.setText("Awaiting your answer")
+        if getattr(self, "_pending_prompt_id", None) != prompt["id"]:
+            self._pending_prompt_id = prompt["id"]
+            self.pending_label.setText(prompt.get("spoken") or "A request is waiting.")
+            self.pending_box.show()
+
+    def _render_local_history(self, rows) -> None:
+        signature = json.dumps([[r["id"], r["state"], r.get("result", "")] for r in rows[-40:]])
+        if signature == getattr(self, "_local_history_sig", None):
+            return
+        self._local_history_sig = signature
+        blocks = []
+        newest = rows[-1]["id"] if rows else None
+        for row in rows[-40:]:
+            who = "You → worker" if row["route"] == "action" else "You → Loki"
+            state = row["state"]
+            if state in ("error", "uncertain", "ambiguous") and row["id"] != newest:
+                state = f"earlier issue, fixed since — {state}"
+            block = (f"<p><b>{html.escape(who)}</b><br>{html.escape(row['text'])}</p>"
+                     f"<p style='color:#9ca3af'>{html.escape(state)}</p>")
+            if row.get("result"):
+                block += f"<p>{html.escape(row['result'])}</p>"
+            blocks.append(block)
+        bar = self.voice_view.verticalScrollBar()
+        first = not self.voice_view.toPlainText()
+        position = bar.value()
+        follow = first or position >= bar.maximum() - 48
+        self._follow_thread = follow
+        self._pending_position = position
+        self._settling_thread = True
+        self.voice_view.setHtml("<hr>".join(blocks) or "<p>Start voice and talk.</p>")
+        QTimer.singleShot(0, self._settle_thread_scroll)
+
+    def _settle_thread_scroll(self) -> None:
+        bar = self.voice_view.verticalScrollBar()
+        if getattr(self, "_follow_thread", True):
+            bar.setValue(bar.maximum())
+        else:
+            bar.setValue(min(getattr(self, "_pending_position", 0), bar.maximum()))
+        self._settling_thread = False
+
+    def _on_thread_range(self, _minimum: int, maximum: int) -> None:
+        if getattr(self, "_follow_thread", True):
+            self.voice_view.verticalScrollBar().setValue(maximum)
+
+    def _on_thread_scroll(self, value: int) -> None:
+        if getattr(self, "_settling_thread", False):
+            return
+        bar = self.voice_view.verticalScrollBar()
+        self._follow_thread = value >= bar.maximum() - 48
+
+    def _toggle_activity(self, shown: bool) -> None:
+        self._session_box.setVisible(shown)
+        if shown:
+            self._panes.setSizes([420, 160])
+        else:
+            self._panes.setSizes([560, 0])
+
+    def _hush_voice(self) -> None:
+        if self.voice is not None:
+            self.voice.cancel_response()
+        self._set_voice_status("Listening" if self.voice else "Voice idle")
+
+    def _local_ready(self) -> bool:
+        if self._local_backend is None:
+            self._status("Local mode is not enabled.", error=True)
+            return False
+        if not self.active_id:
+            self._status("Select a session first.", error=True)
+            return False
+        if not self._local_generation:
+            self._bind_local_session()
+        return bool(self._local_generation)
+
+    def _speak_text(self, text: str) -> None:
+        if not text or self.voice is None or self.muted:
+            return
+        import threading
+
+        threading.Thread(target=self.voice._say, args=(text,), daemon=True).start()
+
+    def _send_typed(self) -> None:
+        text = self.composer.text().strip()
+        if not text or not self._local_ready():
+            return
+        import uuid
+
+        self.composer.clear()
+        self._append_voice("user", text)
+        route = self.route_combo.currentData() or "chat"
+        payload = {"browser": self._local_browser, "session": self.active_id,
+                   "generation": self._local_generation,
+                   "turn_id": "ui-" + uuid.uuid4().hex, "text": text, "route": route}
+        try:
+            turn = self._local_backend.submit(**payload)
+        except Exception as exc:
+            self._status(str(exc), error=True)
+            return
+        self._set_voice_status("Thinking…")
+        self.activity_status.setText(turn.get("state") or "submitted")
+
+        def watch() -> None:
+            import time
+
+            for _ in range(600):
+                time.sleep(.8)
+                try:
+                    row = next((r for r in self._local_backend.history(self.active_id)
+                                if r["id"] == turn["id"]), None)
+                except Exception:
+                    continue
+                if row is None:
+                    continue
+                if row["state"] in ("done", "answered") and row.get("result"):
+                    text_out = row["result"]
+                    if row.get("route") == "action" and row["state"] == "done":
+                        text_out = self._local_backend.gist(self.active_id, turn["id"], text_out)
+                    self.ui_events.put({"type": "local_result", "text": text_out})
+                    return
+                if row["state"] in ("error", "uncertain", "ambiguous"):
+                    self.ui_events.put({"type": "local_error",
+                                        "text": row.get("result") or row["state"]})
+                    return
+
+        import threading
+
+        threading.Thread(target=watch, daemon=True).start()
+
+    def _answer_pending(self) -> None:
+        if not self._local_ready():
+            return
+        text = self.pending_answer.text().strip()
+        if not text:
+            return
+        prompt = getattr(self, "_pending_prompt", None)
+        if not prompt:
+            self._status("No pending request is showing.", error=True)
+            return
+        import uuid
+
+        payload = {"browser": self._local_browser, "session": self.active_id,
+                   "generation": self._local_generation,
+                   "turn_id": "ans-" + uuid.uuid4().hex, "text": text, "route": "answer",
+                   "prompt_id": prompt["id"], "fingerprint": prompt["fingerprint"]}
+        try:
+            self._local_backend.submit(**payload)
+        except Exception as exc:
+            self._status(str(exc), error=True)
+            return
+        self.pending_answer.clear()
+        self.pending_box.hide()
+        self._pending_prompt = None
+
+    def _build_haru_bar(self) -> QWidget:
+        self.voice_combo.hide()
+        self.speed_combo.hide()
+        self.preview_btn.hide()
+        self.start_voice_btn.hide()
+        bar = QWidget()
+        layout = QVBoxLayout(bar)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+
+        chips = QHBoxLayout()
+        chips.setSpacing(6)
+        card = HARU_DEVICE_LABELS.get(self.config.haru_device, self.config.haru_device)
+        self.haru_chip = QLabel(f"Haru Q8 · {card}")
+        self.haru_chip.setToolTip(
+            f"{self.config.haru_model} on {self.config.haru_device}. "
+            "Nemotron ASR listens on the same server."
+        )
+        self.reload_btn = QPushButton("Reload")
+        self.reload_btn.setToolTip("Restart the Haru voice server")
+        self.reload_btn.clicked.connect(self.reload_haru)
+        self.unload_btn = QPushButton("Unload")
+        self.unload_btn.clicked.connect(self._toggle_haru_loaded)
+        self.haru_state = QLabel()
+        self.haru_state.setToolTip("Read from the running process every 1.5 s")
+        chips.addWidget(self.haru_chip)
+        chips.addWidget(self.reload_btn)
+        chips.addWidget(self.unload_btn)
+        chips.addWidget(self.haru_state)
+
+        self.model_chip = QLabel("Coding model · NVIDIA")
+        self.model_chip.setStyleSheet("color: #9ca3af;")
+        self.model_chip.setToolTip(
+            "Resident coding model. This bar does not unload it."
+        )
+        self.model_state = QLabel("resident")
+        self.model_state.setStyleSheet("color: #9ca3af;")
+        model_row = QHBoxLayout()
+        model_row.setSpacing(8)
+        model_row.addWidget(self.model_chip)
+        model_row.addWidget(self.model_state)
+        model_row.addStretch(1)
+
+        self.seed_combo = QComboBox()
+        self.seed_combo.setToolTip(
+            "Haru's own voices. Default, male, and female are the speakers it has."
+        )
+        for gender, label in HARU_VOICES:
+            self.seed_combo.addItem(label, gender)
+        self.seed_combo.currentIndexChanged.connect(self._on_haru_seed)
+        actions = QHBoxLayout()
+        actions.setSpacing(6)
+        actions.addWidget(self.seed_combo)
+        actions.addWidget(self.mute_btn)
+        actions.addWidget(self.stop_voice_btn)
+        actions.addWidget(self.compact_btn)
+        actions.addWidget(self.theme_btn)
+
+        layout.addLayout(chips)
+        layout.addLayout(model_row)
+        layout.addLayout(actions)
+        layout.addWidget(self.voice_status)
+        return bar
+
+    def _haru_card(self, session: Session | None) -> dict[str, str | int]:
+        return haru_card(
+            session,
+            seed=self._haru_seed,
+            gender=self._haru_gender,
+            user_name=self.config.haru_user_name,
+        )
+
+    def _coding_model_name(self, session: Session) -> str:
+        model = session.model or ""
+        if "qwen" in model.lower():
+            return "Qwen4 · NVIDIA"
+        short = model.split("/")[-1] or "model"
+        if len(short) > 22:
+            short = short[:20] + "…"
+        return f"{short} · NVIDIA"
+
+    def reload_haru(self) -> None:
+        self.unload_haru(reload=True)
+
+    def unload_haru(self, *, reload: bool = False) -> None:
+        """Drop the Haru process off the UI thread; reload starts it again."""
+        if self._haru_unloading:
+            return
+        self._haru_unloaded = True
+        self._haru_unloading = True
+        self._model_loading = False
+        self._voice_retry_pending = False
+        self._stop_preview_process()
+        self.stop_voice()
+        self._set_voice_status("Unloading Haru…")
+        self._refresh_haru_state()
+        threading.Thread(
+            target=self._finish_unload, args=(reload,), name="haru-unload", daemon=True
+        ).start()
+
+    def _finish_unload(self, reload: bool) -> None:
+        gone = stop_haru_server()
+        self.ui_events.put({"type": "haru_unloaded", "ok": gone, "reload": reload})
+
+    def _toggle_haru_loaded(self) -> None:
+        if haru_server_pids():
+            self.unload_haru()
+        else:
+            self.start_voice()
+        self._refresh_haru_state()
+
+    def _refresh_haru_state(self) -> None:
+        """Dot and buttons from the real process, not from the last click."""
+        if not hasattr(self, "haru_state"):
+            return
+        pids = haru_server_pids()
+        busy = self._haru_unloading or self._model_loading
+        if self._haru_unloading:
+            label, color = "Unloading…", "#d97706"
+        elif self._model_loading:
+            label, color = "Loading…", "#d97706"
+        elif pids:
+            label, color = f"Loaded · {process_rss_mib(pids) / 1024:.1f} GB", "#16a34a"
+        else:
+            label, color = "Unloaded", "#dc2626"
+        self.haru_state.setText(f"● {label}")
+        self.haru_state.setStyleSheet(f"color: {color}; font-weight: 600;")
+        self.unload_btn.setText("Unload" if pids else "Load")
+        self.unload_btn.setToolTip(
+            "Unload Haru. The coding model stays loaded."
+            if pids
+            else "Load Haru on Intel graphics and start listening"
+        )
+        self.unload_btn.setEnabled(not busy)
+        self.reload_btn.setEnabled(bool(pids) and not busy)
+
+    def _on_haru_seed(self, index: int) -> None:
+        if index < 0:
+            return
+        gender = str(self.seed_combo.itemData(index) or "")
+        if gender == self._haru_gender:
+            return
+        self._haru_gender = gender
+        if self.voice is None or not self.voice.running:
+            return
+        active = self._active_session()
+        self.voice.set_session_label(active.title if active is not None else "")
+        self.voice.set_card(self._haru_card(active))
 
     def _build_compact(self) -> QWidget:
         card = LokiCard()
@@ -401,7 +905,11 @@ class MainWindow(QMainWindow):
             widget.raise_()
         card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         card.customContextMenuRequested.connect(self._show_compact_menu)
-        card.setToolTip("Drag to move · Right-click for voice and actions")
+        card.setToolTip(
+            "Drag to move · Haru Q8, no reference voice"
+            if self.config.voice_talker == "haru"
+            else "Drag to move · Right-click for voice and actions"
+        )
         return card
 
     def _install_timers(self) -> None:
@@ -429,6 +937,12 @@ class MainWindow(QMainWindow):
         self.stats_timer.setInterval(1000)
         self.stats_timer.timeout.connect(self._drain_stats)
         self.stats_timer.start()
+
+        if self.config.voice_talker == "local":
+            self.pending_timer = QTimer(self)
+            self.pending_timer.setInterval(1500)
+            self.pending_timer.timeout.connect(self._refresh_local_pending)
+            self.pending_timer.start()
 
     # -- compact window / theme / mute -----------------------------
 
@@ -782,14 +1296,20 @@ class MainWindow(QMainWindow):
     def _compact_status_click(self) -> None:
         if self.voice is not None and self.voice.running:
             self.toggle_mute()
-        elif not self._model_loading:
-            self.start_voice()
+            return
+        if self._model_loading:
+            self._set_voice_status("Waking Haru…")
+            return
+        self.start_voice()
 
     def _compact_mic_click(self) -> None:
         if self.voice is not None and self.voice.running:
             self.toggle_mute()
-        elif not self._model_loading:
-            self.start_voice()
+            return
+        if self._model_loading:
+            self._set_voice_status("Waking Haru…")
+            return
+        self.start_voice()
 
     def toggle_mute(self) -> None:
         if self.voice is None or not self.voice.running:
@@ -1109,9 +1629,48 @@ class MainWindow(QMainWindow):
                 pass
         self._preview_process = None
 
+    def _preview_local(self, voice_id: str) -> None:
+        if self._local_audio is None:
+            if not self._ensure_voice_ready():
+                self._status("Preparing the local voice; choose Preview again in a moment.")
+                return
+            self._status("Preparing the local voice; choose Preview again in a moment.")
+            return
+        text = ("Hello. I am Lora, your sharp-eyed companion. What shall we explore together?"
+                if voice_id == "ff_siwis" else
+                "Well, hello. Loki here. A little mischief, a little brilliance. "
+                "Shall we make something interesting?")
+        if self.voice is not None:
+            self.voice.cancel_response()
+
+        def work() -> None:
+            try:
+                wav = self._local_audio.speech(text, self.voice_speed, voice_id)
+            except Exception as exc:
+                self.ui_events.put({"type": "local_error", "text": f"Preview failed: {exc}"})
+                return
+            self.ui_events.put({"type": "local_preview", "wav": wav})
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _play_wav(self, wav: bytes) -> None:
+        import io
+        import wave
+
+        import sounddevice as sd
+
+        with wave.open(io.BytesIO(wav), "rb") as handle:
+            rate = handle.getframerate()
+            raw = handle.readframes(handle.getnframes())
+        with sd.RawOutputStream(samplerate=rate, channels=1, dtype="int16") as out:
+            out.write(raw)
+
     def _preview_voice(self, voice_id: str) -> None:
         option = VOICE_BY_ID.get(voice_id)
         if option is None:
+            return
+        if self.config.voice_talker == "local":
+            self._preview_local(voice_id)
             return
         self._stop_preview_process()
         if self.voice is not None and self.voice.running:
@@ -1176,6 +1735,29 @@ class MainWindow(QMainWindow):
             QMenu::separator {{ height: 1px; background: {self._ink}; margin: 4px 8px; }}
             """
         )
+        if self.config.voice_talker == "haru":
+            current = menu.addAction("Haru Q8, no reference voice")
+            current.setEnabled(False)
+            menu.addSeparator()
+            running = self.voice is not None and self.voice.running
+            if self.hex_mic_busy:
+                paused = menu.addAction("Hex is using the mic")
+                paused.setEnabled(False)
+            elif running:
+                menu.addAction(
+                    "Unmute" if self.manual_muted else "Mute", self.toggle_mute
+                )
+            else:
+                menu.addAction("Wake voice", self.start_voice)
+            if running:
+                menu.addAction("Stop voice", self.stop_voice)
+            menu.addAction("Reload Haru", self.reload_haru)
+            menu.addAction("Unload Haru", self.unload_haru)
+            menu.addSeparator()
+            menu.addAction("Expand", lambda: self.set_compact(False))
+            menu.addAction("Switch theme", self.toggle_theme)
+            menu.exec(self.compact_card.mapToGlobal(position))
+            return
         voice_menu = menu.addMenu("Voice")
         group = QActionGroup(voice_menu)
         group.setExclusive(True)
@@ -1317,6 +1899,30 @@ class MainWindow(QMainWindow):
         if selected_item is not None:
             self.list.setCurrentItem(selected_item)
         self.list.blockSignals(False)
+        self._sync_session_combo()
+
+    def _sync_session_combo(self) -> None:
+        combo = getattr(self, "session_combo", None)
+        if combo is None:
+            return
+        combo.blockSignals(True)
+        combo.clear()
+        for session in self.sessions:
+            combo.addItem(session.title, session.id)
+        index = combo.findData(self.active_id) if self.active_id else -1
+        if index >= 0:
+            combo.setCurrentIndex(index)
+        combo.blockSignals(False)
+
+    def _on_session_combo(self, index: int) -> None:
+        if index < 0:
+            return
+        session_id = self.session_combo.itemData(index)
+        if not session_id or session_id == self.active_id:
+            return
+        session = self._find_session(session_id)
+        if session is not None:
+            self.select_session(session)
 
     def _on_selection(self) -> None:
         item = self.list.currentItem()
@@ -1426,7 +2032,9 @@ class MainWindow(QMainWindow):
     def _coordinator_user_final(self, text: str) -> None:
         """Dispatch verbatim + start the parallel Talker acknowledgement."""
         turn = self.coordinator.current
-        if turn is None or turn.dead:
+        if turn is not None and turn.dead:
+            return  # A final from before a selection switch must not be rebound.
+        if turn is None or turn.submitted:
             turn = self.coordinator.begin_utterance(self._main_session())
         if turn is None:
             self._append_voice(
@@ -1435,6 +2043,8 @@ class MainWindow(QMainWindow):
             )
             return
         voice = self.voice
+        # Haru already speaks; a cached Kokoro ack must not talk over it.
+        haru = self.config.voice_talker == "haru"
         self.coordinator.on_user_final(
             turn,
             text,
@@ -1447,7 +2057,7 @@ class MainWindow(QMainWindow):
             play_pcm=lambda pcm: (
                 voice.play_pcm(pcm) if voice is not None else None
             ),
-            play_cache=self._maybe_speak_ack,
+            play_cache=(lambda: None) if haru else self._maybe_speak_ack,
         )
 
     def select_session(self, session: Session) -> None:
@@ -1468,13 +2078,14 @@ class MainWindow(QMainWindow):
             # into the new session's conversation.
             self.voice.cancel_response()
             self._assistant_live = False
-            self.voice.set_instructions(self._voice_instructions(session))
+            if self.config.voice_talker == "haru":
+                self.voice.set_card(self._haru_card(session))
+            else:
+                self.voice.set_instructions(self._voice_instructions(session))
         if self.coordinator is not None and self.coordinator.current is not None:
             # Invalidate old-session speech and cancel stale filler generation;
             # the running main-session work is preserved by OpenCode itself.
-            stale = self.coordinator.current
-            stale.dead = True
-            self.coordinator.talker.cancel(stale.turn_id)
+            self.coordinator.on_session_change()
         if (
             self.coordinator is not None
             and previous_id
@@ -1484,6 +2095,13 @@ class MainWindow(QMainWindow):
             # the next visit starts clean (no stale history bleed-over).
             self.coordinator.reset_session(previous_id)
         self._update_header(session)
+        self._sync_session_combo()
+        if self.config.voice_talker == "local":
+            # New binding invalidates queued speech; accepted work keeps
+            # running in the session that owns it.
+            self._bind_local_session()
+            if self.voice is not None:
+                self.voice.hush()
         self._sync_compact_selection()
         self._status(f"Active session: {session.title}")
 
@@ -1491,8 +2109,17 @@ class MainWindow(QMainWindow):
         status = "working" if session.busy else "idle"
         self.header.setText(session.title)
         self.meta.setText(
-            f"{session.directory}  ·  {session.model_label}  ·  {status}"
+            f"{session.project_name}  ·  {status}"
         )
+        if getattr(self, "worker_status", None) is not None:
+            self.worker_status.setText("Worker active" if session.busy else "Worker idle")
+        chip = getattr(self, "model_chip", None)
+        if chip is not None:
+            chip.setText(self._coding_model_name(session))
+            chip.setToolTip(
+                f"{session.model_label} is the resident coding model. "
+                "This bar does not unload it."
+            )
         self.state.set(session)
 
     def _active_session(self) -> Session | None:
@@ -1612,6 +2239,7 @@ class MainWindow(QMainWindow):
     # -- voice ------------------------------------------------------
 
     def start_voice(self) -> None:
+        self._haru_unloaded = False
         if self.voice is not None and self.voice.running:
             return
         self._stop_preview_process()
@@ -1623,7 +2251,10 @@ class MainWindow(QMainWindow):
                 "check ~/.config/opencode/service.json.",
             )
             return
-        if not self._ensure_voice_profile():
+        if (
+            self.config.voice_talker not in ("haru", "local")
+            and not self._ensure_voice_profile()
+        ):
             return
         if not self._ensure_voice_ready():
             return
@@ -1651,21 +2282,53 @@ class MainWindow(QMainWindow):
                 {"type": "app_control", "action": action, "value": value}
             ),
         )
-        self.voice = VoiceClient(
-            self.config.voice_url,
-            self._voice_instructions(active),
-            executor.execute,
-            self.voice_events,
-            send_rate=self.config.send_rate,
-            recv_rate=self.config.recv_rate,
-            playback_buffer_ms=self.config.playback_buffer_ms,
-        )
+        if self.config.voice_talker == "local":
+            self._bind_local_session()
+            self.voice = LocalVoice(
+                self._local_audio,
+                self._local_backend,
+                self._local_browser,
+                self.voice_events,
+                self._local_binding,
+                voice=self.voice_name,
+                speed=self.voice_speed,
+            )
+        elif self.config.voice_talker == "haru":
+            label = active.title if active is not None else ""
+            self.voice = HaruVoiceClient(
+                self.config.haru_url,
+                self.voice_events,
+                session_label=label,
+                sample_rate=self.config.haru_sample_rate,
+                temperature=self.config.haru_temperature,
+                top_k=self.config.haru_top_k,
+                top_p=self.config.haru_top_p,
+                guidance_scale=self.config.haru_guidance_scale,
+                speak_first=self.config.haru_speak_first,
+                max_seconds=self.config.haru_max_seconds,
+                language="en",
+                card=self._haru_card(active),
+                greet=not self._haru_greeted,
+                turn_silence_ms=self.config.haru_turn_silence_ms,
+            )
+            self._haru_greeted = True
+        else:
+            self.voice = VoiceClient(
+                self.config.voice_url,
+                self._voice_instructions(active),
+                executor.execute,
+                self.voice_events,
+                send_rate=self.config.send_rate,
+                recv_rate=self.config.recv_rate,
+                playback_buffer_ms=self.config.playback_buffer_ms,
+            )
         self.manual_muted = False
         self.muted = self.hex_mic_busy
         self._update_mute_buttons()
         self.voice.set_muted(self.muted)
-        self._prefetch_ack_phrases()
-        self._ensure_convfill_sidecar()
+        if self.config.voice_talker not in ("haru", "local"):
+            self._prefetch_ack_phrases()
+            self._ensure_convfill_sidecar()
         self._voice_retry_pending = False
         self._set_voice_state(True)
         self._set_voice_status(
@@ -1689,8 +2352,6 @@ class MainWindow(QMainWindow):
     def _set_voice_state(self, running: bool) -> None:
         self.start_voice_btn.setEnabled(not running)
         self.stop_voice_btn.setEnabled(running)
-        if not running:
-            self.orb.set_state("ready")
         self.compact_power.setToolTip("Stop voice" if running else "Start voice")
         self._update_mute_buttons()
 
@@ -1725,6 +2386,17 @@ class MainWindow(QMainWindow):
     def _ensure_voice_ready(self) -> bool:
         if self._model_loading:
             return False
+        if self.config.voice_talker == "local":
+            if self._local_audio is not None:
+                return True
+            self._model_loading = True
+            self._local_loading = True
+            self._set_voice_status("Loading local voice…")
+            self._status("Loading cached CPU recognition and speech…")
+            threading.Thread(target=self._load_local_audio, daemon=True).start()
+            return False
+        if self.config.voice_talker == "haru":
+            return self._ensure_haru_ready()
         port = urlparse(self.config.voice_url).port or 8766
         if (
             self._voice_model_loaded()
@@ -1737,6 +2409,112 @@ class MainWindow(QMainWindow):
         self._status("Waking the local voice model…")
         threading.Thread(target=self._load_voice_model, daemon=True).start()
         return False
+
+    def _bind_local_session(self) -> None:
+        if self._local_backend is None or not self.active_id:
+            self._local_generation = ""
+            return
+        try:
+            self._local_generation = self._local_backend.select(
+                self._local_browser, self.active_id
+            )
+        except Exception as exc:
+            self._local_generation = ""
+            self._status(f"Could not bind session: {exc}", error=True)
+
+    def _local_binding(self):
+        if not self.active_id or not self._local_generation:
+            return None
+        return self.active_id, self._local_generation
+
+    def _load_local_audio(self) -> None:
+        try:
+            from .backend_link import HttpAudio, healthy
+
+            if not healthy():
+                script = Path(__file__).resolve().parents[2] / "scripts" / "loki-web.sh"
+                log = Path.home() / ".local/state/opencode-voice-console/web-host.log"
+                log.parent.mkdir(parents=True, exist_ok=True)
+                with log.open("ab") as handle:
+                    subprocess.Popen(["bash", str(script), "--audio"],
+                                     stdout=handle, stderr=subprocess.STDOUT,
+                                     start_new_session=True)
+                for _ in range(90):
+                    if healthy():
+                        break
+                    time.sleep(1)
+                else:
+                    raise RuntimeError(
+                        "Loki's local backend did not start; see web-host.log."
+                    )
+            audio = HttpAudio()
+        except Exception as exc:
+            self._model_loading = False
+            self._local_loading = False
+            self.ui_events.put(
+                {"type": "model_failed", "detail": f"{type(exc).__name__}: {exc}"}
+            )
+            return
+        self._local_audio = audio
+        self._local_loading = False
+        self.ui_events.put({"type": "model_ready"})
+
+    def _ensure_haru_ready(self) -> bool:
+        """speech.cpp on :8080, on the Intel iGPU beside the loaded coding model."""
+        if self._port_open(self.config.haru_port):
+            ok, detail = haru_dialogue_ready(self.config.haru_url)
+            if ok:
+                return True
+            self.ui_events.put({"type": "model_failed", "detail": detail})
+            return False
+        fits, detail = haru_fits_beside_loaded_gpu(self.config.haru_device)
+        if not fits:
+            self.ui_events.put({"type": "model_failed", "detail": detail})
+            return False
+        self._model_loading = True
+        self._set_voice_status("Waking Haru…")
+        self._status("Waking Haru beside the loaded model…")
+        threading.Thread(target=self._load_haru, daemon=True).start()
+        return False
+
+    def _load_haru(self) -> None:
+        script = Path(__file__).resolve().parents[2] / "scripts" / "haru-serve.sh"
+        log_path = haru_log_path()
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_file = log_path.open("ab")
+        except OSError as exc:
+            self.ui_events.put(
+                {"type": "model_failed", "detail": f"Could not open Haru log: {exc}"}
+            )
+            return
+        try:
+            subprocess.Popen(
+                ["sh", str(script), self.config.haru_device],
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            self.ui_events.put(
+                {"type": "model_failed", "detail": f"Could not start Haru: {exc}"}
+            )
+            return
+        finally:
+            log_file.close()
+        for _ in range(90):
+            if self._haru_unloaded:
+                stop_haru_server()
+                return
+            if haru_dialogue_ready(self.config.haru_url)[0]:
+                self.ui_events.put({"type": "model_ready"})
+                return
+            time.sleep(1)
+        tail = haru_log_tail()
+        detail = "No Haru on :8080"
+        if tail:
+            detail = f"{detail}: {tail}"
+        self.ui_events.put({"type": "model_failed", "detail": detail})
 
     def _load_voice_model(self) -> None:
         if self.config.voice_model_unit:
@@ -1901,11 +2679,12 @@ class MainWindow(QMainWindow):
                 self.orb.set_activity(float(event.get("value") or 0.0))
             elif kind == "status":
                 text = str(event.get("text") or "")
-                self._set_voice_status(text)
+                failed = bool(event.get("error"))
+                self._set_voice_status(text, error=failed)
                 if text == "Listening":
                     self._voice_retries = 0
                     self._voice_retry_pending = False
-                elif text == "Voice stopped":
+                elif text == "Voice stopped" or failed:
                     self._set_voice_state(False)
                     self.voice = None
                     self._hex_watcher.interval = 3.0
@@ -1924,6 +2703,7 @@ class MainWindow(QMainWindow):
                         file=sys.stderr,
                         flush=True,
                     )
+                self._hearing_token = getattr(self, "_hearing_token", 0) + 1
                 self._append_voice("user", text)
                 if (
                     not self.muted
@@ -1934,9 +2714,13 @@ class MainWindow(QMainWindow):
                     self.toggle_mute()
                 else:
                     self._set_voice_status("Thinking…")
-                    if self.coordinator is not None:
+                    if self._looks_like_stop_talking(text):
+                        if self.voice is not None and hasattr(self.voice, "hush"):
+                            self.voice.hush()
+                        self._set_voice_status("Listening")
+                    elif self.coordinator is not None:
                         self._coordinator_user_final(text)
-                    else:
+                    elif self.config.voice_talker == "convfill":
                         self._maybe_speak_ack()
             elif kind == "assistant_start":
                 self._leak_retried = False
@@ -1981,6 +2765,7 @@ class MainWindow(QMainWindow):
             elif kind == "tool_result":
                 self._set_voice_status("Working…")
             elif kind == "speech_started":
+                self._arm_hearing_timeout()
                 if self.coordinator is not None:
                     # Immutable binding: the turn locks onto the selection
                     # that was active when speech started (REQ-2.1).
@@ -2002,9 +2787,21 @@ class MainWindow(QMainWindow):
                 # slots) arms the retry: when the voice thread ends with
                 # "Voice stopped", start_voice re-checks the service and wakes
                 # it if needed. Only a fresh "Listening" resets the counter.
-                self._voice_retry_pending = True
+                # Haru must not retry into a full GPU while Qwen4 stays loaded.
+                if self.config.voice_talker != "haru":
+                    self._voice_retry_pending = True
+            elif kind == "system":
+                self._append_voice("system", str(event.get("text") or ""))
             else:
                 continue
+
+    @staticmethod
+    def _looks_like_stop_talking(text: str) -> bool:
+        clean = " ".join(text.lower().replace(",", " ").split()).strip(" .!?")
+        for prefix in ("okay ", "ok ", "hey ", "loki ", "please "):
+            if clean.startswith(prefix):
+                clean = clean[len(prefix) :].strip()
+        return clean in ("stop talking", "stop", "quiet", "be quiet", "shut up")
 
     @staticmethod
     def _looks_like_mute_command(text: str) -> bool:
@@ -2073,10 +2870,9 @@ class MainWindow(QMainWindow):
     def _history_key(self) -> str:
         return self.active_id or "global"
 
-    def _current_history(self) -> list[dict[str, str]]:
-        """The active session's Loki conversation, lazily created or restored
-        from persistent storage. One conversation per selected session."""
-        key = self._history_key()
+    def _current_history(self, key: str | None = None) -> list[dict[str, str]]:
+        """Lazily restore the conversation for an explicit or active session."""
+        key = key or self._history_key()
         history = self.voice_histories.get(key)
         if history is None:
             saved = str(self.settings.value(f"voice_history_{key}", "") or "")
@@ -2096,13 +2892,15 @@ class MainWindow(QMainWindow):
             return
         self.settings.setValue(f"voice_history_{key}", json.dumps(history))
 
-    def _append_voice(self, role: str, text: str) -> None:
-        history = self._current_history()
+    def _append_voice(self, role: str, text: str, session_id: str | None = None) -> None:
+        key = session_id or self._history_key()
+        history = self._current_history(key)
         history.append({"role": role, "text": text})
         if len(history) > 60:
             del history[: len(history) - 60]
-        self._persist_history()
-        self._render_voice()
+        self._persist_history(key)
+        if key == self._history_key():
+            self._render_voice()
 
     def _update_last_assistant(self, text: str) -> None:
         # Captions are screen text, but they must not show leaked reasoning
@@ -2117,6 +2915,10 @@ class MainWindow(QMainWindow):
         self._render_voice()
 
     def _render_voice(self) -> None:
+        if self.config.voice_talker == "local" and self.active_id:
+            # The backend thread is the record; never shadow it with a
+            # separate local list.
+            return
         body = "#d1d5db" if self.dark else "#111111"
         history = self._current_history()
         if not history:
@@ -2134,7 +2936,7 @@ class MainWindow(QMainWindow):
             color = palette.get(role, palette["system"])
             label = {
                 "user": "You",
-                "assistant": "OpenCode",
+                "assistant": "Loki",
                 "system": "System",
                 "tool": "Tool",
             }.get(role, role)
@@ -2164,7 +2966,26 @@ class MainWindow(QMainWindow):
             "tool": "#a16207",
         }
 
+    def _arm_hearing_timeout(self) -> None:
+        """Leave Hearing you if the recognizer never closes the turn."""
+        self._hearing_token = getattr(self, "_hearing_token", 0) + 1
+        token = self._hearing_token
+
+        def release() -> None:
+            if token != self._hearing_token:
+                return
+            if "hearing" not in self.voice_status.text().lower():
+                return
+            label = ""
+            if self.voice is not None and getattr(self.voice, "_session_label", ""):
+                label = " · " + str(self.voice._session_label)
+            self._set_voice_status(f"Listening{label}")
+
+        QTimer.singleShot(4000, release)
+
     def _set_voice_status(self, text: str, *, error: bool = False) -> None:
+        if "hearing" not in text.lower():
+            self._hearing_token = getattr(self, "_hearing_token", 0) + 1
         display = text
         if self.hex_mic_busy and text in ("Listening", "Voice connected"):
             display = "Hex has the microphone"
@@ -2173,7 +2994,7 @@ class MainWindow(QMainWindow):
         self.voice_status.setText(display)
         color = "#dc2626" if error else ("#9ca3af" if self.dark else "#6b7280")
         self.voice_status.setStyleSheet(f"color: {color};")
-        compact = self._compact_status_text(display)
+        compact = self._compact_status_text(display, error=error)
         running = self.voice is not None and self.voice.running
         loading = self._model_loading or display.startswith(("Waking", "Loading"))
         idle = error or (
@@ -2182,10 +3003,15 @@ class MainWindow(QMainWindow):
             and display in ("Voice idle", "Voice stopped", "Voice off")
         )
         self.compact_status.set_pill(compact, idle=idle)
+        self.compact_status.setAccessibleName(compact)
+        self.voice_status.setAccessibleName(display)
+        self.compact_status.setToolTip(display)
         self._status_pill_style(error)
-        self.orb.set_state(self._sphere_state(display))
+        self.orb.set_state(self._sphere_state(display, error=error))
 
-    def _sphere_state(self, text: str) -> str:
+    def _sphere_state(self, text: str, *, error: bool = False) -> str:
+        if error:
+            return "error"
         lowered = text.lower()
         if "hex has the microphone" in lowered:
             return "muted"
@@ -2217,8 +3043,16 @@ class MainWindow(QMainWindow):
         return "ready"
 
     @staticmethod
-    def _compact_status_text(text: str) -> str:
+    def _compact_status_text(text: str, *, error: bool = False) -> str:
+        if error:
+            return "○ " + wake_failure_label(text)
         lowered = text.lower()
+        if "unloading" in lowered:
+            return "○ Unloading Haru…"
+        if "unloaded" in lowered:
+            return "○ Haru unloaded"
+        if "waking haru" in lowered:
+            return "○ Waking Haru…"
         if "hex has the microphone" in lowered:
             return "○ Hex has mic"
         if "hearing" in lowered:
@@ -2457,16 +3291,50 @@ class MainWindow(QMainWindow):
                     )
             elif kind == "model_ready":
                 self._model_loading = False
-                self.start_voice()
+                if not self._haru_unloaded:
+                    self.start_voice()
+            elif kind == "local_result":
+                text = str(event.get("text") or "")
+                self._append_voice("assistant", text)
+                self._speak_text(text)
+                self._set_voice_status("Listening" if self.voice else "Voice idle")
+            elif kind == "local_error":
+                self._status(str(event.get("text") or "Local turn failed"), error=True)
+                self._set_voice_status("Voice idle")
+            elif kind == "local_preview":
+                wav = event.get("wav") or b""
+                if wav:
+                    threading.Thread(target=self._play_wav, args=(wav,), daemon=True).start()
+            elif kind == "haru_unloaded":
+                self._haru_unloading = False
+                if not event.get("ok"):
+                    self._set_voice_status("Haru is still in memory", error=True)
+                    self._status("Haru did not exit.", error=True)
+                elif event.get("reload"):
+                    self.start_voice()
+                else:
+                    self._set_voice_status("Haru unloaded")
+                    self._status("Haru is out of memory. Load starts it again.")
+                self._refresh_haru_state()
             elif kind == "model_failed":
                 self._model_loading = False
                 detail = str(event.get("detail") or "model did not start")
-                self._set_voice_status("Voice model failed", error=True)
+                self._set_voice_status(detail, error=True)
                 self._status(f"Voice model: {detail}", error=True)
             elif kind == "voice_event":
                 ev = event.get("event") or {}
                 etype = str(ev.get("type") or "")
                 text = str(ev.get("text") or "")
+                if isinstance(self.voice, HaruVoiceClient):
+                    self.voice.log(
+                        f"opencode {etype} [{ev.get('sessionTitle') or '?'}] "
+                        f"{' '.join(text.split())[:160]}"
+                    )
+                origin = str(ev.get("sessionId") or "")
+                if origin != self.active_id:
+                    if etype in ("reasoner.question", "reasoner.completed", "dispatch.failed") and text:
+                        self._append_voice("system", text, origin)
+                    continue
                 if etype == "dispatch.queued":
                     self._set_voice_status("Queued behind current work")
                 elif etype == "dispatch.failed":
@@ -2525,7 +3393,8 @@ QPushButton { background: #151515; border: 1px solid #444; border-radius: 7px; p
 QPushButton:hover { border-color: #f5f5f5; }
 QPushButton:disabled { color: #6b7280; background: #101010; }
 QStatusBar { color: #9ca3af; }
-QSplitter::handle { background: #1f1f1f; }
+QSplitter::handle { background: #3a3a3a; }
+QSplitter::handle:hover { background: #60a5fa; }
 QComboBox { background: #0b0b0b; border: 1px solid #444; border-radius: 7px; padding: 6px; color: #e5e7eb; }
 QComboBox QAbstractItemView { background: #0b0b0b; color: #e5e7eb; selection-background-color: #f5f5f5; selection-color: #111111; }
 """
@@ -2546,7 +3415,8 @@ QPushButton { background: #ffffff; border: 1px solid #111111; border-radius: 7px
 QPushButton:hover { background: #111111; color: #ffffff; }
 QPushButton:disabled { color: #9ca3af; background: #eeeeee; }
 QStatusBar { color: #555555; }
-QSplitter::handle { background: #dddddd; }
+QSplitter::handle { background: #cfcfcf; }
+QSplitter::handle:hover { background: #3b82f6; }
 QComboBox { background: #ffffff; border: 1px solid #c8c8c8; border-radius: 7px; padding: 6px; color: #111111; }
 QComboBox QAbstractItemView { background: #ffffff; color: #111111; selection-background-color: #111111; selection-color: #ffffff; }
 """
