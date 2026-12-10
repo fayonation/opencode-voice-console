@@ -57,6 +57,8 @@ class LocalConversation:
             'When the user says create, build, start now, or go for it with a clear task, route action. '
             'Questions about the actual current code, files, settings, colors, or numeric values require '
             'worker inspection: route action unless the exact answer is explicitly present in recent worker context. '
+            'Questions about what was recently done or what exists now may be answered from recent worker context '
+            'when that context states it; do not send the worker to rediscover it. '
             'Never guess implementation details from typical defaults or your earlier replies. '
             'Use established requirements from this session. Keep simple tasks simple: let the worker choose '
             'reasonable defaults for minor unspecified details, rather than asking optional design questions. '

@@ -174,7 +174,7 @@ class WebBackend:
                 return
             if self.conversation is None:
                 raise RuntimeError('Local conversation adapter is disabled.')
-            context = [{'role': m.role, 'text': m.text[:1500]} for m in self.client.recent_text_messages(session, limit=6)]
+            context = [{'role': m.role, 'text': m.text[:1200]} for m in self.client.recent_text_messages(session, limit=20)]
             history = self.history(session)
             prior = next((i for i, row in enumerate(history) if row['id'] == turn_id), len(history))
             result = self.conversation.respond(text, info.title, history[:prior], context)
