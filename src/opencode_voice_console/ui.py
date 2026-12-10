@@ -550,6 +550,17 @@ class MainWindow(QMainWindow):
         self.voice_view.setHtml("<hr>".join(blocks) or "<p>Start voice and talk.</p>")
         QTimer.singleShot(0, self._settle_thread_scroll)
 
+    def _force_thread_bottom(self) -> None:
+        self._user_scrolled_up = False
+        for delay in (0, 60, 250):
+            QTimer.singleShot(delay, self._snap_thread_bottom)
+
+    def _snap_thread_bottom(self) -> None:
+        if getattr(self, "_user_scrolled_up", False):
+            return
+        bar = self.voice_view.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
     def _settle_thread_scroll(self) -> None:
         bar = self.voice_view.verticalScrollBar()
         if getattr(self, "_user_scrolled_up", False):
@@ -1203,6 +1214,9 @@ class MainWindow(QMainWindow):
             self.apply_theme(self.dark, save=False)
             self.show()
             self.present()
+            # The thread was laid out while hidden (no scroll range); jump it
+            # to the newest message now that the expanded view has geometry.
+            self._force_thread_bottom()
 
     def _place_compact(self) -> None:
         screen = self.screen() or QGuiApplication.primaryScreen()
@@ -2094,6 +2108,7 @@ class MainWindow(QMainWindow):
             self.coordinator.reset_session(previous_id)
         self._update_header(session)
         self._sync_session_combo()
+        self._force_thread_bottom()
         if self.config.voice_talker == "local":
             # New binding invalidates queued speech; accepted work keeps
             # running in the session that owns it.
