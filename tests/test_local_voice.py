@@ -7,6 +7,7 @@ from opencode_voice_console.local_voice import LocalVoice
 class Audio:
     def __init__(self):
         self.speech_calls = []
+        self.ack_wav = b''
         self.cancelled = 0
         self.allow_speech = True
 
@@ -19,6 +20,9 @@ class Audio:
     def speech(self, text, speed, voice):
         self.speech_calls.append(text)
         return b''
+
+    def ack(self, speed, voice):
+        return self.ack_wav
 
     def cancel(self):
         self.cancelled += 1

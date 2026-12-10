@@ -87,6 +87,15 @@ def split_sentences(text: str) -> list[str]:
     return out
 
 
+def _single(wav: bytes):
+    import queue as _queue
+
+    chunks: "_queue.Queue" = _queue.Queue()
+    chunks.put(wav)
+    chunks.put(None)
+    return chunks
+
+
 class LocalVoice:
     def __init__(self, audio, backend, browser: str, events, session_getter,
                  voice: str = "bm_fable", speed: float = 1.0):
@@ -107,6 +116,7 @@ class LocalVoice:
         self._stream = None
         self._inflight = 0.0
         self._speech_cache: dict[tuple[str, str, float], bytes] = {}
+        self._silence_needed = int(SAMPLE_RATE * 1.0)
 
     # -- lifecycle -------------------------------------------------
     @property
@@ -204,6 +214,25 @@ class LocalVoice:
         self._emit("assistant", text=text)
         self._emit("status", text="Speaking…")
         self._play.put(("stream", chunks, epoch))
+        self._play.join()
+        self._emit("done")
+        if self.running:
+            self._emit("status", text="Listening")
+
+    def _ack(self) -> None:
+        if not self._capturing():
+            return
+        epoch = self._epoch
+        try:
+            wav = self.audio.ack(self.speed, self.voice)
+        except Exception:
+            wav = b""
+        if not wav or epoch != self._epoch:
+            return
+        self._emit("assistant_start")
+        self._emit("assistant", text="On it.")
+        self._emit("status", text="Speaking…")
+        self._play.put(("stream", _single(wav), epoch))
         self._play.join()
         self._emit("done")
         if self.running:
@@ -315,7 +344,7 @@ class LocalVoice:
             clip.append(block)
             clip_bytes += len(block)
             silence = 0 if voiced else silence + len(block)
-            if silence >= SAMPLE_RATE * 1.3 and clip_bytes >= 8000:
+            if silence >= self._silence_needed and clip_bytes >= 8000:
                 if self._finish(bound, clip, force=False):
                     clip.clear(); clip_bytes = 0; bound = None
                 else:
@@ -343,7 +372,9 @@ class LocalVoice:
             return True
         text = str(result.get("text") or "").strip()
         if not result.get("complete") or looks_unfinished(text):
-            return False  # the thought is not finished; keep the audio
+            # Wait much longer before trying again: the person is thinking.
+            self._silence_needed = int(SAMPLE_RATE * 4.0)
+            return False
         if not text or not self._capturing():
             self._emit("done")
             if self.running:
@@ -383,9 +414,10 @@ class LocalVoice:
             self._emit("status", text=str(exc))
             self._emit("done")
             return True
+        self._silence_needed = int(SAMPLE_RATE * 1.0)
         if route == "action":
             # Tell the user the work was accepted; real progress comes later.
-            threading.Thread(target=self._say, args=("On it.",), daemon=True).start()
+            threading.Thread(target=self._ack, daemon=True).start()
         self._watch(bound["session"], turn["id"])
         return True
 

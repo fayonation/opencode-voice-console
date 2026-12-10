@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import threading
@@ -14,6 +15,22 @@ from .opencode import OpenCodeClient, load_password
 from .web_backend import WebBackend
 
 STATIC = Path(__file__).with_name('web_static')
+
+
+_ACKS: dict = {}
+
+
+def ack_wav(audio, voice: str, speed: float) -> bytes:
+    """Pre-synthesized acknowledgement so dispatch is audible immediately."""
+    key = (voice, round(speed, 2))
+    cached = _ACKS.get(key)
+    if cached is None:
+        try:
+            cached = audio.speech("On it.", speed, voice)
+        except Exception:
+            cached = b""
+        _ACKS[key] = cached
+    return cached
 
 
 def make_handler(backend, audio=None):
@@ -114,7 +131,6 @@ def make_handler(backend, audio=None):
                 if self.path == '/api/vad':
                     if audio is None or hex_state['busy']:
                         return self.send({'speech': False})
-                    import base64
                     return self.send({'speech': audio.has_speech(base64.b64decode(data['pcm'], validate=True))})
                 if self.path == '/api/transcribe':
                     if hex_state['busy']:
@@ -122,15 +138,19 @@ def make_handler(backend, audio=None):
                     capture_epoch = hex_state['epoch']
                     if audio is None:
                         raise ValueError('CPU audio adapter is not loaded.')
-                    import base64
                     result = audio.transcribe(base64.b64decode(data['pcm'], validate=True), bool(data.get('final')))
                     if hex_state['busy'] or hex_state['epoch'] != capture_epoch:
                         raise ValueError('Hex used the microphone during recognition; utterance discarded.')
                     return self.send(result)
+                if self.path == '/api/ack':
+                    if audio is None:
+                        raise ValueError('CPU audio adapter is not loaded.')
+                    return self.send({'wav': base64.b64encode(
+                        ack_wav(audio, str(data.get('voice', 'bm_fable')),
+                                float(data.get('speed', 1)))).decode()})
                 if self.path == '/api/speech':
                     if audio is None:
                         raise ValueError('CPU audio adapter is not loaded.')
-                    import base64
                     text = str(data['text'])[:1200]
                     return self.send({'wav': base64.b64encode(audio.speech(text, float(data.get('speed', 1)), str(data.get('voice', 'bm_george')))).decode()})
                 if self.path == '/api/select':
@@ -161,6 +181,12 @@ def main():
             backend.reconcile()
             time.sleep(1)
     threading.Thread(target=monitor, daemon=True).start()
+    if audio is not None:
+        def warm() -> None:
+            for voice in ('bm_fable', 'ff_siwis'):
+                for speed in (1.0, 0.9, 1.15):
+                    ack_wav(audio, voice, speed)
+        threading.Thread(target=warm, daemon=True).start()
     server = ThreadingHTTPServer(('127.0.0.1', args.port), make_handler(backend, audio))
     print(f'Loki web: http://localhost:{args.port} (CPU audio {"loaded" if audio else "off"}; microphone opt-in)', flush=True)
     try:

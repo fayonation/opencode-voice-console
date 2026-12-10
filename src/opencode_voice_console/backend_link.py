@@ -74,6 +74,10 @@ class HttpAudio:
         reply = _post("/api/speech", {"text": text, "speed": speed, "voice": voice})
         return base64.b64decode(reply.get("wav") or "")
 
+    def ack(self, speed: float, voice: str) -> bytes:
+        reply = _post("/api/ack", {"speed": speed, "voice": voice})
+        return base64.b64decode(reply.get("wav") or "")
+
     def cancel(self) -> None:
         try:
             _post("/api/audio/cancel", {})
