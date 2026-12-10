@@ -38,6 +38,29 @@ class Config:
     # aloud mid-turn ("let me check this…"). Ack + fillers + the final
     # result are still spoken.
     convfill_progress_relay: bool = False
+    # speech.cpp Haru dialogue (desktop config 2026-12-09). No reference voice.
+    haru_url: str = "ws://127.0.0.1:8080/v1/dialogue"
+    haru_model: str = "haru-4b:q8_0"
+    haru_device: str = "Vulkan1"
+    haru_port: int = 8080
+    haru_sample_rate: int = 24000
+    haru_language: str = "auto"
+    # 0.5 / 2.0: the only A/B pair (scripts/haru_tune.py) that waited for the
+    # question to end and did not ramble.
+    haru_temperature: float = 0.5
+    haru_top_k: int = 25
+    haru_top_p: float = 1.0
+    haru_guidance_scale: float = 2.0
+    haru_user_name: str = ""
+    haru_turn_silence_ms: int = 2000
+    haru_readback_voice: str = "ryan"
+    # Its own CPU server (haru-serve.sh): beside Haru on the NVIDIA card the
+    # synthesis model left too little memory, and the iGPU is below realtime.
+    haru_readback_url: str = "http://127.0.0.1:8081"
+    haru_speak_first: bool = False
+    # A call reserves GPU memory for all of max_seconds at start; 3600 no
+    # longer fits beside the readback voice. The client reconnects at the end.
+    haru_max_seconds: int = 1200
     send_rate: int = 16000
     recv_rate: int = 24000
     playback_buffer_ms: int = 300
@@ -53,7 +76,7 @@ def load_config() -> Config:
         voice_model_unit=os.environ.get("VOICE_MODEL_UNIT", ""),
         voice_llm_url=os.environ.get("VOICE_LLM_URL", "http://127.0.0.1:18088"),
         voice_main_session=os.environ.get("VOICE_MAIN_SESSION", ""),
-        voice_talker=os.environ.get("VOICE_TALKER", "convfill").strip().lower() or "convfill",
+        voice_talker=os.environ.get("VOICE_TALKER", "haru").strip().lower() or "haru",
         convfill_url=os.environ.get("CONVFILL_URL", "http://127.0.0.1:18090").rstrip("/"),
         convfill_ack_deadline_ms=int(
             os.environ.get("CONVFILL_ACK_DEADLINE_MS", "250") or 250
@@ -68,6 +91,27 @@ def load_config() -> Config:
             os.environ.get("CONVFILL_PROGRESS_RELAY", "").strip().lower()
             in ("1", "true", "on", "yes")
         ),
+        haru_url=os.environ.get(
+            "HARU_URL", "ws://127.0.0.1:8080/v1/dialogue"
+        ).rstrip("/"),
+        haru_model=os.environ.get("HARU_MODEL", "haru-4b:q8_0"),
+        haru_device=os.environ.get("HARU_DEVICE", "Vulkan1"),
+        haru_port=int(os.environ.get("HARU_PORT", "8080") or 8080),
+        haru_sample_rate=int(os.environ.get("HARU_SAMPLE_RATE", "24000") or 24000),
+        haru_language=os.environ.get("HARU_LANGUAGE", "en"),
+        haru_temperature=float(os.environ.get("HARU_TEMPERATURE", "0.5") or 0.5),
+        haru_top_k=int(os.environ.get("HARU_TOP_K", "25") or 25),
+        haru_top_p=float(os.environ.get("HARU_TOP_P", "1") or 1),
+        haru_guidance_scale=float(os.environ.get("HARU_GUIDANCE_SCALE", "2.0") or 2.0),
+        haru_user_name=os.environ.get("HARU_USER_NAME", "").strip(),
+        haru_turn_silence_ms=int(os.environ.get("HARU_TURN_SILENCE_MS", "2000") or 2000),
+        haru_readback_voice=os.environ.get("HARU_READBACK_VOICE", "ryan").strip() or "ryan",
+        haru_readback_url=os.environ.get(
+            "HARU_READBACK_URL", "http://127.0.0.1:8081"
+        ).rstrip("/"),
+        haru_speak_first=os.environ.get("HARU_SPEAK_FIRST", "").strip().lower()
+        in ("1", "true", "on", "yes"),
+        haru_max_seconds=int(os.environ.get("HARU_MAX_SECONDS", "1200") or 1200),
     )
 
 

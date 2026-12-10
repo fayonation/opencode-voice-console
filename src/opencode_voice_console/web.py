@@ -108,7 +108,8 @@ def make_handler(backend, audio=None):
                         raise ValueError('Conversation adapter disabled.')
                     return self.send({'text': backend.conversation.gist(row['result'], backend.client.get_session(data['session']).title)})
                 if self.path == '/api/new-session':
-                    info = backend.client._json('POST', '/api/session', json={'title': 'Loki conversation', 'model': {'providerID': 'bifrost-local', 'id': os.environ.get('LOKI_LOCAL_MODEL', 'qwen4-35b-a3b-ud-q4-k-xl')}})['data']
+                    from .local_conversation import LocalConversation
+                    info = backend.client._json('POST', '/api/session', json={'title': 'Loki conversation', 'model': {'providerID': 'bifrost-local', 'id': LocalConversation.model_id().split('/', 1)[-1]}})['data']
                     return self.send({'id': info['id']})
                 if self.path == '/api/vad':
                     if audio is None or hex_state['busy']:

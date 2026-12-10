@@ -972,7 +972,7 @@ def test_coordinator_slow_reasoner_sparse_fillers() -> None:
         progress = [ev for ev in events if ev.get("type") == "reasoner.progress"]
         assert all("All done here." in ev.get("text", "") for ev in progress)
         completed = [ev for ev in events if ev.get("type") == "reasoner.completed"]
-        assert completed and completed[-1].get("text") == "All done."
+        assert completed and completed[-1].get("text") == "All done here."
         # No raw boundary tokens leak into spoken text.
         assert all("<|" not in ev.get("text", "") for ev in events)
 
@@ -1136,7 +1136,7 @@ def test_coordinator_late_completion_labelled_original_session() -> None:
     assert all(ev.get("sessionId") == "ses_a" for ev in a_events)
     assert all(ev.get("sessionId") == "ses_b" for ev in b_events)
     completed_a = [ev for ev in a_events if ev.get("type") == "reasoner.completed"]
-    assert completed_a and completed_a[-1].get("text") == "All done."
+    assert completed_a and completed_a[-1].get("text") == "The long task finished."
 
 
 def test_coordinator_barge_in_cancels_previous_generation() -> None:

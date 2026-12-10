@@ -303,21 +303,25 @@ class OpenCodeClient:
         start = next((i for i, row in enumerate(rows) if row.get("id") == message_id), None)
         if start is None:
             return {"state": "queued", "text": ""}
-        # Several inbox inputs may be consumed into one execution. Without a
-        # parent ID, even the last input cannot own that combined response.
-        for prior in reversed(rows[:start]):
-            if prior.get('type') == 'idle':
-                break
-            if prior.get('type') in ('user', 'synthetic'):
-                return {'state': 'ambiguous', 'text': 'Multiple inputs share an execution; inspect the session transcript.'}
+        # A prior input in the same window is normal turn adjacency, not proof
+        # that this request's result belongs to someone else. Only inputs that
+        # arrive *after* this one make the execution combined.
+        ambiguous = False
         result = ""
         result_id = ""
         for row in rows[start + 1:]:
             kind = row.get("type")
             if kind == "idle":
+                if ambiguous and result:
+                    # Several inputs shared one execution. Never pretend this
+                    # was our own isolated reply, but do not discard the work.
+                    return {"state": "ambiguous", "text": result, "message_id": result_id}
                 return {"state": "done", "text": result, "message_id": result_id}
-            if kind in ("user", "synthetic", "compaction"):
-                return {"state": "ambiguous", "text": "Another input intervened; inspect the session transcript."}
+            if kind == "user":
+                ambiguous = True  # a second real request joined this execution
+                continue
+            if kind in ("synthetic", "compaction"):
+                continue  # the worker's own continuation, not another request
             if kind == "assistant":
                 if row.get("error"):
                     return {"state": "error", "text": str(row["error"])}

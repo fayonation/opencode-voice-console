@@ -120,9 +120,9 @@ def answer_for(prompt: dict[str, Any], text: str) -> dict[str, Any] | None:
     key = str(field["key"])
     kind = field.get("type")
     if kind == "boolean":
-        if _NO.search(said):
+        if said in {'no', 'nope', 'false', 'reject', 'cancel'}:
             return {"answer": {key: False}}
-        if _YES.search(said):
+        if said in {'yes', 'yeah', 'yep', 'true', 'okay', 'ok', 'correct'}:
             return {"answer": {key: True}}
         return None
     picked = _pick_options(field, said)

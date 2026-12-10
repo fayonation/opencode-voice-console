@@ -69,6 +69,44 @@ def test_exact_pending_identity_and_no_implicit_permission(tmp_path):
     assert client.calls == []
 
 
+def test_answer_retry_binds_exact_question(tmp_path):
+    client = Client()
+    backend = WebBackend(client, tmp_path / 'state.sqlite')
+    gen = backend.select('browser', 'A')
+    prompt = {'id': 'p1', 'sessionID': 'A', '_kind': 'form',
+              'fields': [{'key': 'shape', 'type': 'select', 'label': 'Which shape?',
+                         'options': [{'label': 'square', 'value': 'square'}]}]}
+    client.prompts = [prompt]
+    fingerprint = backend.fingerprint(prompt)
+    backend.submit('browser', 'A', gen, 'answer', 'square', 'answer', 'p1', fingerprint)
+    count = len(client.calls)
+    with pytest.raises(ValueError):
+        backend.submit('browser', 'A', gen, 'answer', 'square', 'answer', 'p2', fingerprint)
+    assert len(client.calls) == count
+    with pytest.raises(ValueError):
+        backend.submit('browser', 'A', gen, 'new-answer-id', 'square', 'answer', 'p1', fingerprint)
+    assert len(client.calls) == count
+
+
+def test_boolean_question_does_not_infer_assent():
+    prompt = {'_kind': 'form', 'fields': [{'key': 'approve', 'type': 'boolean'}]}
+    for text in ['is that okay?', 'yes but wait', 'I do not know', 'no wait yes']:
+        assert answer_for(prompt, text) is None
+    assert answer_for(prompt, 'yes') == {'answer': {'approve': True}}
+    assert answer_for(prompt, 'no') == {'answer': {'approve': False}}
+
+
+def test_restart_does_not_leave_conversation_running(tmp_path):
+    client = Client()
+    backend = WebBackend(client, tmp_path / 'state.sqlite')
+    gen = backend.select('browser', 'A')
+    backend.submit('browser', 'A', gen, 'turn', 'test')
+    backend.update('turn', 'conversing', '')
+    reopened = WebBackend(client, tmp_path / 'state.sqlite')
+    assert reopened.history('A')[0]['state'] == 'error'
+    assert len(client.calls) == 1
+
+
 def test_exact_transcript_interval_not_timestamp():
     client = OpenCodeClient('http://unused', '')
     rows = [
@@ -80,7 +118,9 @@ def test_exact_transcript_interval_not_timestamp():
     ]
     client._json = lambda *a, **k: {'data':list(reversed(rows))}
     assert client.request_result('A','msg_a')['state'] == 'ambiguous'
-    assert client.request_result('A','msg_b')['state'] == 'ambiguous'
+    # B is the last user input in its execution: its own result, no ambiguity.
+    assert client.request_result('A','msg_b')['state'] == 'done'
+    assert client.request_result('A','msg_b')['text'] == 'B result'
     # The boundary must precede B to establish an independent execution.
     rows.insert(2, {'id':'msg_boundary','type':'idle'})
     assert client.request_result('A','msg_b')['text'] == 'B result'

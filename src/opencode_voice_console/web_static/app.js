@@ -94,28 +94,43 @@ setInterval(checkHex,250);checkHex();
 let frames=[], samples=0, silence=0, checking=false, inputBinding=null, speechRevision=0;
 const spoken=new Set(); let speechBaseline=true;
 window.addEventListener('loki-stop-audio',()=>{audioEpoch++; if(speaking){speaking.pause();speaking.src='';speaking=null;}});
-async function speak(text, preview=false) {
+let speechQueue=Promise.resolve();
+function speak(text, preview=false) {
   const epoch=audioEpoch, session=selected;
-  try {const data=await api('/api/speech',{text,speed:Number($('speed').value),voice:$('voice').value});
-    if(epoch!==audioEpoch || session!==selected || (!preview && (!stream || muted || hexBusy))) return;
-    speaking=new Audio('data:audio/wav;base64,'+data.wav); await speaking.play();
-  } catch(e){showError(e);}
+  const valid=()=>epoch===audioEpoch && session===selected && (preview || (stream && !muted && !hexBusy));
+  speechQueue=speechQueue.then(async()=>{
+    if(!valid())return;
+    try {
+      const data=await api('/api/speech',{text,speed:Number($('speed').value),voice:$('voice').value});
+      if(!valid())return;
+      const clip=new Audio('data:audio/wav;base64,'+data.wav);speaking=clip;
+      await new Promise((resolve,reject)=>{
+        const finish=()=>{window.removeEventListener('loki-stop-audio',finish);if(speaking===clip)speaking=null;resolve();};
+        clip.onended=finish;clip.onerror=finish;
+        window.addEventListener('loki-stop-audio',finish,{once:true});
+        clip.play().catch(error=>{finish();reject(error);});
+      });
+    } catch(e){if(valid())showError(e);}
+  });
+  return speechQueue;
 }
 function observeSpeech(rows) {
   const fresh=[];
   for(const row of rows){const key=row.id+':'+row.state;
     if(!spoken.has(key) && ['done','accepted','answered'].includes(row.state) && row.result) fresh.push(row);
-    spoken.add(key);
+    if(speechBaseline)spoken.add(key);
   }
   if(speechBaseline){speechBaseline=false;return;}
   if(stream && !muted && !hexBusy && !samples && fresh.length) {
-    const row=fresh[fresh.length-1];
+    for(const row of fresh) {
+    spoken.add(row.id+':'+row.state);
     if(row.route==='action' && row.state==='done') {
       const epoch=audioEpoch, session=selected;
       api('/api/gist',{session,turn_id:row.id}).then(result=>{
         if(epoch===audioEpoch && session===selected && !samples) speak(result.text);
       }).catch(showError);
     } else speak(row.result);
+    }
   }
 }
 async function finishUtterance(force=false) {

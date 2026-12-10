@@ -30,7 +30,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from opencode_voice_console.opencode import Session  # noqa: E402
 from opencode_voice_console.prompts import build_instructions  # noqa: E402
 from opencode_voice_console.tools import TOOL_SCHEMAS  # noqa: E402
-from opencode_voice_console.voices import VOICE_BY_ID  # noqa: E402
 from opencode_voice_console.voice_profile import (  # noqa: E402
     running_speed,
     running_voice,

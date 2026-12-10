@@ -8,6 +8,32 @@ import requests
 
 
 class LocalConversation:
+    _model_id: str | None = None
+
+    @classmethod
+    def model_id(cls) -> str:
+        """Use the resident model the gateway actually serves.
+
+        The worker is switched by the owner; a hardcoded ID goes stale and the
+        gateway answers 400 'could not auto resolve a provider'.
+        """
+        override = os.environ.get('LOKI_LOCAL_MODEL')
+        if override:
+            return override
+        if cls._model_id:
+            return cls._model_id
+        key = os.environ.get('LOKI_LOCAL_API_KEY', '') or (
+            Path.home() / '.local/share/bifrost-local/app-keys/opencode-local-llama.key'
+        ).read_text().strip()
+        response = requests.get('http://127.0.0.1:18081/v1/models',
+                                headers={'Authorization': 'Bearer ' + key}, timeout=10)
+        ids = [row.get('id') for row in (response.json().get('data') or []) if row.get('id')]
+        if not ids:
+            raise RuntimeError('No local model is served; no conversation was sent.')
+        cls._model_id = str(ids[0])
+        return cls._model_id
+
+
     def gist(self, result: str, title: str) -> str:
         response = self.respond(
             'Summarize this actual worker result in one or two spoken sentences. '
@@ -54,7 +80,7 @@ class LocalConversation:
         if not key:
             key = (Path.home() / '.local/share/bifrost-local/app-keys/opencode-local-llama.key').read_text().strip()
         headers = {'Authorization': 'Bearer ' + key, 'x-bf-passthrough-extra-params': 'true'}
-        payload = {'model':os.environ.get('LOKI_LOCAL_MODEL', 'qwen4-35b-a3b-ud-q4-k-xl'),
+        payload = {'model':self.model_id(),
                   'messages':messages, 'max_tokens':384, 'stream':False,
                   'chat_template_kwargs':{'enable_thinking':False}}
         response = requests.post('http://127.0.0.1:18081/v1/chat/completions', headers=headers,

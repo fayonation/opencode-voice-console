@@ -3,6 +3,7 @@ from opencode_voice_console.local_conversation import LocalConversation
 
 def test_failed_results_never_become_assistant_history(monkeypatch):
     monkeypatch.setenv('LOKI_LOCAL_API_KEY', 'test-only')
+    monkeypatch.setenv('LOKI_LOCAL_MODEL', 'local-llama/test-model')
     payloads = []
     class Response:
         ok = True
@@ -24,6 +25,7 @@ def test_failed_results_never_become_assistant_history(monkeypatch):
 
 def test_rewritten_action_preserves_original_instruction(monkeypatch):
     monkeypatch.setenv('LOKI_LOCAL_API_KEY', 'test-only')
+    monkeypatch.setenv('LOKI_LOCAL_MODEL', 'local-llama/test-model')
     class Response:
         ok = True
         def json(self):
@@ -37,6 +39,7 @@ def test_rewritten_action_preserves_original_instruction(monkeypatch):
 def test_invalid_intent_fails_closed(monkeypatch):
     import pytest
     monkeypatch.setenv('LOKI_LOCAL_API_KEY', 'test-only')
+    monkeypatch.setenv('LOKI_LOCAL_MODEL', 'local-llama/test-model')
     class Response:
         ok = True
         def json(self):

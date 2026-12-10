@@ -54,6 +54,42 @@ def test_conversational_approval_hands_off_same_session_context_once(tmp_path, m
     assert len(client.calls) == 1
 
 
+def test_auto_action_timeout_keeps_uncertain_receipt(tmp_path, monkeypatch):
+    class DeferredThread:
+        def __init__(self, **kwargs):
+            pass
+        def start(self):
+            pass
+    monkeypatch.setattr('opencode_voice_console.web_backend.threading.Thread', DeferredThread)
+    client = Client()
+    def timeout(*args, **kwargs):
+        client.calls.append(kwargs)
+        raise TimeoutError('receipt lost')
+    client.prompt = timeout
+    conversation = SimpleNamespace(respond=lambda *args: {'route': 'action'})
+    backend = WebBackend(client, tmp_path / 'state.sqlite', conversation=conversation)
+    gen = backend.select('browser', 'A')
+    backend.submit('browser', 'A', gen, 'turn', 'make fixture', 'chat')
+    backend.update('turn', 'conversing', '')
+    backend._converse('browser', 'A', gen, 'turn', 'make fixture')
+    assert backend.history('A')[0]['state'] == 'uncertain'
+    backend.submit('browser', 'A', gen, 'turn', 'make fixture', 'chat')
+    assert len(client.calls) == 1
+
+
+def test_delayed_conversation_excludes_future_turns(tmp_path):
+    client = Client()
+    seen = []
+    conversation = SimpleNamespace(respond=lambda text, title, history, context: (
+        seen.append(history) or {'route': 'chat', 'speech': 'hello'}))
+    backend = WebBackend(client, tmp_path / 'state.sqlite', conversation=conversation)
+    gen = backend.select('browser', 'A')
+    backend.submit('browser', 'A', gen, 'first', 'earlier')
+    backend.submit('browser', 'A', gen, 'second', 'FUTURE')
+    backend._converse('browser', 'A', gen, 'first', 'earlier')
+    assert seen == [[]]
+
+
 def test_explicit_action_uses_context_but_first_action_stays_verbatim(tmp_path):
     client = Client()
     backend = WebBackend(client, tmp_path / 'state.sqlite')

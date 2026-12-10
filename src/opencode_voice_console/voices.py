@@ -2,14 +2,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-DEFAULT_VOICE = "bm_george"
-DEFAULT_SPEED = 1.15
+DEFAULT_VOICE = "bm_fable"
 
-SPEED_OPTIONS: tuple[float, ...] = (1.0, 1.05, 1.1, 1.15, 1.2, 1.25, 1.3, 1.4)
+# The two characters the owner chose. They are local Kokoro voices, not a
+# general voice catalogue.
+CHARACTERS: tuple[tuple[str, str], ...] = (("bm_fable", "Loki"), ("ff_siwis", "Lora"))
+DEFAULT_SPEED = 1.0
+SPEED_OPTIONS: tuple[float, ...] = (1.0, 1.15, 0.9)
 
 
 def speed_label(speed: float) -> str:
-    return f"{speed:.2f}×"
+    return f"{speed:g}×"
 
 
 @dataclass(frozen=True)
@@ -21,15 +24,8 @@ class VoiceOption:
 
 
 VOICE_OPTIONS: tuple[VoiceOption, ...] = (
-    VoiceOption("bm_george", "George — British male", "b", "approved default"),
-    VoiceOption("bf_emma", "Emma — British female", "b", "best British grade"),
-    VoiceOption("bm_fable", "Fable — British male", "b"),
-    VoiceOption("bf_isabella", "Isabella — British female", "b"),
-    VoiceOption("bm_lewis", "Lewis — British male", "b"),
-    VoiceOption("bf_alice", "Alice — British female", "b"),
-    VoiceOption("bf_lily", "Lily — British female", "b"),
-    VoiceOption("bm_daniel", "Daniel — British male", "b"),
-    VoiceOption("ff_siwis", "Siwis — French female", "f", "speaks French"),
+    VoiceOption("bm_fable", "Loki", "b"),
+    VoiceOption("ff_siwis", "Lora", "f"),
 )
 
 VOICE_BY_ID = {option.id: option for option in VOICE_OPTIONS}

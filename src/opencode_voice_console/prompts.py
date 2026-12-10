@@ -3,7 +3,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from .opencode import Session
+from .opencode import Message, Session
+from .talker_sidecar import SENTENCE_SPLIT_RE
 
 _SKILL_PATH = Path(__file__).resolve().parent / "skills" / "speech_style.md"
 try:
@@ -220,14 +221,60 @@ CURRENT CONTEXT (per-session state; this is the part that changes between turns)
 {digest_block}"""
 
 
+# Same seed on every call so a restart keeps one voice. Language is English
+# so a new session cannot come back in another language. Haru has no named
+# voice catalog; gender is the control that changes the speaker.
+HARU_SEED = 11
+HARU_VOICES: tuple[tuple[str, str], ...] = (
+    ("", "Default"),
+    ("male", "Male"),
+    ("female", "Female"),
+)
+
+
+def haru_card(
+    active: Session | None,
+    seed: int = HARU_SEED,
+    gender: str = "",
+    user_name: str = "",
+) -> dict[str, str | int]:
+    """Role for one Haru dialogue.
+
+    Haru is a role-play model: it reads instructions on the card aloud
+    (A/B in scripts/haru_tune.py), so the card describes a character and a
+    scene instead. It cannot be told anything after `start`.
+    """
+    user = user_name or "The user"
+    situation = (
+        f"A voice call. {user} gives coding requests to Loki, "
+        "who passes them on to a computer that does the work."
+    )
+    if active is not None:
+        situation += f' They are working on "{active.title}".'
+    card: dict[str, str | int] = {
+        "language": "en",
+        "seed": int(seed),
+        "name": "Loki",
+        "persona": "Quiet and calm. Speaks in very short sentences.",
+        "situation": situation,
+        "relationship": "assistant",
+        "other_name": user_name,
+        "gender": gender if gender in ("male", "female") else "",
+    }
+    return card
+
+
 def sanitize_for_speech(text: str, *, limit: int = 1400) -> str:
     """Strip the worst screen-only material before a reply is announced."""
     text = re.sub(
         r"```.*?```", " some code on screen ", text, flags=re.DOTALL
     )
+    # A short span like `pong.html` reads fine; paths and ids in it are
+    # replaced by the rules below.
+    text = re.sub(r"`([^`\s]{1,40})`", r"\1", text)
     text = re.sub(r"`([^`]{0,80})`", " some code on screen ", text)
     text = re.sub(r"https?://\S+", " a link on screen ", text)
-    text = re.sub(r"(?:/[A-Za-z0-9._-]+){3,}/?", " a file path on screen ", text)
+    text = re.sub(r"(?:/[\w.-]*[\w-]){3,}/?", " a file path on screen ", text)
     text = re.sub(
         r"\b(?:ses|msg|prt|per|evt|call|tool)_[A-Za-z0-9]{4,}\b",
         " an identifier on screen ",
@@ -247,4 +294,16 @@ def sanitize_for_speech(text: str, *, limit: int = 1400) -> str:
     if len(text) > limit:
         text = text[:limit].rsplit(" ", 1)[0] + "…"
     return text
+
+
+def spoken_gist(text: str, sentences: int = 2, limit: int = 200) -> str:
+    """The opening sentences of a reply, cleaned for reading aloud.
+
+    `limit` keeps a wordy reply to ~10 s of speech; two long sentences ran 18 s.
+    """
+    parts = SENTENCE_SPLIT_RE.split(sanitize_for_speech(text, limit=600))
+    gist = " ".join(p for p in parts[:sentences] if p.strip())
+    if len(gist) > limit:
+        gist = gist[:limit].rsplit(" ", 1)[0].rstrip(",;:") + "…"
+    return gist
 

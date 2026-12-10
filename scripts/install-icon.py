@@ -7,7 +7,6 @@ shells that do not load SVG icons still show a proper app icon.
 from __future__ import annotations
 
 import os
-import sys
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
