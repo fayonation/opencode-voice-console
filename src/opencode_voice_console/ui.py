@@ -369,7 +369,7 @@ class MainWindow(QMainWindow):
         self.voice_view = QTextBrowser()
         self.voice_view.setOpenExternalLinks(False)
         self.voice_view.verticalScrollBar().rangeChanged.connect(self._on_thread_range)
-        self.voice_view.verticalScrollBar().valueChanged.connect(self._on_thread_scroll)
+        self.voice_view.verticalScrollBar().actionTriggered.connect(self._on_thread_user_action)
         voice_layout.addWidget(self.voice_view, 1)
 
         self.composer = QLineEdit()
@@ -544,32 +544,30 @@ class MainWindow(QMainWindow):
                 block += f"<p>{html.escape(row['result'])}</p>"
             blocks.append(block)
         bar = self.voice_view.verticalScrollBar()
-        first = not self.voice_view.toPlainText()
         position = bar.value()
-        follow = first or position >= bar.maximum() - 48
-        self._follow_thread = follow
-        self._pending_position = position
-        self._settling_thread = True
+        if not getattr(self, "_user_scrolled_up", False):
+            position = -1  # follow the newest entry
         self.voice_view.setHtml("<hr>".join(blocks) or "<p>Start voice and talk.</p>")
         QTimer.singleShot(0, self._settle_thread_scroll)
 
     def _settle_thread_scroll(self) -> None:
         bar = self.voice_view.verticalScrollBar()
-        if getattr(self, "_follow_thread", True):
-            bar.setValue(bar.maximum())
-        else:
+        if getattr(self, "_user_scrolled_up", False):
             bar.setValue(min(getattr(self, "_pending_position", 0), bar.maximum()))
-        self._settling_thread = False
+        else:
+            bar.setValue(bar.maximum())
 
     def _on_thread_range(self, _minimum: int, maximum: int) -> None:
-        if getattr(self, "_follow_thread", True):
+        # Content grew (new message, or layout finishing). Follow the end
+        # unless the reader deliberately scrolled up.
+        if not getattr(self, "_user_scrolled_up", False):
             self.voice_view.verticalScrollBar().setValue(maximum)
 
-    def _on_thread_scroll(self, value: int) -> None:
-        if getattr(self, "_settling_thread", False):
-            return
-        bar = self.voice_view.verticalScrollBar()
-        self._follow_thread = value >= bar.maximum() - 48
+    def _on_thread_user_action(self, _action: int) -> None:
+        def after() -> None:
+            bar = self.voice_view.verticalScrollBar()
+            self._user_scrolled_up = bar.value() < bar.maximum() - 48
+        QTimer.singleShot(0, after)
 
     def _toggle_activity(self, shown: bool) -> None:
         self._session_box.setVisible(shown)
