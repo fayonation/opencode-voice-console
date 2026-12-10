@@ -162,3 +162,34 @@ def test_second_action_is_refused_while_one_is_in_flight(tmp_path):
     with pytest.raises(ValueError):
         backend.submit('browser', 'A', gen, 'second', 'Now add a shrinking arena as well.')
     assert len(client.calls) == 1
+
+
+def test_status_question_uses_real_state_not_the_model(tmp_path, monkeypatch):
+    class InlineThread:
+        def __init__(self, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr('opencode_voice_console.web_backend.threading.Thread', InlineThread)
+
+    class Client2(Client):
+        def get_session(self, sid):
+            return SimpleNamespace(id=sid, title='Loki conversation', provider='bifrost-local', busy=True)
+
+        def recent_text_messages(self, sid, limit):
+            return []
+
+    client = Client2()
+    called = []
+    conversation = SimpleNamespace(respond=lambda *a: called.append(1) or {'route': 'chat', 'speech': 'x'})
+    backend = WebBackend(client, tmp_path / 'state.sqlite', conversation=conversation)
+    gen = backend.select('browser', 'A')
+    backend.submit('browser', 'A', gen, 'work', 'Add a fire power-up to the ball please.')
+    turn = backend.submit('browser', 'A', gen, 'status', 'So give me a status report, what is happening?', 'chat')
+    backend._converse('browser', 'A', gen, 'status', 'So give me a status report, what is happening?')
+    result = backend.history('A')[-1]['result']
+    assert called == [], 'status must not ask the model'
+    assert 'worker is still busy' in result.lower()
+    assert 'fire power-up' in result

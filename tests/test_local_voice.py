@@ -84,6 +84,7 @@ def test_one_utterance_submits_once_and_speaks_result():
     bound = {'session': 'A', 'generation': 'gen-1', 'pending': None}
     text = v._examine(bound, [loud(8000)], force=False)
     v._dispatch(bound, text)
+    time.sleep(0.6)
     assert len(backend.submitted) == 1
     assert backend.submitted[0]['route'] == 'chat'
     assert backend.submitted[0]['text'] == 'what session is selected'
@@ -133,6 +134,7 @@ def test_error_state_is_not_spoken_as_success():
     v, events, _ = voice(audio, backend)
     bound = {'session': 'A', 'generation': 'gen-1', 'pending': None}
     v._dispatch(bound, v._examine(bound, [loud(8000)], force=False))
+    time.sleep(0.6)
     assert audio.speech_calls == []
     statuses = [e.get('text') for e in drain(events) if e['type'] == 'status']
     assert any('502' in (s or '') for s in statuses)

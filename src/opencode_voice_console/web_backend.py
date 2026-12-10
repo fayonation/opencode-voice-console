@@ -13,6 +13,19 @@ from typing import Any
 from .pending_prompts import answer_for, spoken_prompt
 
 
+STATUS_PHRASES = (
+    'status', 'what is happening', "what's happening", 'what are you doing',
+    'what is the worker doing', "what's the worker doing", 'any update',
+    'any progress', 'how is it going', "how's it going", 'progress report',
+    'status report', 'are you working', 'is it done yet',
+)
+
+
+def status_question(text: str) -> bool:
+    clean = ' '.join(text.lower().strip(' ?.!').split())
+    return any(phrase in clean for phrase in STATUS_PHRASES)
+
+
 class WebBackend:
     def __init__(self, client: Any, path: Path, conversation: Any = None):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -183,6 +196,9 @@ class WebBackend:
             if text.lower().strip(' ?.!') in {'what session is selected', 'which session is selected', 'what session are we in'}:
                 self.update(turn_id, 'done', f'The selected session is {info.title}.')
                 return
+            if status_question(text):
+                self.update(turn_id, 'done', self._status_report(session, info))
+                return
             if self.conversation is None:
                 raise RuntimeError('Local conversation adapter is disabled.')
             context = [{'role': m.role, 'text': m.text[:1200]} for m in self.client.recent_text_messages(session, limit=20)]
@@ -217,6 +233,44 @@ class WebBackend:
                 self.update(turn_id, 'accepted', 'Accepted by the selected session.')
         except Exception as exc:
             self.update(turn_id, 'uncertain' if dispatch_started else 'error', str(exc))
+
+    def _status_report(self, session: str, info) -> str:
+        rows = self.history(session)
+        inflight = [r for r in rows if r['state'] in
+                    ('submitting', 'accepted', 'queued', 'running', 'awaiting_user')]
+        finished = [r for r in rows if r['state'] in ('done', 'ambiguous') and r.get('result')]
+        actions = [r for r in finished if r.get('route') == 'action']
+        if actions:
+            finished = actions
+        parts = []
+        if inflight:
+            current = inflight[-1]
+            try:
+                minutes = max(0.0, (time.time() - float(current.get('created_at') or 0)) / 60)
+            except (TypeError, ValueError):
+                minutes = 0.0
+            parts.append(f'The worker is still busy with "{current["text"][:80]}" '
+                         f'({current["state"]}, {minutes:.0f} min).')
+        else:
+            parts.append(f'The worker is idle in {info.title}.')
+        try:
+            recent = self.client.recent_text_messages(session, limit=2)
+        except Exception:
+            recent = []
+        notes = [m.text for m in recent if m.role == 'assistant' and m.text]
+        if notes:
+            parts.append('Latest worker note: ' + ' '.join(notes[-1].split())[:160])
+        if finished:
+            gist = ' '.join(finished[-1]['result'].split())[:220]
+            parts.append(f'Last finished: {gist}')
+        try:
+            waiting = self.pending(session)
+        except Exception:
+            waiting = []
+        if waiting:
+            parts.append('One question is waiting for your answer.' if len(waiting) == 1
+                         else f'{len(waiting)} questions are waiting for your answer.')
+        return ' '.join(parts)
 
     def update(self, turn_id: str, state: str, result: str, result_id: str = '') -> None:
         with self.lock, self.db:

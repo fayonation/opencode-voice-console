@@ -482,7 +482,8 @@ class LocalVoice:
             self._emit("done")
             return
         self._silence_needed = int(SAMPLE_RATE * 0.7)
-        self._watch(bound["session"], turn["id"])
+        threading.Thread(target=self._watch, args=(bound["session"], turn["id"]),
+                         daemon=True).start()
 
     def _dispatch_action(self, payload: dict) -> None:
         try:
@@ -499,7 +500,8 @@ class LocalVoice:
             turn = self.backend.submit(**payload)
             self._silence_needed = int(SAMPLE_RATE * 0.7)
             threading.Thread(target=self._ack, daemon=True).start()
-            self._watch(payload["session"], turn["id"])
+            threading.Thread(target=self._watch, args=(payload["session"], turn["id"]),
+                             daemon=True).start()
         except Exception as exc:
             self._emit("system", text=str(exc))
             self._emit("status", text=str(exc))
@@ -509,11 +511,14 @@ class LocalVoice:
 
     def _watch(self, session: str, turn_id: str) -> None:
         spoken = False
+        self._acked_turn = False
         deadline = time.monotonic() + 900
         self._inflight = deadline
+        first = True
         try:
             while not self._stop.is_set() and time.monotonic() < deadline:
-                time.sleep(.8)
+                time.sleep(.1 if first else .8)
+                first = False
                 try:
                     row = next((r for r in self.backend.history(session) if r["id"] == turn_id), None)
                 except Exception:

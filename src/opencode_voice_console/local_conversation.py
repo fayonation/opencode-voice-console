@@ -64,6 +64,8 @@ class LocalConversation:
             'reasonable defaults for minor unspecified details, rather than asking optional design questions. '
             'Do not ask again for requirements already given. '
             'Never claim work has started/completed or permission has been granted. '
+            'You have no tools: never narrate checking files, reading code, starting servers or running tests. '
+            'If something needs inspecting or doing, hand it to the worker instead of describing it. '
             'Ambiguous/destructive targets require clarification, never infer a target from another session. '
             'For action, request must be the user instruction verbatim and speech must be empty. '
             'Speak naturally in one or two short sentences, no code, paths or internal reasoning. '
