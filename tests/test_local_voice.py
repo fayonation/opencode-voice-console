@@ -111,6 +111,7 @@ def test_session_switch_discards_capture_without_submitting():
 def test_pending_answer_is_bound_to_exact_prompt():
     audio, backend = Audio(), Backend()
     v, events, _ = voice(audio, backend)
+    v._say = lambda text: None
     prompt = {'id': 'p1', 'fingerprint': 'fp1'}
     v._finish({'session': 'A', 'generation': 'gen-1', 'pending': prompt},
               [loud(8000)], force=False)
@@ -127,3 +128,89 @@ def test_error_state_is_not_spoken_as_success():
     assert audio.speech_calls == []
     statuses = [e.get('text') for e in drain(events) if e['type'] == 'status']
     assert any('502' in (s or '') for s in statuses)
+
+
+def test_split_sentences_keeps_abbreviations_and_all_text():
+    from opencode_voice_console.local_voice import split_sentences
+    text = "Mr. Smith built it. Then we added sound, which was loud; and a trail. Done!"
+    parts = split_sentences(text)
+    assert parts[0] == "Mr. Smith built it."
+    assert "".join(parts).replace(" ", "") == text.replace(" ", "")
+    assert len(parts) >= 3
+
+
+def test_speech_starts_after_first_sentence_and_stops_on_interrupt():
+    import io, queue, threading, time, wave
+
+    class Audio2(Audio):
+        def __init__(self):
+            super().__init__()
+            self.synth = []
+
+        def speech(self, text, speed, voice):
+            self.synth.append(text)
+            buffer = io.BytesIO()
+            with wave.open(buffer, 'wb') as handle:
+                handle.setnchannels(1); handle.setsampwidth(2); handle.setframerate(24000)
+                handle.writeframes(b'\x00\x00' * 2400)
+            return buffer.getvalue()
+
+    class Play:
+        def __init__(self):
+            self.jobs = queue.Queue()
+
+        def put(self, job):
+            self.jobs.put(job)
+
+        def get(self, timeout=None):
+            return self.jobs.get(timeout=timeout)
+
+        def get_nowait(self):
+            return self.jobs.get_nowait()
+
+        def join(self):
+            pass
+
+        def task_done(self):
+            pass
+
+    audio, backend = Audio2(), Backend()
+    v, events, _ = voice(audio, backend)
+    v._play = Play()
+    said = []
+    t = threading.Thread(target=v._say, args=("First sentence here. Second sentence follows now.",))
+    t.start()
+    job = v._play.get(timeout=2)
+    assert job[0] == 'stream'
+    first = job[1].get(timeout=5)
+    assert first, 'first sentence audio must arrive before the rest'
+    said.append(audio.synth[0])
+    v.hush()  # interrupt mid-stream
+    t.join(timeout=5)
+    assert not t.is_alive()
+    assert len(audio.synth) <= 2
+    assert said == ['First sentence here.']
+
+
+def test_incomplete_turn_keeps_listening_instead_of_discarding():
+    class SlowAudio(Audio):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def transcribe(self, pcm, final):
+            self.calls += 1
+            if self.calls == 1:
+                return {'complete': False, 'text': ''}
+            return {'complete': True, 'text': 'the rest of my thought'}
+
+    audio, backend = SlowAudio(), Backend()
+    v, events, _ = voice(audio, backend)
+    said = []
+    v._say = said.append
+    bound = {'session': 'A', 'generation': 'gen-1', 'pending': None}
+    clip = [loud(8000)]
+    assert v._finish(bound, clip, force=False) is False
+    assert backend.submitted == [], 'incomplete thought must not dispatch'
+    assert v._finish(bound, clip, force=False) is True
+    assert backend.submitted and backend.submitted[0]['text'] == 'the rest of my thought'

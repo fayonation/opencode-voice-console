@@ -34,6 +34,39 @@ def _rms(pcm16: bytes) -> float:
     return (total / len(samples)) ** 0.5 / 32768.0
 
 
+SENTENCE_END = ("M.", "Mr.", "Mrs.", "Ms.", "Dr.", "vs.", "e.g.", "i.e.", "etc.")
+
+
+def split_sentences(text: str) -> list[str]:
+    """Split spoken text into sentences so audio can start on the first one."""
+    import re
+
+    parts = re.split(r"(?<=[.!?])\s+", text.strip())
+    merged: list[str] = []
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        if merged and (merged[-1].endswith(SENTENCE_END) or len(part) < 3):
+            merged[-1] = merged[-1] + " " + part
+        else:
+            merged.append(part)
+    # Long sentences still stream: split on clause boundaries near 180 chars.
+    out: list[str] = []
+    for sentence in merged:
+        while len(sentence) > 220:
+            cut = max(sentence.rfind(", ", 80, 200), sentence.rfind("; ", 80, 200))
+            if cut < 0:
+                cut = sentence.rfind(" ", 80, 200)
+            if cut < 80:
+                break
+            out.append(sentence[:cut + 1].strip())
+            sentence = sentence[cut + 1:].strip()
+        if sentence:
+            out.append(sentence)
+    return out
+
+
 class LocalVoice:
     def __init__(self, audio, backend, browser: str, events, session_getter,
                  voice: str = "bm_fable", speed: float = 1.0):
@@ -53,6 +86,7 @@ class LocalVoice:
         self._hex_busy = False
         self._stream = None
         self._inflight = 0.0
+        self._speech_cache: dict[tuple[str, str, float], bytes] = {}
 
     # -- lifecycle -------------------------------------------------
     @property
@@ -87,6 +121,11 @@ class LocalVoice:
                 self._play.get_nowait()
             except queue.Empty:
                 break
+            else:
+                try:
+                    self._play.task_done()
+                except Exception:
+                    pass
         self.audio.cancel()
 
     cancel_response = hush
@@ -116,23 +155,35 @@ class LocalVoice:
         text = " ".join(str(text or "").split())
         if not text or not self._capturing():
             return
+        sentences = split_sentences(text[:1200])
+        if not sentences:
+            return
         epoch = self._epoch
-        try:
-            wav = self.audio.speech(text[:900], self.speed, self.voice)
-        except Exception as exc:
-            self._emit("status", text=f"Speech unavailable: {exc}")
-            return
-        if epoch != self._epoch or not wav:
-            return
-        with wave.open(io.BytesIO(wav), "rb") as handle:
-            self._out_rate = handle.getframerate()
-            raw = handle.readframes(handle.getnframes())
+        chunks: queue.Queue = queue.Queue()
+
+        def produce() -> None:
+            for sentence in sentences:
+                if epoch != self._epoch or self._stop.is_set():
+                    break
+                try:
+                    key = (sentence, self.voice, self.speed)
+                    wav = self._speech_cache.get(key)
+                    if wav is None:
+                        wav = self.audio.speech(sentence, self.speed, self.voice)
+                        if wav and len(sentence) <= 60:
+                            self._speech_cache[key] = wav
+                except Exception as exc:
+                    self._emit("status", text=f"Speech unavailable: {exc}")
+                    break
+                if wav and epoch == self._epoch:
+                    chunks.put(wav)
+            chunks.put(None)
+
+        threading.Thread(target=produce, name="loki-tts", daemon=True).start()
         self._emit("assistant_start")
         self._emit("assistant", text=text)
         self._emit("status", text="Speaking…")
-        if epoch != self._epoch:
-            return
-        self._play.put(raw)
+        self._play.put(("stream", chunks, epoch))
         self._play.join()
         self._emit("done")
         if self.running:
@@ -142,17 +193,28 @@ class LocalVoice:
         import sounddevice as sd
         while not self._stop.is_set():
             try:
-                raw = self._play.get(timeout=.1)
+                job = self._play.get(timeout=.1)
             except queue.Empty:
                 continue
             try:
+                chunks, epoch = job[1], job[2]
                 with sd.RawOutputStream(samplerate=self._out_rate, channels=1,
                                         dtype="int16") as out:
-                    step = 960
-                    for offset in range(0, len(raw), step):
-                        if self._stop.is_set():
+                    while True:
+                        wav = chunks.get()
+                        if wav is None:
                             break
-                        out.write(raw[offset:offset + step])
+                        if epoch != self._epoch or self._stop.is_set():
+                            break
+                        with wave.open(io.BytesIO(wav), "rb") as handle:
+                            raw = handle.readframes(handle.getnframes())
+                            rate = handle.getframerate()
+                        if rate != self._out_rate:
+                            self._out_rate = rate
+                        for offset in range(0, len(raw), 960):
+                            if epoch != self._epoch or self._stop.is_set():
+                                break
+                            out.write(raw[offset:offset + 960])
             except Exception as exc:
                 self._emit("status", text=f"Playback failed: {exc}")
             finally:
@@ -233,9 +295,13 @@ class LocalVoice:
             clip.append(block)
             clip_bytes += len(block)
             silence = 0 if voiced else silence + len(block)
-            if silence >= SAMPLE_RATE * .7 and clip_bytes >= 8000:
-                self._finish(bound, clip, force=False)
-                clip.clear(); clip_bytes = 0; bound = None
+            if silence >= SAMPLE_RATE * 1.0 and clip_bytes >= 8000:
+                if self._finish(bound, clip, force=False):
+                    clip.clear(); clip_bytes = 0; bound = None
+                else:
+                    # Not a finished thought: keep the audio and keep listening.
+                    silence = 0
+                    self._emit("status", text="Hearing you…")
             elif clip_bytes >= SAMPLE_RATE * 2 * 55:
                 self._finish(bound, clip, force=True)
                 clip.clear(); clip_bytes = 0; bound = None
@@ -247,25 +313,27 @@ class LocalVoice:
             return None
         return pending[0] if len(pending) == 1 else None
 
-    def _finish(self, bound, clip, force=False) -> None:
+    def _finish(self, bound, clip, force=False) -> bool:
         self._emit("status", text="Thinking…")
         try:
             result = self.audio.transcribe(_to_float32(b"".join(clip)), final=force)
         except Exception as exc:
             self._emit("status", text=f"Recognition failed: {exc}")
             self._emit("done")
-            return
+            return True
         text = str(result.get("text") or "").strip()
-        if not result.get("complete") or not text or not self._capturing():
+        if not result.get("complete"):
+            return False  # the thought is not finished; keep the audio
+        if not text or not self._capturing():
             self._emit("done")
             if self.running:
                 self._emit("status", text="Listening")
-            return
+            return True
         if self._inflight and time.monotonic() < self._inflight:
             # Do not let a second action merge into the first execution.
             self._emit("status", text="Still working on the last request.")
             self._emit("done")
-            return
+            return True
         prompt = bound.get("pending")
         route = "answer" if prompt else "chat"
         payload = {"browser": self.browser, "session": bound["session"],
@@ -294,8 +362,12 @@ class LocalVoice:
             self._emit("system", text=str(exc))
             self._emit("status", text=str(exc))
             self._emit("done")
-            return
+            return True
+        if route == "action":
+            # Tell the user the work was accepted; real progress comes later.
+            threading.Thread(target=self._say, args=("On it.",), daemon=True).start()
         self._watch(bound["session"], turn["id"])
+        return True
 
     def _watch(self, session: str, turn_id: str) -> None:
         spoken = False
