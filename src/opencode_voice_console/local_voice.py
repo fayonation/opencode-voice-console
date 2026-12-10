@@ -137,11 +137,12 @@ class LocalVoice:
         self._hold = None
         # How long to wait after a finished-sounding sentence before acting.
         try:
-            self.hold_seconds = max(0.6, float(os.environ.get('LOKI_HOLD_SECONDS', '2.5')))
+            self.hold_seconds = max(0.6, float(os.environ.get('LOKI_HOLD_SECONDS', '3.0')))
         except ValueError:
-            self.hold_seconds = 2.5
+            self.hold_seconds = 3.0
         self._speech_seconds = 0.0
         self._dispatching = False
+        self._finish_now = False
 
     # -- lifecycle -------------------------------------------------
     @property
@@ -168,6 +169,10 @@ class LocalVoice:
         self._hex_busy = bool(busy)
         if busy:
             self.hush()
+
+    def finish_now(self) -> None:
+        """User says the thought is complete: stop waiting and act on it."""
+        self._finish_now = True
 
     def hush(self) -> None:
         self._epoch += 1
@@ -388,6 +393,15 @@ class LocalVoice:
                 clip.clear(); clip_bytes = 0; bound = None
                 silence = 0
                 self._silence_needed = int(SAMPLE_RATE * 0.7)
+                continue
+            if self._finish_now and clip_bytes >= 8000:
+                self._finish_now = False
+                self._hold = None
+                text = self._examine(bound, clip, force=True)
+                if text:
+                    self._dispatch(bound, text)
+                clip.clear(); clip_bytes = 0; bound = None
+                silence = 0
                 continue
             if silence >= self._silence_needed and clip_bytes >= 8000:
                 outcome = self._examine(bound, clip, force=False)

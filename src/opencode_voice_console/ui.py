@@ -413,6 +413,9 @@ class MainWindow(QMainWindow):
         self.end_voice_btn = QPushButton("End voice")
         self.end_voice_btn.setToolTip("Release the microphone; accepted work continues")
         self.end_voice_btn.clicked.connect(self.stop_voice)
+        self.finish_btn = QPushButton("Done speaking")
+        self.finish_btn.setToolTip("Send what you have said so far, without waiting for silence")
+        self.finish_btn.clicked.connect(self._finish_speaking)
         self.hush_btn = QPushButton("Stop talking")
         self.hush_btn.setToolTip("Silence Loki now without cancelling work")
         self.hush_btn.clicked.connect(self._hush_voice)
@@ -448,6 +451,7 @@ class MainWindow(QMainWindow):
         controls.setSpacing(6)
         controls.addWidget(self.start_voice_btn)
         controls.addWidget(self.mute_btn)
+        controls.addWidget(self.finish_btn)
         controls.addWidget(self.hush_btn)
         controls.addWidget(self.end_voice_btn)
         controls.addSpacing(10)
@@ -586,6 +590,13 @@ class MainWindow(QMainWindow):
             self._panes.setSizes([420, 160])
         else:
             self._panes.setSizes([560, 0])
+
+    def _finish_speaking(self) -> None:
+        if self.voice is not None and hasattr(self.voice, "finish_now"):
+            self.voice.finish_now()
+            self._set_voice_status("Finishing what you said…")
+        else:
+            self._send_typed()
 
     def _hush_voice(self) -> None:
         if self.voice is not None:
