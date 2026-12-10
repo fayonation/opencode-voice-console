@@ -152,3 +152,13 @@ def test_fragment_is_not_dispatched_as_work(tmp_path, monkeypatch):
     backend._converse('browser', 'A', gen, 'frag', 'we were ta')
     assert client.calls == [], 'a clipped fragment must not reach the worker'
     assert 'whole idea' in backend.history('A')[0]['result']
+
+
+def test_second_action_is_refused_while_one_is_in_flight(tmp_path):
+    client = Client()
+    backend = WebBackend(client, tmp_path / 'state.sqlite')
+    gen = backend.select('browser', 'A')
+    backend.submit('browser', 'A', gen, 'first', 'Add a fire power-up to the ball please.')
+    with pytest.raises(ValueError):
+        backend.submit('browser', 'A', gen, 'second', 'Now add a shrinking arena as well.')
+    assert len(client.calls) == 1

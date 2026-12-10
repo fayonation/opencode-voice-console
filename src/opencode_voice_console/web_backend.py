@@ -83,6 +83,17 @@ class WebBackend:
             if route in {'action', 'answer'}:
                 self._local_worker(session)
             prompts = self.client.pending_prompts(session)  # fail closed on API failure
+            if route == 'action':
+                busy = self.db.execute(
+                    "SELECT id,text FROM turns WHERE session=? AND route='action' "
+                    "AND state IN ('submitting','accepted','queued','running','awaiting_user','uncertain') "
+                    "ORDER BY rowid DESC LIMIT 1", (session,)).fetchone()
+                if busy is not None:
+                    # Queuing two actions lets OpenCode merge them into one
+                    # execution and copy its result onto both. Refuse instead.
+                    raise ValueError(
+                        'The worker is still on "' + str(busy['text'])[:60] +
+                        '". Let it finish before starting another task.')
             if route == 'answer':
                 answered = self.db.execute(
                     "SELECT id FROM turns WHERE session=? AND prompt_id=? AND prompt_fingerprint=? "
