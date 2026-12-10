@@ -1,0 +1,175 @@
+"""Loopback-only web host. Starting it does not start audio or models."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse, parse_qs
+
+from .opencode import OpenCodeClient, load_password
+from .web_backend import WebBackend
+
+STATIC = Path(__file__).with_name('web_static')
+
+
+def make_handler(backend, audio=None):
+    import queue
+    from .hex_mic import HexMicWatcher
+    probe = HexMicWatcher(queue.Queue(), threading.Event())
+    hex_state = {'busy': True, 'epoch': 0}
+    def watch_hex():
+        while True:
+            # Treat a failed status probe as unavailable, not permission to listen.
+            import subprocess
+            from .hex_mic import capture_is_active
+            try:
+                result = subprocess.run([probe.hex_path, 'status', '--json'], capture_output=True, text=True, timeout=1)
+                if result.returncode:
+                    raise RuntimeError('Hex status unavailable')
+                busy = capture_is_active(json.loads(result.stdout))
+            except Exception:
+                busy = True
+            if busy:
+                hex_state['epoch'] += 1
+            hex_state['busy'] = busy
+            time.sleep(.15)
+    threading.Thread(target=watch_hex, daemon=True).start()
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass  # No utterances, session IDs or credentials in access logs.
+
+        def send(self, value, status=200):
+            data = json.dumps(value).encode()
+            self.send_response(status)
+            self.headers_out('application/json', len(data))
+            self.wfile.write(data)
+
+        def headers_out(self, kind, size):
+            self.send_header('Content-Type', kind)
+            self.send_header('Content-Length', str(size))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('Content-Security-Policy', "default-src 'self'; connect-src 'self'; media-src 'self' blob: data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'")
+            self.end_headers()
+
+        def safe_host(self):
+            return self.headers.get('Host') in {f'127.0.0.1:{self.server.server_port}', f'localhost:{self.server.server_port}'}
+
+        def do_GET(self):
+            if not self.safe_host():
+                return self.send({'error': 'Invalid host'}, 403)
+            url = urlparse(self.path)
+            try:
+                if url.path == '/api/voices':
+                    return self.send({'voices': audio.voices() if audio else []})
+                if url.path == '/api/hex':
+                    return self.send(dict(hex_state))
+                if url.path == '/api/health':
+                    return self.send({'audio': audio is not None, 'microphone': 'browser opt-in only'})
+                if url.path == '/api/sessions':
+                    return self.send([{'id': s.id, 'title': s.title, 'busy': s.busy, 'model': s.model_label} for s in backend.client.list_sessions()])
+                if url.path == '/api/state':
+                    session = parse_qs(url.query)['session'][0]
+                    info = backend.client.get_session(session)
+                    return self.send({'history': backend.history(session), 'pending': backend.pending(session), 'busy': info.busy, 'title': info.title, 'model': info.model_label, 'messages': [{'role': m.role, 'text': m.text} for m in backend.client.recent_text_messages(session, limit=8)]})
+                names = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascript'), '/capture.js': ('capture.js', 'text/javascript'), '/style.css': ('style.css', 'text/css')}
+                name, kind = names[url.path]
+                data = (STATIC / name).read_bytes()
+                self.send_response(200)
+                self.headers_out(kind, len(data))
+                self.wfile.write(data)
+            except Exception as exc:
+                self.send({'error': str(exc)}, 400)
+
+        def do_POST(self):
+            origin = self.headers.get('Origin')
+            expected = f'http://{self.headers.get("Host")}'
+            if not self.safe_host() or origin != expected or self.headers.get('Content-Type') != 'application/json':
+                return self.send({'error': 'Same-origin JSON required'}, 403)
+            try:
+                size = int(self.headers.get('Content-Length', '0'))
+                maximum = 6_000_000 if self.path == '/api/transcribe' else 65536
+                if not 0 < size <= maximum:
+                    raise ValueError('Invalid request size')
+                data = json.loads(self.rfile.read(size))
+                if self.path == '/api/audio/cancel':
+                    if audio is not None:
+                        audio.cancel()
+                    return self.send({'cancelled': True})
+                if self.path == '/api/gist':
+                    row = next((r for r in backend.history(data['session']) if r['id'] == data['turn_id']), None)
+                    if row is None or row['state'] != 'done':
+                        raise ValueError('No completed result for that exact turn.')
+                    if backend.conversation is None:
+                        raise ValueError('Conversation adapter disabled.')
+                    return self.send({'text': backend.conversation.gist(row['result'], backend.client.get_session(data['session']).title)})
+                if self.path == '/api/new-session':
+                    info = backend.client._json('POST', '/api/session', json={'title': 'Loki conversation', 'model': {'providerID': 'bifrost-local', 'id': os.environ.get('LOKI_LOCAL_MODEL', 'qwen4-35b-a3b-ud-q4-k-xl')}})['data']
+                    return self.send({'id': info['id']})
+                if self.path == '/api/vad':
+                    if audio is None or hex_state['busy']:
+                        return self.send({'speech': False})
+                    import base64
+                    return self.send({'speech': audio.has_speech(base64.b64decode(data['pcm'], validate=True))})
+                if self.path == '/api/transcribe':
+                    if hex_state['busy']:
+                        raise ValueError('Hex has the microphone; utterance discarded.')
+                    capture_epoch = hex_state['epoch']
+                    if audio is None:
+                        raise ValueError('CPU audio adapter is not loaded.')
+                    import base64
+                    result = audio.transcribe(base64.b64decode(data['pcm'], validate=True), bool(data.get('final')))
+                    if hex_state['busy'] or hex_state['epoch'] != capture_epoch:
+                        raise ValueError('Hex used the microphone during recognition; utterance discarded.')
+                    return self.send(result)
+                if self.path == '/api/speech':
+                    if audio is None:
+                        raise ValueError('CPU audio adapter is not loaded.')
+                    import base64
+                    text = str(data['text'])[:1200]
+                    return self.send({'wav': base64.b64encode(audio.speech(text, float(data.get('speed', 1)), str(data.get('voice', 'bm_george')))).decode()})
+                if self.path == '/api/select':
+                    return self.send({'generation': backend.select(data['browser'], data['session'])})
+                if self.path == '/api/turn':
+                    return self.send(backend.submit(**data))
+                self.send({'error': 'Unknown endpoint'}, 404)
+            except Exception as exc:
+                self.send({'error': str(exc)}, 409)
+    return Handler
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--port', type=int, default=8791)
+    parser.add_argument('--state', type=Path, default=Path.home() / '.local/state/opencode-voice-console/web.sqlite3')
+    parser.add_argument('--audio', action='store_true', help='Explicitly load cached CPU ASR, Smart Turn and Kokoro; never opens a microphone')
+    args = parser.parse_args()
+    client = OpenCodeClient(os.environ.get('OPENCODE_URL', 'http://127.0.0.1:49374'), load_password())
+    from .local_conversation import LocalConversation
+    backend = WebBackend(client, args.state, conversation=LocalConversation())
+    audio = None
+    if args.audio:
+        from .web_audio import LocalAudio
+        audio = LocalAudio()
+    def monitor():
+        while True:
+            backend.reconcile()
+            time.sleep(1)
+    threading.Thread(target=monitor, daemon=True).start()
+    server = ThreadingHTTPServer(('127.0.0.1', args.port), make_handler(backend, audio))
+    print(f'Loki web: http://localhost:{args.port} (CPU audio {"loaded" if audio else "off"}; microphone opt-in)', flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        client.close()
+
+
+if __name__ == '__main__':
+    main()

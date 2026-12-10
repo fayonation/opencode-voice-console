@@ -268,18 +268,90 @@ class OpenCodeClient:
         merged = sorted(users + assistant_texts, key=lambda message: message.created)
         return merged[-max(limit, 2):]
 
-    def prompt(self, session_id: str, text: str, delivery: str = "queue") -> dict[str, Any]:
+    def prompt(
+        self, session_id: str, text: str, delivery: str = "queue", *, message_id: str | None = None
+    ) -> dict[str, Any]:
         if delivery not in ("queue", "steer"):
             raise OpenCodeError("delivery must be 'queue' or 'steer'")
         payload = self._json(
             "POST",
             f"/api/session/{session_id}/prompt",
-            json={"text": text, "delivery": delivery},
+            json={"text": text, "delivery": delivery, **({"id": message_id} if message_id else {})},
         )
         return payload.get("data") or {}
 
+    def request_result(self, session_id: str, message_id: str) -> dict[str, Any]:
+        """Resolve an exact delivered input's transcript interval, never by time.
+
+        V2 has no assistant parent ID. An intervening input makes attribution
+        ambiguous; fail closed instead of assigning another request's result.
+        """
+        rows: list[dict[str, Any]] = []
+        params: dict[str, Any] = {"limit": 100, "order": "desc"}
+        for _ in range(20):
+            page = self._json("GET", f"/api/session/{session_id}/message", params=params)
+            batch = page.get("data") or []
+            rows = list(reversed(batch)) + rows
+            if any(row.get("id") == message_id for row in batch):
+                break
+            cursor = (page.get("cursor") or {}).get("next")
+            if not cursor:
+                return {"state": "queued", "text": ""}
+            params = {"limit": 100, "cursor": cursor}
+        else:
+            return {"state": "unresolved", "text": "Request outside correlation window."}
+        start = next((i for i, row in enumerate(rows) if row.get("id") == message_id), None)
+        if start is None:
+            return {"state": "queued", "text": ""}
+        # Several inbox inputs may be consumed into one execution. Without a
+        # parent ID, even the last input cannot own that combined response.
+        for prior in reversed(rows[:start]):
+            if prior.get('type') == 'idle':
+                break
+            if prior.get('type') in ('user', 'synthetic'):
+                return {'state': 'ambiguous', 'text': 'Multiple inputs share an execution; inspect the session transcript.'}
+        result = ""
+        result_id = ""
+        for row in rows[start + 1:]:
+            kind = row.get("type")
+            if kind == "idle":
+                return {"state": "done", "text": result, "message_id": result_id}
+            if kind in ("user", "synthetic", "compaction"):
+                return {"state": "ambiguous", "text": "Another input intervened; inspect the session transcript."}
+            if kind == "assistant":
+                if row.get("error"):
+                    return {"state": "error", "text": str(row["error"])}
+                if (row.get("time") or {}).get("completed") and _message_text(row):
+                    result, result_id = _message_text(row), str(row.get("id") or "")
+                    # A stop message alone is not an execution boundary: queued
+                    # inputs can share one execution. Wait for its durable idle.
+        return {"state": "running", "text": ""}
+
     def interrupt(self, session_id: str) -> None:
         self._request("POST", f"/api/session/{session_id}/interrupt")
+
+    def pending_prompts(self, session_id: str) -> list[dict[str, Any]]:
+        """Questions (forms) and permission requests the session waits on.
+
+        Each row carries `_kind` ("form" or "permission") for `reply_prompt`.
+        """
+        rows: list[dict[str, Any]] = []
+        for kind in ("form", "permission"):
+            payload = self._json("GET", f"/api/session/{session_id}/{kind}")
+            rows += [
+                {**row, "_kind": kind}
+                for row in payload.get("data") or []
+                if isinstance(row, dict) and row.get("id")
+            ]
+        return rows
+
+    def reply_prompt(self, prompt: dict[str, Any], body: dict[str, Any]) -> None:
+        kind = prompt["_kind"]
+        self._request(
+            "POST",
+            f"/api/session/{prompt['sessionID']}/{kind}/{prompt['id']}/reply",
+            json=body,
+        )
 
     def wait_until_idle(self, session_id: str, timeout_s: float = 20.0) -> bool:
         deadline = time.monotonic() + max(0.5, timeout_s)
