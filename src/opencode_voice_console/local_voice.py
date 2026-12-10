@@ -15,6 +15,7 @@ import uuid
 import wave
 
 SAMPLE_RATE = 16000
+import os
 FRAME = 480  # 30 ms
 
 
@@ -50,8 +51,11 @@ def looks_unfinished(text: str) -> bool:
         return True
     if clean.endswith((",", "—", "-", ":", "…")):
         return True
-    last = clean.lower().rstrip(".!?").split()[-1] if clean.split() else ""
-    return last in _DANGLING
+    words = clean.lower().rstrip(".!?").split()
+    if words and words[-1] in _DANGLING:
+        return True
+    tail = set(words[-4:])
+    return bool(tail & {"uh", "um", "er", "hmm", "like", "mean"})
 
 
 SENTENCE_END = ("M.", "Mr.", "Mrs.", "Ms.", "Dr.", "vs.", "e.g.", "i.e.", "etc.")
@@ -118,6 +122,12 @@ class LocalVoice:
         self._speech_cache: dict[tuple[str, str, float], bytes] = {}
         self._silence_needed = int(SAMPLE_RATE * 0.7)
         self._hold = None
+        # How long to wait after a finished-sounding sentence before acting.
+        try:
+            self.hold_seconds = max(0.6, float(os.environ.get('LOKI_HOLD_SECONDS', '1.8')))
+        except ValueError:
+            self.hold_seconds = 1.8
+        self._speech_seconds = 0.0
 
     # -- lifecycle -------------------------------------------------
     @property
@@ -337,6 +347,7 @@ class LocalVoice:
                 preroll = []
                 preroll_bytes = 0
                 silence = 0
+                self._speech_seconds = clip_bytes / (SAMPLE_RATE * 2)
                 self._emit("speech_started")
                 self._emit("status", text="Hearing you…")
                 continue
@@ -347,6 +358,8 @@ class LocalVoice:
                 continue
             clip.append(block)
             clip_bytes += len(block)
+            if voiced:
+                self._speech_seconds = clip_bytes / (SAMPLE_RATE * 2)
             silence = 0 if voiced else silence + len(block)
             if voiced and self._hold is not None:
                 # They carried on: the "finished" guess was wrong.
@@ -370,7 +383,8 @@ class LocalVoice:
                     self._emit("status", text="Hearing you…")
                 elif self._hold is None:
                     # Sounds finished, but confirm they have not paused to think.
-                    self._hold = {"text": outcome, "until": time.monotonic() + .8}
+                    hold = self.hold_seconds + (0.7 if self._speech_seconds > 4 else 0.0)
+                    self._hold = {"text": outcome, "until": time.monotonic() + hold}
                     self._emit("status", text="Hearing you…")
                     silence = 0
             elif clip_bytes >= SAMPLE_RATE * 2 * 55:
