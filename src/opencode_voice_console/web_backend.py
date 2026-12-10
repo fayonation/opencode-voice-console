@@ -178,6 +178,16 @@ class WebBackend:
             history = self.history(session)
             prior = next((i for i, row in enumerate(history) if row['id'] == turn_id), len(history))
             result = self.conversation.respond(text, info.title, history[:prior], context)
+            if result['route'] == 'action':
+                from .local_voice import looks_unfinished
+
+                # A fragment is not a work order. Ask for the whole idea
+                # instead of sending half a sentence to the session.
+                if len(text.split()) < 5 or looks_unfinished(text):
+                    self.update(turn_id, 'done',
+                                'I only caught part of that. Say the whole idea once more '
+                                'and I will start it.')
+                    return
             if result['route'] != 'action':
                 self.update(turn_id, 'done', str(result.get('speech') or 'Could you clarify that?'))
                 return

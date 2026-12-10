@@ -37,6 +37,9 @@ class Backend:
     def pending(self, session):
         return []
 
+    def state(self, session):
+        return {'busy': False}
+
     def submit(self, **payload):
         self.submitted.append(payload)
         row = {'id': payload['turn_id'], 'session': payload['session'],
@@ -230,3 +233,39 @@ def test_dangling_endings_are_not_treated_as_finished():
         assert looks_unfinished(text), text
     for text in ['Add a score display.', 'That looks good!', 'Thanks, done.']:
         assert not looks_unfinished(text), text
+
+
+def test_incomplete_turn_keeps_listening_instead_of_discarding():
+    class SlowAudio(Audio):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def transcribe(self, pcm, final):
+            self.calls += 1
+            if self.calls == 1:
+                return {'complete': False, 'text': ''}
+            return {'complete': True, 'text': 'the rest of my thought'}
+
+    audio, backend = SlowAudio(), Backend()
+    v, events, _ = voice(audio, backend)
+    said = []
+    v._say = said.append
+    bound = {'session': 'A', 'generation': 'gen-1', 'pending': None}
+    clip = [loud(8000)]
+    assert v._examine(bound, clip, force=False) is None
+    assert backend.submitted == [], 'incomplete thought must not dispatch'
+    text = v._examine(bound, clip, force=False)
+    v._dispatch(bound, text)
+    assert backend.submitted and backend.submitted[0]['text'] == 'the rest of my thought'
+
+
+def test_dangling_endings_are_not_treated_as_finished():
+    from opencode_voice_console.local_voice import looks_unfinished
+    for text in ['Okay, so for the next power up, let me think. Um maybe we',
+                 'Okay, so continuing on the uh power ups stuff, uh we were ta',
+                 'I want to add a', 'and then', 'so um', 'maybe we']:
+        assert looks_unfinished(text), text
+    for text in ['Add a score display.', 'That looks good!', 'Thanks, done.']:
+        assert not looks_unfinished(text), text
+

@@ -125,3 +125,30 @@ def test_exact_transcript_interval_not_timestamp():
     rows.insert(2, {'id':'msg_boundary','type':'idle'})
     assert client.request_result('A','msg_b')['text'] == 'B result'
     assert client.request_result('A','msg_missing')['state'] == 'queued'
+
+
+def test_fragment_is_not_dispatched_as_work(tmp_path, monkeypatch):
+    class InlineThread:
+        def __init__(self, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr('opencode_voice_console.web_backend.threading.Thread', InlineThread)
+
+    class Client2(Client):
+        def get_session(self, sid):
+            return SimpleNamespace(id=sid, title=sid, provider='bifrost-local')
+
+        def recent_text_messages(self, sid, limit):
+            return []
+
+    client = Client2()
+    conversation = SimpleNamespace(respond=lambda *a: {'route': 'action', 'speech': ''})
+    backend = WebBackend(client, tmp_path / 'state.sqlite', conversation=conversation)
+    gen = backend.select('browser', 'A')
+    turn = backend.submit('browser', 'A', gen, 'frag', 'we were ta', 'chat')
+    backend._converse('browser', 'A', gen, 'frag', 'we were ta')
+    assert client.calls == [], 'a clipped fragment must not reach the worker'
+    assert 'whole idea' in backend.history('A')[0]['result']

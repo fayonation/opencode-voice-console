@@ -141,6 +141,7 @@ class LocalVoice:
         except ValueError:
             self.hold_seconds = 2.5
         self._speech_seconds = 0.0
+        self._dispatching = False
 
     # -- lifecycle -------------------------------------------------
     @property
@@ -438,6 +439,10 @@ class LocalVoice:
     def _dispatch(self, bound, text: str) -> None:
         prompt = bound.get("pending")
         route = "answer" if prompt else "chat"
+        words = text.split()
+        if route == "action" and (len(words) < 5 or looks_unfinished(text)):
+            # Half-finished fragments must not become worker instructions.
+            route = "chat"
         payload = {"browser": self.browser, "session": bound["session"],
                    "generation": bound["generation"],
                    "turn_id": "dsk-" + uuid.uuid4().hex, "text": text, "route": route}
@@ -445,15 +450,15 @@ class LocalVoice:
             payload["prompt_id"] = prompt["id"]
             payload["fingerprint"] = prompt["fingerprint"]
         if route == "action":
-            deadline = time.monotonic() + 180
-            while not self._stop.is_set() and time.monotonic() < deadline:
-                try:
-                    if not self.backend.state(bound["session"]).get("busy"):
-                        break
-                except Exception:
-                    break
-                self._emit("status", text="Waiting for the worker to finish…")
-                time.sleep(2)
+            # Never block the capture loop on a busy worker: the person keeps
+            # talking while this waits, submits, and reports.
+            if getattr(self, "_dispatching", False):
+                self._emit("status", text="Still finishing the last task.")
+                return
+            self._dispatching = True
+            threading.Thread(target=self._dispatch_action, args=(payload,),
+                             daemon=True).start()
+            return
         self._emit("user", text=text)
         try:
             turn = self.backend.submit(**payload)
@@ -463,9 +468,30 @@ class LocalVoice:
             self._emit("done")
             return
         self._silence_needed = int(SAMPLE_RATE * 0.7)
-        if route == "action":
-            threading.Thread(target=self._ack, daemon=True).start()
         self._watch(bound["session"], turn["id"])
+
+    def _dispatch_action(self, payload: dict) -> None:
+        try:
+            deadline = time.monotonic() + 180
+            while not self._stop.is_set() and time.monotonic() < deadline:
+                try:
+                    if not self.backend.state(payload["session"]).get("busy"):
+                        break
+                except Exception:
+                    break
+                self._emit("status", text="Waiting for the worker to finish…")
+                time.sleep(2)
+            self._emit("user", text=payload["text"])
+            turn = self.backend.submit(**payload)
+            self._silence_needed = int(SAMPLE_RATE * 0.7)
+            threading.Thread(target=self._ack, daemon=True).start()
+            self._watch(payload["session"], turn["id"])
+        except Exception as exc:
+            self._emit("system", text=str(exc))
+            self._emit("status", text=str(exc))
+            self._emit("done")
+        finally:
+            self._dispatching = False
 
     def _watch(self, session: str, turn_id: str) -> None:
         spoken = False
