@@ -35,6 +35,12 @@ def _rms(pcm16: bytes) -> float:
     return (total / len(samples)) ** 0.5 / 32768.0
 
 
+_SHORT_WORDS = {
+    "a", "i", "an", "to", "of", "in", "on", "at", "my", "we", "so", "ok",
+    "no", "yes", "is", "it", "me", "us", "up", "out", "new", "two", "one",
+    "the", "and", "or", "but", "for", "you", "not", "can", "do", "go", "now",
+}
+
 _DANGLING = {
     "uh", "um", "er", "ah", "hmm", "and", "or", "but", "so", "because", "if",
     "when", "while", "with", "without", "for", "to", "of", "at", "in", "on",
@@ -52,10 +58,17 @@ def looks_unfinished(text: str) -> bool:
     if clean.endswith((",", "—", "-", ":", "…")):
         return True
     words = clean.lower().rstrip(".!?").split()
-    if words and words[-1] in _DANGLING:
+    if not words:
+        return True
+    if words[-1] in _DANGLING:
         return True
     tail = set(words[-4:])
-    return bool(tail & {"uh", "um", "er", "hmm", "like", "mean"})
+    if tail & {"uh", "um", "er", "hmm", "like", "mean"}:
+        return True
+    # A very short trailing token is usually a clipped word ("...we were ta").
+    if len(words[-1]) <= 3 and words[-1] not in _SHORT_WORDS:
+        return True
+    return False
 
 
 SENTENCE_END = ("M.", "Mr.", "Mrs.", "Ms.", "Dr.", "vs.", "e.g.", "i.e.", "etc.")
@@ -124,9 +137,9 @@ class LocalVoice:
         self._hold = None
         # How long to wait after a finished-sounding sentence before acting.
         try:
-            self.hold_seconds = max(0.6, float(os.environ.get('LOKI_HOLD_SECONDS', '1.8')))
+            self.hold_seconds = max(0.6, float(os.environ.get('LOKI_HOLD_SECONDS', '2.5')))
         except ValueError:
-            self.hold_seconds = 1.8
+            self.hold_seconds = 2.5
         self._speech_seconds = 0.0
 
     # -- lifecycle -------------------------------------------------
@@ -383,7 +396,7 @@ class LocalVoice:
                     self._emit("status", text="Hearing you…")
                 elif self._hold is None:
                     # Sounds finished, but confirm they have not paused to think.
-                    hold = self.hold_seconds + (0.7 if self._speech_seconds > 4 else 0.0)
+                    hold = self.hold_seconds + (1.0 if self._speech_seconds > 4 else 0.0)
                     self._hold = {"text": outcome, "until": time.monotonic() + hold}
                     self._emit("status", text="Hearing you…")
                     silence = 0
@@ -413,7 +426,7 @@ class LocalVoice:
             return ""
         text = str(result.get("text") or "").strip()
         if not result.get("complete") or looks_unfinished(text):
-            self._silence_needed = int(SAMPLE_RATE * 4.0)
+            self._silence_needed = int(SAMPLE_RATE * 6.0)
             return None
         if not text or not self._capturing():
             self._emit("done")
