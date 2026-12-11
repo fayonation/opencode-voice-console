@@ -589,25 +589,75 @@ class MainWindow(QMainWindow):
         if signature == getattr(self, "_local_history_sig", None):
             return
         self._local_history_sig = signature
-        blocks = []
-        newest = rows[-1]["id"] if rows else None
-        for row in rows[-40:]:
-            who = ("You → worker" if row["route"] == "action"
-                   else f"You → {voice_option(row.get('voice', DEFAULT_VOICE)).label}")
-            state = row["state"]
-            if state in ("error", "uncertain", "ambiguous") and row["id"] != newest:
-                state = f"earlier issue, fixed since — {state}"
-            block = (f"<p><b>{html.escape(who)}</b><br>{html.escape(row['text'])}</p>"
-                     f"<p style='color:#9ca3af'>{html.escape(state)}</p>")
-            if row.get("result"):
-                block += f"<p>{html.escape(row['result'])}</p>"
-            blocks.append(block)
         bar = self.voice_view.verticalScrollBar()
         position = bar.value()
         if not getattr(self, "_user_scrolled_up", False):
             position = -1  # follow the newest entry
-        self.voice_view.setHtml("<hr>".join(blocks) or "<p>Start voice and talk.</p>")
+        self.voice_view.setHtml(self._conversation_html(rows))
+        if position >= 0:
+            bar.setValue(position)
         QTimer.singleShot(0, self._settle_thread_scroll)
+
+    def _conversation_html(self, rows) -> str:
+        """Chat-style cards: who spoke, when, and the state as a coloured chip."""
+        dark = self.dark
+        page = "#0d0d0d" if dark else "#fafafa"
+        you_bg = "#1d1d1d" if dark else "#ffffff"
+        you_border = "#2b2b2b" if dark else "#e2e2e2"
+        reply_bg = "#141414" if dark else "#f2f2f2"
+        muted = "#8b8b8b" if dark else "#6b6b6b"
+        ink = "#e8e8e8" if dark else "#151515"
+        chips = {
+            "done": ("#34d399", "done"),
+            "accepted": ("#fbbf24", "accepted"),
+            "queued": ("#fbbf24", "queued"),
+            "running": ("#fbbf24", "working"),
+            "conversing": ("#60a5fa", "thinking"),
+            "error": ("#f87171", "failed"),
+            "uncertain": ("#f87171", "unconfirmed"),
+            "ambiguous": ("#94a3b8", "unclear"),
+            "cancelled": ("#94a3b8", "cancelled"),
+        }
+        blocks = [f"<body style='background:{page};color:{ink}'>"]
+        if not rows:
+            blocks.append(f"<p style='color:{muted}'><i>Start voice and talk, or type below.</i></p>")
+        newest = rows[-1]["id"] if rows else None
+        for row in rows[-40:]:
+            action = row["route"] == "action"
+            stored = str(row.get("voice") or DEFAULT_VOICE)
+            if ":" in stored:  # Plan B stores "lang:gender"
+                stored = lfm3_persona(stored)
+            name = "Worker" if action else voice_option(stored).label
+            speaker = "You → worker" if action else "You"
+            when = ""
+            try:
+                when = time.strftime("%H:%M", time.localtime(float(row.get("created_at") or 0)))
+            except (TypeError, ValueError):
+                pass
+            state = row["state"]
+            colour, label = chips.get(state, (muted, state))
+            if state in ("error", "uncertain", "ambiguous") and row["id"] != newest:
+                colour, label = muted, f"{label} (earlier)"
+            head = f"<span style='color:{muted};font-size:11px'>{html.escape(speaker)}"
+            if when:
+                head += f" · {when}"
+            head += "</span>"
+            blocks.append(f"<p style='margin:10px 0 3px 0'>{head}</p>")
+            blocks.append(
+                f"<table width='100%' cellspacing='0' cellpadding='9' bgcolor='{you_bg}'>"
+                f"<tr><td style='border:1px solid {you_border}'>{html.escape(row['text'])}</td></tr></table>")
+            if row.get("result") and state != "conversing":
+                blocks.append(
+                    f"<p style='margin:8px 0 3px 0'><span style='color:{muted};font-size:11px'>"
+                    f"{html.escape(name)}</span> <span style='color:{colour};font-size:11px'>· {label}</span></p>")
+                blocks.append(
+                    f"<table width='100%' cellspacing='0' cellpadding='9' bgcolor='{reply_bg}'>"
+                    f"<tr><td>{html.escape(row['result'])}</td></tr></table>")
+            elif action:
+                blocks.append(
+                    f"<p style='margin:6px 0 0 2px'><span style='color:{colour};font-size:11px'>{label}</span></p>")
+        blocks.append("</body>")
+        return "".join(blocks)
 
     def _force_thread_bottom(self) -> None:
         self._user_scrolled_up = False
