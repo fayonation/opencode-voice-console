@@ -8,7 +8,44 @@ Everything on the voice path runs on this machine. OpenCode sessions keep
 their own models, tools and permission model; the voice layer only binds an
 utterance to one session, forwards it verbatim, and narrates what happened.
 
-## Plan B — this branch (`feat/plan-b-duplex-voice`)
+## Plan D — this branch (`feat/plan-d-shared-qwen`)
+
+Loki speaks with Kokoro, hears with Parakeet, and uses the resident Qwen4
+through local admission for short voice turns with thinking off. The intended
+two-slot trial shares that same instance with the coding worker. The desktop
+doesn't start or reconfigure Qwen4; see [BRANCH.md](BRANCH.md) for the slot
+preflight and distinction between the running smoke test and the two-slot trial.
+
+```bash
+systemctl --user start loki-plan-d-desktop.service
+bash scripts/loki-plan-d.sh desktop --show
+```
+
+Click **Start voice** to open the mic. Plan D has its own backend on `8794`.
+
+Every plan also lists in the window's **Plan · X** button: switch the whole
+stack to another plan in one go, load one plan's services without closing the
+current one, or stop a plan. Each step's output is kept in a log with a
+**Copy log** button for pasting errors back to an agent.
+
+## Plan C — separate trial (`feat/plan-c-hybrid-voice`)
+
+The desktop uses warm **Kokoro-82M** for continuous playback, **Parakeet TDT**
+with Silero/Smart Turn for recognition, and Plan B's private **LFM3-1.7B** voice
+brain. It has its own backend on port `8793`, turn history and desktop instance.
+The existing audio service on `8791` and voice brain on `8084` are reused.
+
+Start or raise the installed desktop with:
+
+```bash
+systemctl --user start loki-plan-c-desktop.service
+bash scripts/loki-plan-c.sh desktop --show
+```
+
+Click **Start voice** to open the mic. See [BRANCH.md](BRANCH.md) for the service
+layout and benchmark results.
+
+## Plan B — separate trial (`feat/plan-b-duplex-voice`)
 
 `main` remains **V1**: Kokoro speech, Parakeet recognition, gateway intent. This
 branch keeps V1's session binding, routing, worker watch and UI, and replaces

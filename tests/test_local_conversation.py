@@ -97,3 +97,31 @@ def test_conversation_waits_for_the_gateway_admission_window(monkeypatch):
     monkeypatch.setattr('opencode_voice_console.local_conversation.requests.post', post)
     with pytest.raises(BusyError, match='waiting for local inference'):
         LocalConversation().respond('Hi', 'Test', [], [])
+
+
+def test_shared_qwen_voice_sends_a_short_no_thinking_request(monkeypatch):
+    from types import SimpleNamespace
+
+    import opencode_voice_console.local_conversation as conversation
+
+    monkeypatch.setattr(conversation, "CHAT_URL", "http://127.0.0.1:18081")
+    monkeypatch.setenv("LOKI_SHARED_QWEN", "1")
+    monkeypatch.setenv("LOKI_LOCAL_MODEL", "local-llama/test-qwen")
+    monkeypatch.setenv("LOKI_LOCAL_API_KEY", "test-only")
+    monkeypatch.setenv("LOKI_CHAT_TIMEOUT", "12")
+
+    def post(url, *, headers, json, timeout):
+        assert url == "http://127.0.0.1:18081/v1/chat/completions"
+        assert headers["x-local-priority"] == "lead"
+        assert headers["x-local-deadline-s"] == "12.0"
+        assert json["model"] == "local-llama/test-qwen"
+        assert json["reasoning_effort"] == "none"
+        assert json["chat_template_kwargs"]["enable_thinking"] is False
+        assert json["max_tokens"] == 160
+        assert "response_format" not in json
+        return SimpleNamespace(ok=True, json=lambda: {"choices": [{"message": {
+            "content": '{"route":"chat","speech":"Yes.","request":""}'
+        }}]})
+
+    monkeypatch.setattr(conversation.requests, "post", post)
+    assert conversation.LocalConversation().respond("Can you hear this?", "Test", [], [])["speech"] == "Yes."

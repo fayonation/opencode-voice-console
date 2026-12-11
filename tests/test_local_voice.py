@@ -1,4 +1,5 @@
 import queue
+import threading
 import time
 
 import pytest
@@ -76,6 +77,86 @@ def loud(n=480):
 
 def quiet(n=480):
     return b'\x00\x00' * n
+
+
+@pytest.mark.parametrize("endpoint_available", [True, False])
+def test_streaming_unpunctuated_finals_keep_their_session(monkeypatch, endpoint_available):
+    class Recognizer:
+        def __init__(self, url, events):
+            self.events = events
+
+        def start(self):
+            for text in texts:
+                self.events.put({"type": "asr_final", "text": text})
+
+    texts = ["Yes I want you to implement that", "What did you hear in the recording"]
+    monkeypatch.setattr("opencode_voice_console.streaming_asr.StreamingAsr", Recognizer)
+    backend = Backend()
+    judged = []
+
+    def endpoint(session, text):
+        judged.append((session, text))
+        if not endpoint_available:
+            raise TimeoutError
+        return {"complete": True}
+
+    backend.endpoint = endpoint
+    v, events, _ = voice(Audio(), backend)
+    v._transcript = lambda text, decision, audio="": v._emit(
+        "utterance", text=text, decision=decision, audio=audio)
+    v._prune_audio = lambda: None
+    submitted = queue.Queue()
+    v._dispatch = lambda bound, text: submitted.put((bound, text))
+    worker = threading.Thread(target=v._loop_streaming, args=(queue.Queue(),), daemon=True)
+    worker.start()
+    try:
+        results = [submitted.get(timeout=2) for _ in texts]
+    finally:
+        v._stop.set()
+        worker.join(timeout=1)
+
+    assert sorted(judged) == sorted(("A", text) for text in texts)
+    assert sorted((bound["session"], text) for bound, text in results) == sorted(judged)
+    assert len({bound["turn_id"] for bound, _ in results}) == 2
+    assert [event["text"] for event in drain(events) if event["type"] == "utterance"] == texts
+
+
+def test_streaming_joins_a_continuation_before_the_endpoint_verdict(monkeypatch):
+    first = "Okay, so we were talking about the paddle being able to"
+    second = "Take power ups as well right you implement that"
+    release_judge = threading.Event()
+
+    class Recognizer:
+        def __init__(self, url, events):
+            self.events = events
+
+        def start(self):
+            for text in (first, second):
+                self.events.put({"type": "asr_final", "text": text})
+
+    def endpoint(session, text):
+        release_judge.wait(timeout=2)
+        return {"complete": False}
+
+    monkeypatch.setattr("opencode_voice_console.streaming_asr.StreamingAsr", Recognizer)
+    backend = Backend()
+    backend.endpoint = endpoint
+    v, events, _ = voice(Audio(), backend)
+    v._transcript = lambda text, decision, audio="": v._emit("utterance", decision=decision)
+    v._prune_audio = lambda: None
+    submitted = queue.Queue()
+    v._dispatch = lambda bound, text: submitted.put(text)
+    worker = threading.Thread(target=v._loop_streaming, args=(queue.Queue(),), daemon=True)
+    worker.start()
+    try:
+        assert submitted.get(timeout=1) == f"{first} {second}"
+    finally:
+        v._stop.set()
+        release_judge.set()
+        worker.join(timeout=1)
+    assert submitted.empty()
+    assert [event["decision"] for event in drain(events) if event["type"] == "utterance"] == [
+        "heard", "combined"]
 
 
 def test_one_utterance_submits_once_and_speaks_result():
@@ -276,6 +357,14 @@ def test_dangling_endings_are_not_treated_as_finished():
 
 
 
+def test_batch_recognition_accepts_a_question_ending_in_did():
+    audio = Audio()
+    text = "Okay, what is the last task that we did?"
+    audio.transcribe = lambda pcm, final: {"text": text, "complete": True}
+    v, _, _ = voice(audio, Backend())
+    assert v._examine({"turn_id": "test"}, [loud()], force=True) == text
+
+
 def test_cancel_phrases_stop_the_worker():
     from opencode_voice_console.local_voice import cancel_worker
     for text in ['Stop the worker.', 'cancel that', 'abort the task please', 'stop working']:
@@ -296,7 +385,7 @@ def test_heard_cue_precedes_reply_and_latency_uses_last_voiced_frame(monkeypatch
     v.hold_seconds = 0  # Run the endpoint hold without waiting in real time.
     frames = queue.Queue()
     start = time.monotonic() - 3
-    blocks = [loud()] * 10 + [quiet()] * 12 + [loud()] * 2 + [quiet()] * 13
+    blocks = [loud()] * 10 + [quiet()] * 12 + [loud()] * 2 + [quiet()] * 50
     for index, block in enumerate(blocks):
         frames.put((block, start + index * .03))
     last_voiced = start + 23 * .03
@@ -371,7 +460,7 @@ def test_confirmed_transcript_is_not_sent_for_recognition_again_during_hold(monk
         return transcribe(*args, **kwargs)
 
     class CapturedFrames:
-        blocks = iter([loud()] * 10 + [quiet()] * 30)
+        blocks = iter([loud()] * 10 + [quiet()] * 40)
 
         def get(self, timeout):
             block = next(self.blocks, None)
@@ -472,7 +561,7 @@ def test_buffered_continuation_does_not_send_the_first_fragment():
     audio.transcribe = lambda pcm, final: {'complete': True, 'text': next(transcriptions)}
 
     class CapturedFrames:
-        blocks = iter([loud()] * 10 + [quiet()] * 15 + [loud()] * 10 + [quiet()] * 40)
+        blocks = iter([loud()] * 10 + [quiet()] * 36 + [loud()] * 10 + [quiet()] * 60)
         frame_time = time.monotonic() - 5
 
         def get(self, timeout):
@@ -499,13 +588,16 @@ def test_check_in_is_skipped_when_reply_is_already_available(monkeypatch):
     assert v._play.empty()
 
 
-def test_streaming_engine_audio_plays_chunk_by_chunk(monkeypatch):
-    import threading
+def test_streaming_engine_buffers_before_playback():
+    first_chunk = threading.Event()
+    finish_synthesis = threading.Event()
 
     class StreamingAudio(Audio):
         def speech_chunks(self, text, speed=1.0):
             assert speed in (1.0, 1.15)
             yield b'\x10\x00' * 2400
+            first_chunk.set()
+            assert finish_synthesis.wait(timeout=2)
             yield b'\x10\x00' * 2400
 
         def speech(self, *args):
@@ -537,10 +629,13 @@ def test_streaming_engine_audio_plays_chunk_by_chunk(monkeypatch):
     said.start()
     job = v._play.get(timeout=2)
     assert job[0] == 'stream'
-    item = job[1].get(timeout=2)
-    assert isinstance(item, tuple), 'PCM must reach the player already decoded'
-    assert len(item[0]) == 4800
-    v.hush()
+    try:
+        assert first_chunk.wait(timeout=2)
+        assert job[1].empty(), 'playback must wait for the full reply'
+    finally:
+        finish_synthesis.set()
+    assert job[1].get(timeout=2) == (b'\x10\x00' * 4800,)
+    assert job[1].get(timeout=2) is None
     said.join(2)
     assert not said.is_alive()
 
@@ -554,6 +649,67 @@ def test_engine_voice_sets_accent_and_gender(tmp_path):
     audio.voice = 'en-us:female'
     payload = __import__('json').loads(audio._payload('hello'))
     assert payload['voice'] == 'female' and payload['lang'] == 'en-us'
+
+
+def test_push_to_talk_cues_the_mic_and_ends_the_turn_on_release():
+    import array
+    import io
+    import wave
+
+    from opencode_voice_console.local_voice import PUSH_START_CUE, PUSH_STOP_CUE, LocalVoice
+
+    audio, backend = Audio(), Backend()
+    v, events, _ = voice(audio, backend)
+    v._trace = lambda message: None
+    v.push_start()
+    start_job = v._play.get(timeout=1)
+    pcm, rate = start_job[1].get_nowait()
+    assert (pcm, rate) == (PUSH_START_CUE, 24000)
+    assert not v._finish_now, "holding the key keeps the turn open"
+    v._play.task_done()
+
+    v.push_stop()
+    stop_job = v._play.get(timeout=1)
+    pcm, rate = stop_job[1].get_nowait()
+    assert (pcm, rate) == (PUSH_STOP_CUE, 24000)
+    assert v._finish_now, "release must finish the turn without waiting for silence"
+    v._play.task_done()
+    assert [e["text"] for e in drain(events) if e["type"] == "status"] == [
+        "Listening (push to talk)", "Hearing you…"]
+
+
+def test_kokoro_uses_shared_audio_without_cancelling_it(monkeypatch):
+    from opencode_voice_console.backend_link import KokoroAudio
+
+    calls = []
+
+    def post(path, payload, *, base=None):
+        calls.append((path, payload, base))
+        return {"wav": "YXVkaW8="}
+
+    monkeypatch.setattr("opencode_voice_console.backend_link._post", post)
+    audio = KokoroAudio("http://127.0.0.1:8791/")
+    v, _, _ = voice(audio, Backend())
+    v._play.join = lambda: None
+    text = "The worker is idle. Both paddles can collect orbs."
+    v._say(text)
+    job = v._play.get(timeout=2)
+    assert job[1].get(timeout=2) == b"audio"
+    assert job[1].get(timeout=2) is None
+    audio.cancel()
+    assert calls == [("/api/speech", {"text": text, "speed": v.speed, "voice": v.voice},
+                      "http://127.0.0.1:8791")]
+
+
+def test_fast_readback_uses_worker_result_without_model_round_trip(monkeypatch):
+    from opencode_voice_console.backend_link import HttpBackend
+
+    def unexpected_post(*args, **kwargs):
+        pytest.fail("Plan C completion should not ask an inference endpoint for a summary")
+
+    monkeypatch.setattr("opencode_voice_console.backend_link._post", unexpected_post)
+    result = "**Done.** Both paddles can collect orbs. " + "The full details stay in the card. " * 20
+    assert HttpBackend(fast_readback=True).gist("A", "turn", result) == "Done. Both paddles can collect orbs."
 
 
 def test_streaming_client_resamples_16k_to_the_engine_rate():
@@ -572,3 +728,526 @@ def test_streaming_client_falls_back_when_the_engine_is_missing():
     v = LocalVoice(audio, backend, 'probe', queue.Queue(), lambda: None)
     v.streaming_asr_url = 'ws://127.0.0.1:1/v1/realtime'
     assert v._streaming_ready() is False
+
+
+def test_an_utterance_heard_once_is_not_dropped_when_more_noise_follows():
+    """Regression: 'Exhibits.' was heard, then an empty pass discarded the turn."""
+    import time as _time
+
+    class OnceAudio(Audio):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def transcribe(self, pcm, final):
+            self.calls += 1
+            if self.calls == 1:
+                return {'complete': True, 'text': 'Exhibits.'}
+            return {'complete': True, 'text': ''}
+
+    audio, backend = OnceAudio(), Backend()
+    v, events, _ = voice(audio, backend)
+    v.hold_seconds = 0.6
+
+    class CapturedFrames:
+        blocks = iter([loud()] * 12 + [quiet()] * 12 + [loud()] * 6 + [quiet()] * 90)
+        frame_time = _time.monotonic() - 9
+
+        def get(self, timeout):
+            block = next(self.blocks, None)
+            if block is None:
+                v._stop.set()
+                raise queue.Empty
+            self.frame_time += .03
+            return block, self.frame_time
+
+    v._loop(CapturedFrames())
+    assert [turn['text'] for turn in backend.submitted] == ['Exhibits.'], \
+        'the first recognised text must survive a later empty pass'
+
+
+def test_ptt_mode_keeps_the_microphone_closed_until_the_key_is_held():
+    audio, backend = Audio(), Backend()
+    v, _, _ = voice(audio, backend)
+    v._trace = lambda message: None
+    v.set_mode("ptt")
+    assert v._capturing() is False, "no capture until push to talk starts"
+    v.push_start()
+    assert v._capturing() is True
+    v.push_stop()
+    assert v._capturing() is True, "the held turn must still be able to send"
+    v._ptt_flush = False
+    assert v._capturing() is False
+
+    v.set_mode("live")
+    assert v._capturing() is True
+
+
+def test_a_fragment_is_logged_as_a_fragment_not_a_lost_utterance():
+    class ClippedAudio(Audio):
+        def transcribe(self, pcm, final):
+            return {'complete': True, 'text': 'St.'}
+
+    audio, backend = ClippedAudio(), Backend()
+    v, _, _ = voice(audio, backend)
+    decisions = []
+    v._transcript = lambda text, decision, audio='': decisions.append(decision)
+    assert v._examine({'turn_id': 'x'}, [loud()], force=True) in (None, '')
+    assert decisions == ['fragment'], decisions
+
+
+def test_push_to_talk_does_not_send_early_on_a_pause_and_sends_everything_on_release():
+    """A 22 s hold was cut at the first pause and the rest was lost."""
+    import time as _time
+
+    class LongAudio(Audio):
+        def __init__(self):
+            super().__init__()
+            self.texts = ['Okay, okay. So let', 'Okay, okay. So let us change the paddle speed.']
+
+        def transcribe(self, pcm, final):
+            # Only the forced (release) pass sees the whole thought.
+            if final:
+                return {'complete': True, 'text': self.texts[1]}
+            return {'complete': True, 'text': self.texts[0]}
+
+    audio, backend = LongAudio(), Backend()
+    v, _, _ = voice(audio, backend)
+    v._trace = lambda message: None
+    v.set_mode('ptt')
+    v.push_start()
+
+    class HeldFrames:
+        """Speech, a long pause (2 s), more speech, then release."""
+        blocks = iter([loud()] * 12 + [quiet()] * 70 + [loud()] * 12 + [quiet()] * 20)
+        frame_time = _time.monotonic() - 30
+
+        released = False
+        tail = 0
+
+        def get(self, timeout):
+            block = next(self.blocks, None)
+            if block is None:
+                if not self.released:
+                    # In the app the key release arrives on another thread.
+                    self.released = True
+                    threading.Thread(target=v.push_stop, daemon=True).start()
+                self.tail += 1
+                if self.tail > 12:
+                    v._stop.set()
+                    raise queue.Empty
+                block = quiet()
+            self.frame_time += .03
+            return block, self.frame_time
+
+    v._loop(HeldFrames())
+    assert [turn['text'] for turn in backend.submitted] == [
+        'Okay, okay. So let us change the paddle speed.'
+    ], 'one turn, sent on release, with the complete text'
+
+
+def test_nothing_is_spoken_while_the_key_is_held():
+    import threading
+    import time as _time
+
+    class WavAudio(Audio):
+        def speech(self, text, speed, voice):
+            import io
+            import wave
+            buffer = io.BytesIO()
+            with wave.open(buffer, 'wb') as handle:
+                handle.setparams((1, 2, 24000, 0, 'NONE', 'not compressed'))
+                handle.writeframes(b'\x10\x00' * 2400)
+            return buffer.getvalue()
+
+    written = []
+
+    class Sink:
+        def __init__(self, **options):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def write(self, block):
+            written.append(len(block))
+            return False
+
+    import sys as _sys
+    import types as _types
+
+    fake_sd = _types.SimpleNamespace(RawOutputStream=Sink)
+    previous = _sys.modules.get('sounddevice')
+    _sys.modules['sounddevice'] = fake_sd
+    try:
+        audio, backend = WavAudio(), Backend()
+        v, _, _ = voice(audio, backend)
+        v._out_rate = 24000
+        v.set_mode('ptt')
+        v.push_start()
+        threading.Thread(target=v._play_loop, daemon=True).start()
+        _time.sleep(0.4)          # the start cue is allowed to play
+        written.clear()
+        thread = threading.Thread(target=v._say, args=('Hello there.',), daemon=True)
+        thread.start()
+        _time.sleep(0.4)
+        assert written == [], 'speech must wait while the key is held'
+        v.push_stop()
+        end = _time.monotonic() + 3
+        while _time.monotonic() < end and not written:
+            _time.sleep(0.05)
+        assert written, 'speech plays after release'
+        thread.join(2)
+    finally:
+        if previous is None:
+            _sys.modules.pop('sounddevice', None)
+        else:
+            _sys.modules['sounddevice'] = previous
+
+
+def test_a_held_turn_with_no_speech_closes_the_microphone():
+    """Regression: an empty hold left push to talk listening for ever."""
+    import time as _time
+
+    class Silent(Audio):
+        def transcribe(self, pcm, final):
+            return {'complete': True, 'text': ''}
+
+    audio, backend = Silent(), Backend()
+    v, events, _ = voice(audio, backend)
+    v._trace = lambda message: None
+    v.set_mode('ptt')
+    v.push_start()
+    assert v._capturing() is True
+
+    class Silence:
+        frames = 0
+
+        def get(self, timeout):
+            self.frames += 1
+            if self.frames > 40:
+                v._stop.set()
+                raise queue.Empty
+            if self.frames == 25:
+                v.push_stop()
+            return quiet(), _time.monotonic() + self.frames * .03
+
+    v._loop(Silence())
+    assert v._capturing() is False, 'the microphone must close after the hold'
+    assert v._finish_now is False and v._ptt_flush is False
+    assert not backend.submitted
+
+
+def test_a_second_hold_still_works_after_an_empty_one():
+    import time as _time
+
+    calls = []
+
+    class Audio2(Audio):
+        def transcribe(self, pcm, final):
+            return {'complete': True, 'text': 'second time works'}
+
+    audio, backend = Audio2(), Backend()
+    v, _, _ = voice(audio, backend)
+    v._trace = lambda message: None
+    v.set_mode('ptt')
+
+    class Frames:
+        frames = 0
+        phase = 0
+
+        def get(self, timeout):
+            self.frames += 1
+            if self.frames > 110:
+                v._stop.set()
+                raise queue.Empty
+            if self.frames == 15:
+                v.push_stop()          # first hold: nothing said
+            if self.frames == 40:
+                v.push_start()         # second hold: speech
+            if self.frames == 95:
+                threading.Thread(target=v.push_stop, daemon=True).start()
+            loud_now = 40 <= self.frames <= 70
+            return loud() if loud_now else quiet(), _time.monotonic() + self.frames * .03
+
+    v._loop(Frames())
+    assert [turn['text'] for turn in backend.submitted] == ['second time works']
+
+
+def test_push_to_talk_captures_without_a_speech_detector():
+    """Regression: a quiet VAD decision swallowed a whole held turn."""
+    import time as _time
+
+    class NoVad(Audio):
+        def __init__(self):
+            super().__init__()
+            self.allow_speech = False   # the detector never confirms speech
+
+        def transcribe(self, pcm, final):
+            return {'complete': True, 'text': 'held words'} if final else {'complete': False, 'text': ''}
+
+    audio, backend = NoVad(), Backend()
+    v, _, _ = voice(audio, backend)
+    v._trace = lambda message: None
+    v.set_mode('ptt')
+    v.push_start()
+
+    class Held:
+        frames = 0
+
+        def get(self, timeout):
+            self.frames += 1
+            if self.frames == 20:
+                v.push_stop()
+            if self.frames > 40:
+                v._stop.set()
+                raise queue.Empty
+            return loud(), _time.monotonic() + self.frames * .03
+
+    v._loop(Held())
+    assert [turn['text'] for turn in backend.submitted] == ['held words']
+
+
+def test_release_still_closes_when_the_microphone_goes_quiet():
+    import time as _time
+
+    audio, backend = Audio(), Backend()
+    v, _, _ = voice(audio, backend)
+    v._trace = lambda message: None
+    v.set_mode('ptt')
+    v.push_start()
+
+    class Stops:
+        frames = 0
+
+        def get(self, timeout):
+            self.frames += 1
+            if self.frames == 12:
+                v.push_stop()
+                raise queue.Empty      # device goes silent: no more frames
+            if self.frames > 40:
+                v._stop.set()
+                raise queue.Empty
+            return loud(), _time.monotonic() + self.frames * .03
+
+    v._loop(Stops())
+    assert v._capturing() is False
+    assert v._finish_now is False
+
+
+def test_a_reply_is_spoken_after_the_key_is_released():
+    """Regression: the answer was dropped because the mic was closed.
+
+    In push-to-talk the microphone shuts the moment the key is released, so
+    gating speech on the microphone silenced every reply after the turn.
+    """
+    import time as _time
+
+    class WavAudio(Audio):
+        def speech(self, text, speed, voice):
+            self.speech_calls.append(text)
+            import io
+            import wave
+            buffer = io.BytesIO()
+            with wave.open(buffer, 'wb') as handle:
+                handle.setparams((1, 2, 24000, 0, 'NONE', 'not compressed'))
+                handle.writeframes(b'\x10\x00' * 2400)
+            return buffer.getvalue()
+
+    written = []
+
+    class Sink:
+        def __init__(self, **options):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def write(self, block):
+            written.append(len(block))
+            return False
+
+    import sys as _sys
+    import types as _types
+
+    fake_sd = _types.SimpleNamespace(RawOutputStream=Sink)
+    previous = _sys.modules.get('sounddevice')
+    _sys.modules['sounddevice'] = fake_sd
+    try:
+        audio, backend = WavAudio(), Backend()
+        v, _, _ = voice(audio, backend)
+        v._out_rate = 24000
+        v.set_mode('ptt')
+        # This is the state inside the app after the key is released and the
+        # held turn has been answered.
+        assert v._capturing() is False
+        threading.Thread(target=v._play_loop, daemon=True).start()
+        threading.Thread(target=v._say, args=("The worker is idle.",),
+                         daemon=True).start()
+        end = _time.monotonic() + 3
+        while _time.monotonic() < end and not written:
+            _time.sleep(0.05)
+        assert audio.speech_calls == ["The worker is idle."]
+        assert written, 'the reply must still be spoken with the mic closed'
+    finally:
+        if previous is None:
+            _sys.modules.pop('sounddevice', None)
+        else:
+            _sys.modules['sounddevice'] = previous
+
+
+def test_push_to_talk_reports_levels_and_speech_started():
+    import time as _time
+
+    audio, backend = Audio(), Backend()
+    v, events, _ = voice(audio, backend)
+    v._trace = lambda message: None
+    v.set_mode('ptt')
+    v.push_start()
+
+    class Held:
+        frames = 0
+
+        def get(self, timeout):
+            self.frames += 1
+            if self.frames == 20:
+                v.push_stop()
+            if self.frames > 40:
+                v._stop.set()
+                raise queue.Empty
+            return loud(), _time.monotonic() + self.frames * .03
+
+    v._loop(Held())
+    seen = drain(events)
+    kinds = [event['type'] for event in seen]
+    assert 'speech_started' in kinds
+    assert 'mic_level' in kinds
+
+
+def test_a_punctuated_short_word_is_not_a_clipped_fragment():
+    """Regression: "...at the bottom and the opponent is at the top." was
+    thrown away because "top" is three letters."""
+    from opencode_voice_console.local_voice import looks_unfinished
+    text = ("Okay, how about we try something different? Uh what I want to see is "
+            "that the whole field flips ninety degrees so that the player is at "
+            "the bottom and the opponent is at the top.")
+    assert not looks_unfinished(text, allow_unpunctuated_reference=True)
+    assert looks_unfinished("Okay, so continuing on the uh power ups stuff, uh we were ta")
+
+
+def test_a_held_turn_is_sent_even_when_the_engine_calls_it_incomplete():
+    """Release is the finished signal: only silence may be refused."""
+    import time as _time
+
+    class Partial(Audio):
+        def transcribe(self, pcm, final):
+            return {'complete': False, 'text': 'the field should flip ninety degrees'}
+
+    audio, backend = Partial(), Backend()
+    v, _, _ = voice(audio, backend)
+    v._trace = lambda message: None
+    v.set_mode('ptt')
+    v.push_start()
+
+    class Held:
+        frames = 0
+
+        def get(self, timeout):
+            self.frames += 1
+            if self.frames == 20:
+                v.push_stop()
+            if self.frames > 40:
+                v._stop.set()
+                raise queue.Empty
+            return loud(), _time.monotonic() + self.frames * .03
+
+    v._loop(Held())
+    assert [turn['text'] for turn in backend.submitted] == [
+        'the field should flip ninety degrees'
+    ]
+
+
+def test_a_held_turn_with_a_clipped_sounding_ending_is_still_sent():
+    import time as _time
+
+    class Top(Audio):
+        def transcribe(self, pcm, final):
+            return {'complete': True,
+                    'text': 'put the player at the bottom and the opponent at the top.'}
+
+    audio, backend = Top(), Backend()
+    v, _, _ = voice(audio, backend)
+    v._trace = lambda message: None
+    v.set_mode('ptt')
+    v.push_start()
+
+    class Held:
+        frames = 0
+
+        def get(self, timeout):
+            self.frames += 1
+            if self.frames == 20:
+                v.push_stop()
+            if self.frames > 40:
+                v._stop.set()
+                raise queue.Empty
+            return loud(), _time.monotonic() + self.frames * .03
+
+    v._loop(Held())
+    assert [turn['text'] for turn in backend.submitted] == [
+        'put the player at the bottom and the opponent at the top.'
+    ]
+
+
+def test_a_breath_inside_a_sentence_does_not_start_recognition():
+    """A 0.35 s pause used to trigger a full transcription (2-3 s for a long
+    turn), stalling capture so the real turn end was checked seconds late."""
+    audio, backend = Audio(), Backend()
+    v, _, _ = voice(audio, backend)
+    v.hold_seconds = .1
+    seen = []
+
+    def transcribe(pcm, final):
+        seen.append(len(pcm) / 4 / 16000)
+        return {'complete': True, 'text': 'Tell me about the game and its power-ups.'}
+
+    audio.transcribe = transcribe
+
+    class CapturedFrames:
+        blocks = iter([loud()] * 10 + [quiet()] * 15 + [loud()] * 10 + [quiet()] * 60)
+        frame_time = time.monotonic() - 5
+
+        def get(self, timeout):
+            block = next(self.blocks, None)
+            if block is None:
+                v._stop.set()
+                raise queue.Empty
+            self.frame_time += .03
+            return block, self.frame_time
+
+    v._loop(CapturedFrames())
+    # One check, after the sentence ended: its clip holds both halves.
+    assert len(seen) == 1, seen
+    assert seen[0] > 1.2, seen
+    assert [turn['text'] for turn in backend.submitted] == [
+        'Tell me about the game and its power-ups.']
+
+
+def test_long_think_pauses_are_shortened_only_before_recognition():
+    from opencode_voice_console.local_voice import condense_gaps
+    long_gap = [loud()] * 3 + [quiet()] * 300 + [loud()] * 3
+    assert len(condense_gaps(long_gap)) < len(b''.join(long_gap)) / 2
+    short_gap = [loud()] * 3 + [quiet()] * 20 + [loud()] * 3
+    assert condense_gaps(short_gap) == b''.join(short_gap)
+
+
+def test_going_on_is_a_finished_question():
+    from opencode_voice_console.local_voice import looks_unfinished
+    text = 'So keep me updated please. What is going on?'
+    assert not looks_unfinished(text, allow_unpunctuated_reference=True)

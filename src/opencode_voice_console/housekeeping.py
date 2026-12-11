@@ -12,11 +12,12 @@ older is deleted; nothing is ever uploaded.
 """
 from __future__ import annotations
 
+import os
 import sqlite3
 import time
 from pathlib import Path
 
-STATE = Path.home() / '.local/state/opencode-voice-console'
+STATE = Path(os.environ.get('LOKI_STATE_DIR') or Path.home() / '.local/state/opencode-voice-console')
 AUDIO_DAYS = 2
 LOG_BYTES = 2 * 1024 * 1024
 TURN_DAYS = 30

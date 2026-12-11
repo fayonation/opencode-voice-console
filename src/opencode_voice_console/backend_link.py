@@ -32,8 +32,8 @@ class BackendError(RuntimeError):
     pass
 
 
-def _post(path: str, payload: dict) -> dict:
-    base = _base()
+def _post(path: str, payload: dict, *, base: str | None = None) -> dict:
+    base = base or _base()
     data = json.dumps(payload).encode()
     request = urllib.request.Request(
         base + path, data=data,
@@ -83,21 +83,23 @@ def healthy() -> bool:
 class HttpAudio:
     """Audio endpoints of the same backend the browser client uses."""
 
+    base: str | None = None
+
     def has_speech(self, pcm: bytes) -> bool:
-        reply = _post("/api/vad", {"pcm": base64.b64encode(pcm).decode()})
+        reply = _post("/api/vad", {"pcm": base64.b64encode(pcm).decode()}, base=self.base)
         return bool(reply.get("speech"))
 
     def transcribe(self, pcm: bytes, final: bool) -> dict:
         reply = _post("/api/transcribe", {"pcm": base64.b64encode(pcm).decode(),
-                                          "final": bool(final)})
+                                           "final": bool(final)}, base=self.base)
         return {"complete": bool(reply.get("complete")), "text": str(reply.get("text") or "")}
 
     def speech(self, text: str, speed: float, voice: str) -> bytes:
-        reply = _post("/api/speech", {"text": text, "speed": speed, "voice": voice})
+        reply = _post("/api/speech", {"text": text, "speed": speed, "voice": voice}, base=self.base)
         return base64.b64decode(reply.get("wav") or "")
 
     def ack(self, speed: float, voice: str, *, kind: str = "action") -> bytes:
-        reply = _post("/api/ack", {"speed": speed, "voice": voice, "kind": kind})
+        reply = _post("/api/ack", {"speed": speed, "voice": voice, "kind": kind}, base=self.base)
         return base64.b64decode(reply.get("wav") or "")
 
     def cancel(self) -> None:
@@ -105,6 +107,20 @@ class HttpAudio:
             _post("/api/audio/cancel", {})
         except BackendError:
             pass
+
+
+class KokoroAudio(HttpAudio):
+    """Reuse an already-warm audio service without cancelling another client's speech."""
+
+    whole_reply = True
+    keyword_barge = False  # Silero onset already interrupts; don't run repeated batch ASR over playback.
+
+    def __init__(self, base: str) -> None:
+        self.base = base.rstrip("/")
+
+    def cancel(self) -> None:
+        # LocalVoice discards stale playback by epoch; server cancellation is shared.
+        pass
 
 
 class QwenAudio(HttpAudio):
@@ -275,9 +291,10 @@ class Lfm3Audio(HttpAudio):
 class HttpBackend:
     """Durable conversation surface of the same backend."""
 
-    def __init__(self, browser: str = "desktop"):
+    def __init__(self, browser: str = "desktop", *, fast_readback: bool = False):
         self.browser = browser
         self.voices = []
+        self.fast_readback = fast_readback
 
     # -- session binding ------------------------------------------
     def select(self, browser: str, session: str) -> str:
@@ -307,6 +324,10 @@ class HttpBackend:
         return _post("/api/endpoint", {"session": session, "text": text})
 
     def gist(self, session: str, turn_id: str, result: str) -> str:
+        if self.fast_readback:
+            from .prompts import spoken_gist
+
+            return spoken_gist(result, limit=140)
         try:
             return str(_post("/api/gist", {"session": session, "turn_id": turn_id})["text"])
         except BackendError:

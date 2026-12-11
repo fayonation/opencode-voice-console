@@ -31,10 +31,12 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSplitter,
     QStackedWidget,
     QTextBrowser,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -297,11 +299,15 @@ class MainWindow(QMainWindow):
         self._local_browser = "desktop"
         self._local_backend = None
         self._qwen_audio = None
+        self._kokoro_url = os.environ.get("LOKI_KOKORO_URL", "").rstrip("/")
+        self._shared_qwen = os.environ.get("LOKI_SHARED_QWEN") == "1"
         if config.voice_talker == "local":
             from .backend_link import HttpBackend, Lfm3Audio, QwenAudio
 
-            self._local_backend = HttpBackend()
-            if os.environ.get("LOKI_LFM3_TTS") == "1":
+            self._local_backend = HttpBackend(fast_readback=bool(self._kokoro_url))
+            if self._kokoro_url:
+                self._local_browser = "desktop-plan-d" if self._shared_qwen else "desktop-plan-c"
+            elif os.environ.get("LOKI_LFM3_TTS") == "1":
                 self._local_browser = "desktop-plan-b"
                 self._qwen_audio = Lfm3Audio()
             elif os.environ.get("LOKI_QWEN_TTS") == "1":
@@ -325,6 +331,14 @@ class MainWindow(QMainWindow):
         self._mic_warned = False
         self._last_session_render: tuple[Session | None, list[Message]] = (None, [])
         self.settings = QSettings("opencode-voice-console", "voice-console")
+        # Armed only while the Push to talk mode owns the microphone.
+        self._ptt_armed = False
+        saved_mode = str(self.settings.value("voice_mode", "live"))
+        self._voice_mode = "ptt" if saved_mode == "ptt" else "live"
+        self._ptt_pending = False
+        self._ptt_talking = False
+        self._ptt_restore_focus = None
+        self._ptt_filter_installed = False
         configured_voice = str(self.settings.value("voice_name", "") or "")
         self.voice_name = (
             configured_voice if configured_voice in VOICE_BY_ID else DEFAULT_VOICE
@@ -429,6 +443,7 @@ class MainWindow(QMainWindow):
         self._hex_watcher.start()
         if self._stats_poller is not None:
             self._stats_poller.start()
+        self._start_ptt_watcher()
         QTimer.singleShot(1500, self._warm_engines)
         QTimer.singleShot(4000, self._clean_debug_data)
 
@@ -584,8 +599,20 @@ class MainWindow(QMainWindow):
         self.activity_toggle.setChecked(False)
         self.activity_toggle.toggled.connect(self._toggle_activity)
 
-        self.start_voice_btn = QPushButton("Start voice")
-        self.start_voice_btn.clicked.connect(self.start_voice)
+        # Off / Live / Push to talk: the microphone mode is explicit.
+        self.voice_off_btn = QPushButton("Off")
+        self.voice_off_btn.setToolTip("Release the microphone; accepted work continues")
+        self.voice_off_btn.clicked.connect(self.stop_voice)
+        self.voice_live_btn = QPushButton("Live")
+        self.voice_live_btn.setToolTip("Listen continuously, ending turns on silence")
+        self.voice_live_btn.clicked.connect(lambda: self.start_voice(mode="live"))
+        from .ptt_button import PushToTalkButton
+
+        self.voice_ptt_btn = PushToTalkButton()
+        self.voice_ptt_btn.chosen.connect(lambda: self.start_voice(mode="ptt"))
+        self.voice_ptt_btn.hold_started.connect(self._push_start)
+        self.voice_ptt_btn.hold_ended.connect(self._push_stop)
+        self.start_voice_btn = self.voice_live_btn  # older code paths keep working
         self.stop_voice_btn = QPushButton("Stop")
         self.stop_voice_btn.clicked.connect(self.stop_voice)
         self.end_voice_btn = QPushButton("End")
@@ -645,8 +672,12 @@ class MainWindow(QMainWindow):
         # One bar, three groups: microphone control, voice choice, window.
         # Grouping is what makes it readable; the buttons themselves are the
         # same handlers as before.
-        self.start_voice_btn.setObjectName("primary")
-        transport = self._group(self.start_voice_btn, self.mute_btn, self.finish_btn,
+        self.voice_off_btn.setObjectName("model")
+        self.voice_live_btn.setObjectName("model")
+        self.voice_ptt_btn.setObjectName("model")
+        transport = self._group(self.voice_off_btn, self.voice_live_btn,
+                                self.voice_ptt_btn,
+                                self.mute_btn, self.finish_btn,
                                 self.hush_btn, self.end_voice_btn)
         voice_pick = self._group(self.voice_combo, self.speed_combo, self.preview_btn)
         self.engines_btn.hide()
@@ -744,7 +775,9 @@ class MainWindow(QMainWindow):
             self.pending_box.show()
 
     def _render_local_history(self, rows) -> None:
-        signature = json.dumps([[r["id"], r["state"], r.get("result", "")] for r in rows[-40:]])
+        signature = (self.dark, json.dumps(
+            [[r["id"], r["state"], r.get("result", "")] for r in rows[-40:]]
+        ))
         if signature == getattr(self, "_local_history_sig", None):
             return
         self._local_history_sig = signature
@@ -758,7 +791,7 @@ class MainWindow(QMainWindow):
         self.latest_btn.setVisible(self.voice_view.verticalScrollBar().maximum() > 0)
         if position >= 0:
             bar.setValue(position)
-        QTimer.singleShot(0, self._settle_thread_scroll)
+        QTimer.singleShot(0, lambda: self._settle_thread_scroll(position))
 
     def _anchor_conversation_bottom(self) -> None:
         """Short chats grow upward from the composer, not from the header."""
@@ -851,10 +884,11 @@ class MainWindow(QMainWindow):
         bar = self.voice_view.verticalScrollBar()
         bar.setValue(bar.maximum())
 
-    def _settle_thread_scroll(self) -> None:
+    def _settle_thread_scroll(self, position: int) -> None:
         bar = self.voice_view.verticalScrollBar()
         if getattr(self, "_user_scrolled_up", False):
-            bar.setValue(min(getattr(self, "_pending_position", 0), bar.maximum()))
+            if position >= 0:
+                bar.setValue(min(position, bar.maximum()))
         else:
             bar.setValue(bar.maximum())
 
@@ -890,6 +924,122 @@ class MainWindow(QMainWindow):
         if self.voice is not None:
             self.voice.cancel_response()
         self._set_voice_status("Listening" if self.voice else "Voice idle")
+
+    # -- push to talk ---------------------------------------------
+    def _toggle_ptt(self) -> None:
+        """A click arms or disarms push to talk; the choice is remembered."""
+        self._ptt_armed = not self._ptt_armed
+        self.settings.setValue("push_to_talk", "1" if self._ptt_armed else "0")
+        self._update_ptt_ui()
+        self._set_voice_status(
+            "Push to talk on · hold Super+Space" if self._ptt_armed
+            else "Push to talk off · normal listening")
+
+    def _ptt_buttons(self) -> tuple:
+        return (self.voice_ptt_btn, self.compact_mode.get("ptt"))
+
+    def _begin_talking_guard(self) -> None:
+        """While the mic is held open, typing must not land in the app."""
+        app = QApplication.instance()
+        focused = app.focusWidget() if app is not None else None
+        self._ptt_talking = True
+        if isinstance(focused, (QLineEdit, QTextEdit, QPlainTextEdit, QComboBox)):
+            self._ptt_restore_focus = focused
+            focused.clearFocus()
+        else:
+            self._ptt_restore_focus = None
+        if app is not None and not getattr(self, "_ptt_filter_installed", False):
+            app.installEventFilter(self)
+            self._ptt_filter_installed = True
+
+    def _end_talking_guard(self) -> None:
+        self._ptt_talking = False
+        focused = getattr(self, "_ptt_restore_focus", None)
+        self._ptt_restore_focus = None
+        if focused is not None:
+            QTimer.singleShot(0, focused.setFocus)
+
+    def _push_start(self) -> None:
+        if self.muted:
+            for button in self._ptt_buttons():
+                if button is not None:
+                    button.end_talking()
+            self._set_voice_status("Muted · press Mute to talk", error=True)
+            return
+        if self.voice is None or not getattr(self.voice, "running", False):
+            # Push to talk is an explicit request: bring voice up, then talk.
+            self._ptt_pending = True
+            self._set_voice_status("Starting voice for push to talk…")
+            self._log_ptt("hold with voice off; starting voice")
+            if not getattr(self, "_model_loading", False) and not self._voice_retry_pending:
+                self.start_voice()
+            return
+        # Both views show the same state, whichever control started the turn.
+        self._begin_talking_guard()
+        for button in self._ptt_buttons():
+            if button is not None:
+                button.begin_talking()
+        if hasattr(self.voice, "push_start"):
+            self.voice.push_start()
+
+    def _push_stop(self) -> None:
+        self._end_talking_guard()
+        if getattr(self, "_ptt_pending", False):
+            self._ptt_pending = False
+            self._log_ptt("released before voice was ready")
+        for button in self._ptt_buttons():
+            if button is not None:
+                button.end_talking()
+        if self.voice is not None and hasattr(self.voice, "push_stop"):
+            self.voice.push_stop()
+
+    def _resume_pending_ptt(self) -> None:
+        """A Super hold arrived while voice was still starting: talk now."""
+        if getattr(self, "_ptt_pending", False) and self.voice is not None:
+            self._ptt_pending = False
+            self._log_ptt("voice ready; starting the held turn")
+            self._push_start()
+
+    def _log_ptt(self, message: str) -> None:
+        print(f"[ptt] {message}", file=sys.stderr, flush=True)
+
+    def _start_ptt_watcher(self) -> str:
+        """Watch the Super key even when the window is not focused."""
+        if getattr(self, "_ptt_watcher", None) is not None:
+            return ""
+        from .push_to_talk import SuperWatcher
+
+        self._ptt_events: "queue.Queue[dict]" = queue.Queue()
+        self._ptt_watcher = SuperWatcher(self._ptt_events)
+        self._ptt_watcher.start()
+        self._log_ptt("watching Super+Space")
+        self._ptt_timer = QTimer(self)
+        self._ptt_timer.timeout.connect(self._drain_ptt)
+        self._ptt_timer.start(60)
+        return ""
+
+    def _drain_ptt(self) -> None:
+        while True:
+            try:
+                event = self._ptt_events.get_nowait()
+            except queue.Empty:
+                return
+            kind = event.get("type")
+            if kind == "ptt_start":
+                self._log_ptt(f"super+space held (armed={self._ptt_armed})")
+                if self._ptt_armed:
+                    self._push_start()
+            elif kind == "ptt_stop":
+                self._log_ptt("super+space released")
+                self._push_stop()
+            elif kind == "ptt_unavailable":
+                self._ptt_watcher = None
+                self._set_voice_status(
+                    f"Super key unavailable: {event.get('text')}", error=True)
+                self.voice_ptt_btn.setToolTip(
+                    "Super+Space could not be read; the button still works.\n"
+                    + str(event.get("text")))
+
 
     def _local_ready(self) -> bool:
         if self._local_backend is None:
@@ -987,7 +1137,8 @@ class MainWindow(QMainWindow):
         self.voice_combo.hide()
         self.speed_combo.hide()
         self.preview_btn.hide()
-        self.start_voice_btn.hide()
+        for button in (self.voice_off_btn, self.voice_live_btn, self.voice_ptt_btn):
+            button.hide()
         bar = QWidget()
         layout = QVBoxLayout(bar)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -1133,6 +1284,8 @@ class MainWindow(QMainWindow):
         self.voice.set_card(self._haru_card(active))
 
     def _build_compact(self) -> QWidget:
+        from .ptt_button import PushToTalkButton
+
         card = LokiCard()
         self.compact_card = card
 
@@ -1152,6 +1305,28 @@ class MainWindow(QMainWindow):
         self.compact_status.setToolTip("Wake up")
         self.compact_status.clicked.connect(self._compact_status_click)
         self.compact_status.setGeometry(75, 282, 150, 28)
+
+        self.compact_mode = {}
+        for index, (mode, label, tip) in enumerate((
+            ("off", "Off", "Release the microphone"),
+            ("live", "Live", "Listen continuously; turns end on silence"),
+            ("ptt", "PTT", "Hold to talk; also Super+Space"),
+        )):
+            button = (PushToTalkButton(card, compact=True) if mode == "ptt"
+                      else QPushButton(label, card))
+            button.setObjectName("compactMode")
+            button.setAccessibleName(f"Voice mode {label}")
+            button.setToolTip(tip)
+            button.setGeometry(75 + index * 51, 314, 48, 18)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            if mode == "ptt":
+                button.chosen.connect(lambda: self._compact_mode("ptt"))
+                button.hold_started.connect(self._push_start)
+                button.hold_ended.connect(self._push_stop)
+            else:
+                button.clicked.connect(
+                    lambda _checked=False, chosen=mode: self._compact_mode(chosen))
+            self.compact_mode[mode] = button
 
         self.compact_combo = SessionCombo(card)
         self.compact_combo.setObjectName("compactCombo")
@@ -1206,6 +1381,7 @@ class MainWindow(QMainWindow):
             self.compact_title,
             self.compact_status,
             self.compact_combo,
+            *self.compact_mode.values(),
             self.compact_mic,
             self.compact_expand,
             self.compact_theme,
@@ -1347,7 +1523,10 @@ class MainWindow(QMainWindow):
         session, messages = self._last_session_render
         if session is not None or messages:
             self._render_session(session, messages)
-        self._render_voice()
+        if self.config.voice_talker == "local" and self.active_id:
+            self._render_local_history(getattr(self, "_conversation_rows", None) or [])
+        else:
+            self._render_voice()
         if self._last_stats is not None:
             self._apply_stats(self._last_stats)
         if save:
@@ -1446,6 +1625,46 @@ class MainWindow(QMainWindow):
             QPushButton:hover {{ background: {hover}; }}
             QPushButton:pressed {{ background: {pressed}; }}
             QPushButton:focus {{ border: 2px solid {foreground}; }}
+            """
+        )
+        ptt_armed = "#34d399" if self.dark else "#047857"
+        ptt_talk = "#16a34a" if self.dark else "#047857"
+        mode_font = QFont(MONO_FONT)
+        mode_font.setPixelSize(9)
+        for mode, button in self.compact_mode.items():
+            button.setFont(mode_font)
+            button.setStyleSheet(
+                f"""
+                QPushButton {{
+                    background: transparent;
+                    color: {foreground};
+                    border: 1px solid {foreground};
+                    border-radius: 6px;
+                    padding: 0;
+                    font-family: "{MONO_FONT}";
+                    font-size: 9px;
+                }}
+                QPushButton[live="true"] {{ background: {ptt_talk}; color: #ffffff; border-color: {ptt_talk}; }}
+                QPushButton:hover {{ background: {hover}; }}
+                QPushButton:disabled {{ color: #4b5563; border-color: #4b5563; }}
+                """
+            )
+        # The compact PTT button shows talking in red like the expanded one.
+        self.compact_mode["ptt"].setStyleSheet(
+            f"""
+            QPushButton {{
+                background: transparent;
+                color: {foreground};
+                border: 1px solid {foreground};
+                border-radius: 6px;
+                padding: 0;
+                font-family: "{MONO_FONT}";
+                font-size: 9px;
+            }}
+            QPushButton[ptt="armed"] {{ background: {ptt_talk}; color: #ffffff; border-color: {ptt_talk}; }}
+            QPushButton[ptt="talking"] {{ background: #dc2626; color: #ffffff; border-color: #dc2626; }}
+            QPushButton:hover {{ background: {hover}; }}
+            QPushButton:disabled {{ color: #4b5563; border-color: #4b5563; }}
             """
         )
         for button in (self.compact_theme, self.compact_power):
@@ -1610,6 +1829,15 @@ class MainWindow(QMainWindow):
         obj.style().polish(obj)
 
     def eventFilter(self, obj: Any, event: Any) -> bool:  # noqa: N802
+        if getattr(self, "_ptt_talking", False) and event.type() in (
+                QEvent.Type.KeyPress, QEvent.Type.KeyRelease, QEvent.Type.ShortcutOverride):
+            # While the mic is held open nothing may be typed into the app: the
+            # chord's space must not land in a field, and neither should the
+            # words being spoken reach the filter box. Escape still gets through.
+            if event.type() != QEvent.Type.KeyRelease and event.key() == Qt.Key.Key_Escape:
+                return False
+            event.accept()
+            return True
         if (
             self._compact
             and event.type() == QEvent.Type.MouseButtonPress
@@ -1653,6 +1881,12 @@ class MainWindow(QMainWindow):
             self._set_voice_status("Waking Haru…")
             return
         self.start_voice()
+
+    def _compact_mode(self, mode: str) -> None:
+        if mode == "off":
+            self.stop_voice()
+        else:
+            self.start_voice(mode=mode)
 
     def _compact_mic_click(self) -> None:
         if self.voice is not None and self.voice.running:
@@ -1726,11 +1960,11 @@ class MainWindow(QMainWindow):
         self._apply_mute_state()
         if busy:
             self.wave.set_mode("idle")
-            self.wave_status.setText("Hex has the microphone")
+            self._mirror_status("Hex has the microphone")
             self._status("Hex has the microphone; Loki paused.")
         elif not self.manual_muted:
             self.wave.set_mode("listening" if running else "idle")
-            self.wave_status.setText("Listening" if running else "Voice off")
+            self._mirror_status("Listening" if running else "Voice off")
             self._status("Hex released the microphone; Loki listening.")
 
     def _update_mute_buttons(self) -> None:
@@ -1853,7 +2087,11 @@ class MainWindow(QMainWindow):
         option = voice_option(self.voice_name)
         if self.config.voice_talker == "local":
             self.compact_title.setText(option.label)
-            suffix = f" (Plan B · {self._synth_name()})" if self._qwen_audio is not None else ""
+            suffix = ""
+            if self._kokoro_url:
+                suffix = " (Plan D · Qwen4)" if self._shared_qwen else " (Plan C · Kokoro)"
+            if self._qwen_audio is not None:
+                suffix = f" (Plan B · {self._synth_name()})"
             self.setWindowTitle(option.label if self._compact else f"{option.label} — OpenCode Voice Console{suffix}")
             self.composer.setPlaceholderText(f"Talk to {option.label} or type here…")
             self.hush_btn.setToolTip(f"Silence {option.label} now without cancelling work")
@@ -2659,9 +2897,23 @@ class MainWindow(QMainWindow):
 
     # -- voice ------------------------------------------------------
 
-    def start_voice(self) -> None:
+    def start_voice(self, *, mode: str | None = None) -> None:
+        # Calls that do not name a mode (retry, model ready, wake) keep the mode
+        # the person already chose instead of falling back to Live.
+        mode = mode or getattr(self, "_voice_mode", "live")
+        self._voice_mode = "ptt" if mode == "ptt" else "live"
+        self._ptt_armed = self._voice_mode == "ptt"
+        self.settings.setValue("voice_mode", self._voice_mode)
         self._haru_unloaded = False
         if self.voice is not None and self.voice.running:
+            # Already live: switching mode must take effect immediately, not
+            # require going Off first.
+            if hasattr(self.voice, "set_mode"):
+                self.voice.set_mode(self._voice_mode)
+            self._set_voice_state(True)
+            self._set_voice_status(
+                "Push to talk · hold Super+Space" if self._voice_mode == "ptt"
+                else "Listening")
             return
         self._stop_preview_process()
         if not self.config.opencode_password:
@@ -2757,8 +3009,11 @@ class MainWindow(QMainWindow):
         self._set_voice_status(
             "Hex has the microphone" if self.hex_mic_busy else "Connecting…"
         )
+        if hasattr(self.voice, "set_mode"):
+            self.voice.set_mode(getattr(self, "_voice_mode", "live"))
         self._hex_watcher.interval = 0.8
         self.voice.start()
+        self._resume_pending_ptt()
         self._status("Voice starting…")
 
     def stop_voice(self) -> None:
@@ -2767,20 +3022,47 @@ class MainWindow(QMainWindow):
             self.voice = None
         self.manual_muted = False
         self.muted = False
+        self._ptt_armed = False
+        self._ptt_pending = False
+        # Stopping voice must not leave the keyboard-swalling guard on.
+        self._end_talking_guard()
+        for button in self._ptt_buttons():
+            if button is not None:
+                button.end_talking()
+                button.set_selected(False)
         self._hex_watcher.interval = 3.0
         self._voice_retry_pending = False
         self._set_voice_state(False)
         self._set_voice_status("Voice off")
 
     def _set_voice_state(self, running: bool) -> None:
-        self.start_voice_btn.setText("Live" if running else "Start voice")
-        self.start_voice_btn.setProperty("live", running)
-        self.start_voice_btn.style().unpolish(self.start_voice_btn)
-        self.start_voice_btn.style().polish(self.start_voice_btn)
+        mode = getattr(self, "_voice_mode", "live")
+        chosen = {"live": self.voice_live_btn, "ptt": self.voice_ptt_btn}.get(
+            mode, self.voice_live_btn) if running else self.voice_off_btn
+        for button in (self.voice_off_btn, self.voice_live_btn, self.voice_ptt_btn):
+            button.setProperty("live", button is chosen)
+            button.style().unpolish(button)
+            button.style().polish(button)
+        if hasattr(self.voice_ptt_btn, "set_selected"):
+            self.voice_ptt_btn.set_selected(running and mode == "ptt")
+        if getattr(self, "compact_mode", None):
+            ptt = self.compact_mode.get("ptt")
+            if ptt is not None:
+                ptt.set_selected(running and mode == "ptt")
         if not running:
             self.wave.set_mode("idle")
-            self.wave_status.setText("Voice off")
-        self.start_voice_btn.setEnabled(not running)
+            self._mirror_status("Voice off")
+        # Separate loop variable: reusing `mode` here made the PTT button look
+        # selected in every mode.
+        for key, button in getattr(self, "compact_mode", {}).items():
+            chosen_compact = (key == mode) if running else (key == "off")
+            button.setProperty("live", chosen_compact)
+            button.style().unpolish(button)
+            button.style().polish(button)
+            button.setEnabled(running if key == "off" else True)
+        self.voice_off_btn.setEnabled(running)
+        self.voice_live_btn.setEnabled(True)
+        self.voice_ptt_btn.setEnabled(True)
         self.stop_voice_btn.setEnabled(running)
         self.compact_power.setToolTip("Stop voice" if running else "Start voice")
         self._update_mute_buttons()
@@ -2859,15 +3141,15 @@ class MainWindow(QMainWindow):
 
     def _load_local_audio(self) -> None:
         try:
-            from .backend_link import HttpAudio, healthy
+            from .backend_link import HttpAudio, KokoroAudio, healthy
 
-            if not healthy() and self._qwen_audio is not None:
+            if not healthy() and (self._qwen_audio is not None or self._kokoro_url):
                 # Recover before complaining: the backend is a systemd unit.
                 from .engine_panel import control
                 from .backend_link import _base
 
                 self._status("Backend is down; starting it…")
-                control("loki-plan-b-web.service", "start")
+                control(os.environ.get("LOKI_BACKEND_UNIT", "loki-plan-b-web.service"), "start")
                 for _ in range(20):
                     if healthy():
                         break
@@ -2891,7 +3173,7 @@ class MainWindow(QMainWindow):
                     raise RuntimeError(
                         "Loki's local backend did not start; see web-host.log."
                     )
-            audio = self._qwen_audio or HttpAudio()
+            audio = KokoroAudio(self._kokoro_url) if self._kokoro_url else self._qwen_audio or HttpAudio()
         except Exception as exc:
             self._model_loading = False
             self._local_loading = False
@@ -3108,6 +3390,15 @@ class MainWindow(QMainWindow):
         except OSError:
             return False
 
+    def _mirror_status(self, text: str) -> None:
+        """Show a status beside the wave only when the header does not say it.
+
+        Both used to print the same words ("Hearing you…"), which read as
+        duplicated state.
+        """
+        self.wave_status.setText(text)
+        self.wave_status.setVisible(text.strip() != self.voice_status.text().strip())
+
     def _drain_voice(self) -> None:
         while True:
             try:
@@ -3139,7 +3430,7 @@ class MainWindow(QMainWindow):
                     self.wave.set_mode("listening")
                 elif "voice off" in lowered or "stopped" in lowered:
                     self.wave.set_mode("idle")
-                self.wave_status.setText(text)
+                self._mirror_status(text)
                 if text == "Listening":
                     self._voice_retries = 0
                     self._voice_retry_pending = False
@@ -3250,8 +3541,14 @@ class MainWindow(QMainWindow):
                 else:
                     self._set_voice_status("Hearing you…")
             elif kind == "done":
-                self.wave.set_mode("listening" if self.voice else "idle")
-                self._set_voice_status("Listening")
+                if getattr(self, "_voice_mode", "live") == "ptt":
+                    # The microphone is closed between holds; do not pretend
+                    # to be listening.
+                    self.wave.set_mode("idle")
+                    self._set_voice_status("Push to talk · hold Super+Space")
+                else:
+                    self.wave.set_mode("listening" if self.voice else "idle")
+                    self._set_voice_status("Listening")
             elif kind == "warning":
                 self._status(str(event.get("text") or ""), error=True)
             elif kind == "error":
@@ -3450,6 +3747,12 @@ class MainWindow(QMainWindow):
                 return
             if "hearing" not in self.voice_status.text().lower():
                 return
+            if (getattr(self, "_voice_mode", "live") == "ptt"
+                    and self.voice is not None
+                    and getattr(self.voice, "_push", False)):
+                # Still holding the key: the turn ends on release, not on a
+                # pause, so the status must stay in "Hearing you".
+                return
             label = ""
             if self.voice is not None and getattr(self.voice, "_session_label", ""):
                 label = " · " + str(self.voice._session_label)
@@ -3461,6 +3764,11 @@ class MainWindow(QMainWindow):
         if "hearing" not in text.lower():
             self._hearing_token = getattr(self, "_hearing_token", 0) + 1
         display = text
+        if (getattr(self, "_voice_mode", "live") == "ptt"
+                and self.voice is not None and self.voice.running
+                and not getattr(self.voice, "_push", False)
+                and text in ("Listening", "Voice connected")):
+            display = "Push to talk · hold Super+Space"
         if self.hex_mic_busy and text in ("Listening", "Voice connected"):
             display = "Hex has the microphone"
         elif self.manual_muted and text in ("Listening", "Voice connected"):
@@ -3589,15 +3897,20 @@ class MainWindow(QMainWindow):
             return
         if getattr(self, "hex_mic_busy", False):
             return
+        capturing = getattr(self.voice, "_capturing", None)
+        if callable(capturing) and not capturing():
+            # Push to talk keeps the microphone closed between holds; that is
+            # not a dead microphone. A genuinely dead device still reports.
+            return
         last = getattr(self, "_last_mic_at", 0.0)
         quiet_for = time.monotonic() - last if last else 999
         if quiet_for > 3.0 and not getattr(self, "_mic_warned", False):
             self._mic_warned = True
-            self.wave_status.setText("No microphone signal")
+            self._mirror_status("No microphone signal")
             self._status("No microphone signal yet — check the input device.", error=True)
         elif quiet_for < 1.0 and getattr(self, "_mic_warned", False):
             self._mic_warned = False
-            self.wave_status.setText("Listening")
+            self._mirror_status("Listening")
 
     def _tick_activity(self) -> None:
         self._refresh_active_messages()
@@ -3948,6 +4261,9 @@ QPushButton[hovered="true"] { background: #000000; color: #ffffff; }
 QFrame#seg QPushButton:hover { background: #000000; }
 QFrame#seg QPushButton#primary { background: #f5f5f5; color: #111111; font-weight: 600; }
 QFrame#seg QPushButton#primary[live="true"] { background: #16a34a; color: #06170c; }
+QFrame#seg QPushButton#model[live="true"] { background: #16a34a; color: #06170c; font-weight: 600; }
+QFrame#seg QPushButton[ptt="armed"] { background: #16a34a; color: #06170c; font-weight: 600; }
+QFrame#seg QPushButton[ptt="talking"] { background: #dc2626; color: #ffffff; font-weight: 600; }
 QFrame#seg QPushButton#primary:hover { background: #ffffff; }
 QFrame#seg QComboBox { border: none; background: transparent; }
 QPushButton:hover { background: #000000; border-color: #f5f5f5; }
@@ -3996,6 +4312,9 @@ QPushButton[hovered="true"] { background: #111111; color: #ffffff; }
 QFrame#seg QPushButton:hover { background: #111111; color: #ffffff; }
 QFrame#seg QPushButton#primary { background: #111111; color: #ffffff; font-weight: 600; }
 QFrame#seg QPushButton#primary[live="true"] { background: #16a34a; color: #ffffff; }
+QFrame#seg QPushButton#model[live="true"] { background: #047857; color: #ffffff; font-weight: 600; }
+QFrame#seg QPushButton[ptt="armed"] { background: #047857; color: #ffffff; font-weight: 600; }
+QFrame#seg QPushButton[ptt="talking"] { background: #b91c1c; color: #ffffff; font-weight: 600; }
 QFrame#seg QComboBox { border: none; background: transparent; padding: 4px 6px; }
 QPushButton:hover { background: #111111; color: #ffffff; }
 QPushButton:disabled { color: #9ca3af; background: #eeeeee; }

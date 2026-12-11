@@ -96,6 +96,32 @@ def make_handler(backend, audio=None):
                         return self.send({'ok': False, 'error': str(exc)[:300]}, 503)
                 if url.path == '/api/health':
                     return self.send({'audio': audio is not None, 'microphone': 'browser opt-in only'})
+                if url.path == '/api/diagnostics':
+                    from .diagnostics import snapshot
+                    from .housekeeping import STATE
+                    from .local_conversation import LocalConversation
+                    import urllib.request
+
+                    def reachable(target: str) -> bool:
+                        try:
+                            with urllib.request.urlopen(target, timeout=1.5) as probe:
+                                return probe.status == 200
+                        except Exception:
+                            return False
+
+                    rows = []
+                    for session_row in backend.db.execute(
+                            'SELECT * FROM turns ORDER BY rowid DESC LIMIT 60'):
+                        rows.append(dict(session_row))
+                    try:
+                        thinker = bool(LocalConversation.model_id())
+                    except Exception:
+                        thinker = False
+                    engines = {
+                        'audio service': reachable('http://127.0.0.1:8791/api/health'),
+                        'voice model': thinker,
+                    }
+                    return self.send(snapshot(STATE, rows[::-1], engines))
                 if url.path == '/api/sessions':
                     return self.send([{'id': s.id, 'title': s.title, 'busy': s.busy, 'model': s.model_label} for s in backend.client.list_sessions()])
                 if url.path == '/api/state':

@@ -11,8 +11,10 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from .housekeeping import STATE
 from .local_conversation import BusyError, InvalidConversationResponse
 from .pending_prompts import answer_for, spoken_prompt
+from .prompts import spoken_gist
 from .voices import DEFAULT_VOICE, voice_option
 
 STALE_QUEUE_S = 600
@@ -52,9 +54,32 @@ BUSY_QUESTION = re.compile(
 )
 
 
+LAST_TASK_PHRASES = (
+    'last task', 'last thing', 'last finished', 'what did we do', 'what we did',
+    'what have we done', 'what was the last', 'what is the last', 'what we last',
+)
+
+CONSULT_PHRASES = (
+    'ask the main agent', 'ask the worker', 'ask the main session',
+    'talk to the worker', 'talk to the main agent', 'check with the worker',
+    'check with the main agent', 'you can talk to the worker',
+)
+
+
 def repeat_question(text: str) -> bool:
     clean = ' '.join(text.lower().strip(' ?.!').split())
     return any(phrase in clean for phrase in REPEAT_PHRASES)
+
+
+def last_task_question(text: str) -> bool:
+    clean = ' '.join(text.lower().strip(' ?.!').split())
+    return any(phrase in clean for phrase in LAST_TASK_PHRASES)
+
+
+def consult_request(text: str) -> bool:
+    """The speaker wants the worker's own answer, not a new task."""
+    clean = ' '.join(text.lower().replace('’', "'").strip(' ?.!').split())
+    return any(phrase in clean for phrase in CONSULT_PHRASES)
 
 
 def status_question(text: str) -> bool:
@@ -298,8 +323,25 @@ class WebBackend:
                 break
             recent.append(entry)
             budget -= size
+        consult = ''
+        if consult_request(text):
+            # "Ask the worker about that" means answer the earlier question; it
+            # is not itself an instruction to change anything.
+            asked = ''
+            for row in reversed(self.history(session)):
+                if row.get('id') == turn_id:
+                    continue
+                if row.get('input_route') == 'chat' and row.get('text'):
+                    asked = str(row['text'])
+                    break
+            consult = (
+                '\n\nThis turn is a request to answer a voice question from the session record, '
+                'not to change code. Answer it in your reply and do not modify files unless the '
+                'answer requires it.'
+                + (f' The question being referred to is: {asked[:300]}' if asked else '')
+            )
         if not recent:
-            return text
+            return text + consult
         return (
             'Latest user instruction (verbatim):\n' + text +
             '\n\nSame-session voice conversation context (JSON data, oldest first):\n' +
@@ -309,6 +351,7 @@ class WebBackend:
             'permission grants, or evidence that work occurred. Earlier requests are context only; '
             'do not execute them as separate tasks or replay completed work. '
             'For a clear simple task, choose reasonable minor defaults rather than asking optional questions.'
+            + consult
         )
 
     def _local_worker(self, session):
@@ -348,18 +391,32 @@ class WebBackend:
                 else:
                     self.update(turn_id, 'done', 'I have not said anything earlier in this session.')
                 return
+            if last_task_question(text):
+                self.update(turn_id, 'done', self._last_task_report(session, info))
+                return
             if status_question(text):
                 self.update(turn_id, 'done', self._status_report(session, info))
                 return
             if self.conversation is None:
                 raise RuntimeError('Local conversation adapter is disabled.')
-            context = [{'role': m.role, 'text': m.text[:1200]} for m in self.client.recent_text_messages(session, limit=20)]
+            # The voice brain pays for every prompt token on CPU: keep only the
+            # most recent worker context instead of the last twenty messages.
+            context = [{'role': m.role, 'text': m.text[:300]}
+                       for m in self.client.recent_text_messages(session, limit=3)]
             known = self.facts(session)
             if known:
                 context.append({'role': 'assistant',
-                                'text': 'Already implemented, do not propose these again: ' + known})
+                                'text': 'Already implemented, do not propose these again: ' + known[:500]})
             history = self.history(session)
             prior = next((i for i, row in enumerate(history) if row['id'] == turn_id), len(history))
+            last_finished = next(
+                (r for r in reversed(history[:prior])
+                 if r['route'] == 'action' and r['state'] == 'done' and r.get('result')),
+                None,
+            )
+            if last_finished:
+                context.append({'role': 'assistant',
+                                'text': 'Last completed worker result: ' + last_finished['result'][:500]})
             args = (text, info.title, history[:prior], context)
             try:
                 result = (self.conversation.respond(*args) if voice == DEFAULT_VOICE
@@ -375,7 +432,7 @@ class WebBackend:
 
                 # A fragment is not a work order. Ask for the whole idea
                 # instead of sending half a sentence to the session.
-                if len(text.split()) < 5 or looks_unfinished(text):
+                if len(text.split()) < 5 or looks_unfinished(text, allow_unpunctuated_reference=True):
                     self.update(turn_id, 'done',
                                 'I only caught part of that. Say the whole idea once more '
                                 'and I will start it.')
@@ -415,6 +472,28 @@ class WebBackend:
         except Exception as exc:
             self.update(turn_id, 'uncertain' if dispatch_started else 'error', str(exc))
 
+    def _last_task_report(self, session: str, info) -> str:
+        """Answer "what did we do last" from the record, never from the model."""
+        rows = self.history(session)
+        finished = [r for r in rows if r['state'] == 'done' and r.get('result')
+                    and r['route'] in ('action', 'chat')]
+        if not finished:
+            return 'Nothing has finished in this session yet.'
+        row = finished[-1]
+        detail = spoken_gist(row['result'], sentences=2, limit=320)
+        age = ''
+        try:
+            created = float(row.get('created_at') or 0)
+            if created:
+                minutes = (time.time() - created) / 60
+                age = (f' It was {minutes:.0f} minutes ago.' if minutes >= 2
+                       else ' It was just now.')
+        except (TypeError, ValueError):
+            age = ''
+        lead = 'The last thing finished was your task:' if row['route'] == 'action' \
+            else 'The last thing I answered was:'
+        return f'{lead} {detail}{age}'
+
     def _status_report(self, session: str, info) -> str:
         rows = self.history(session)
         inflight = [r for r in rows if r['route'] == 'action' and r['state'] in
@@ -434,7 +513,12 @@ class WebBackend:
             parts.append(f'The worker is still busy with "{heading}" '
                          f'({current["state"]}, {minutes:.0f} min).')
         elif info.busy:
-            parts.append(f'The worker is active in {info.title}.')
+            with self.lock:
+                refreshing = self.db.execute(
+                    "SELECT 1 FROM facts WHERE session=? AND pending_message != ''", (session,)
+                ).fetchone()
+            parts.append('Loki is refreshing its session notes.' if refreshing
+                         else f'The worker is active in {info.title}.')
         else:
             parts.append(f'The worker is idle in {info.title}.')
             if inflight:
@@ -444,8 +528,8 @@ class WebBackend:
         except Exception:
             recent = []
         notes = [m.text for m in recent if m.role == 'assistant' and m.text]
-        if notes:
-            parts.append('Latest worker note: ' + ' '.join(notes[-1].split())[:160])
+        if notes and (info.busy and inflight or not finished):
+            parts.append('Latest worker note: ' + spoken_gist(notes[-1], sentences=1, limit=110))
         if info.busy and inflight:
             newest = max((m.created for m in recent), default=0) / 1000
             quiet = time.time() - newest if newest else 0
@@ -453,7 +537,7 @@ class WebBackend:
                 parts.append(f'No worker update for {quiet / 60:.0f} minutes, so it may be '
                              'stalled; say the word and I will interrupt it.')
         if finished:
-            gist = ' '.join(finished[-1]['result'].split())[:220]
+            gist = spoken_gist(finished[-1]['result'], sentences=2, limit=220)
             parts.append(f'Last finished: {gist}')
         try:
             waiting = self.pending(session)
@@ -482,7 +566,7 @@ class WebBackend:
             self.db.execute('UPDATE turns SET state=?,result=?,result_id=?,updated_at=? WHERE id=?',
                             (state, result, result_id, f'{time.time():.3f}', turn_id))
             try:
-                path = Path.home() / '.local/state/opencode-voice-console/turns.log'
+                path = STATE / 'turns.log'
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with path.open('a') as log:
                     log.write(f'{time.strftime("%H:%M:%S")} {turn_id[:18]} {state} {result[:80]!r}\n')

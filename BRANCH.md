@@ -1,6 +1,223 @@
 # Loki — voice experience recovery and experiment plan
 
-## Plan B — current configuration (Dec 11)
+## Plan D — one Qwen4 (`feat/plan-d-shared-qwen`)
+
+Plan D keeps Plan C's Kokoro and Parakeet audio service on `8791`. The desktop
+and its separate backend use `loki-plan-d-desktop.service` and
+`loki-plan-d-web.service` (`8794`). Conversation and the OpenCode worker both
+use the existing Qwen4 Heretic v2 through local-admit (`18081`). Only Loki's
+requests use `reasoning_effort: none`, a 160-token output cap, a short prompt,
+and a 12-second admission deadline. The worker's model and effort are its own.
+
+The two-slot target is **two shared concurrent requests**, not reserved
+engine slots. Loki asks for lead queue priority; it does not preempt a running
+request. The saved Strata profile `loki-plan-d` points at the current model
+configuration with `parallel=2`. `strata serve --profile loki-plan-d --plan`
+maps it to engine `--batch 2` without loading anything. The existing
+`local-model` Strata row passes `args` to the launch command; a two-slot launch
+uses `["--parallel", "2"]` and should report `"slots": 2` to local-admit
+after the engine confirms the capacity. The current running process and
+admission gate still have one slot. A two-slot launch needs an owner-controlled
+Strata restart and a fit check; the current model leaves about 1 GiB of VRAM
+free, so the existing 262K context is not assumed to fit twice. Admission can
+also reduce effective slots when throughput drops.
+
+Acceptance: through `18081`, start a bounded coding-shaped request and send a
+short Loki turn after it starts generating. Verify that both stream before the
+first finishes and record voice time to first audio and worker tokens/second.
+An idle voice reply or two accepted HTTP requests alone do not prove overlap.
+
+**General Live Chat** is the separate, working two-model preset for Plans B/C.
+It manages the existing Qwen4 and starts the fixed-port CPU LFM3 companion
+(`loki-plan-b-chat.service`, `8084`) if needed. The companion stays outside the
+coding gateway and stays available to B/C when the preset is unloaded.
+
+### Monitoring (token-economical)
+
+`GET /api/diagnostics` on the Plan D backend computes a small snapshot locally:
+recent turn failures (error, uncertain, ambiguous, cancelled, a chat turn over
+five minutes), a trailing utterance that was heard but never sent, reply
+stutter (playback gaps ≥ 0.35 s), audio device underruns, a turn end that
+waited six seconds or more, and whether the audio service or the voice model
+is down. It parses the app's own logs, so a check costs no model tokens.
+
+The automation **Loki Plan D monitor (alerts only)** runs that check once a
+minute in Code Mode and sends nothing while the snapshot is healthy. It sends
+one short line when a problem appears, and stays quiet about the same problem
+for 30 minutes. The older turn-by-turn monitors are paused: they echoed every
+finished turn and repeated the whole backlog.
+
+### Plan switcher (in the window)
+
+The header has a **Plan · X** button next to **All**. It opens a Plan profiles
+window listing Plans B, C and D with their state, and three actions per plan:
+
+- **Switch to this plan** — one go: stop the other plans' units (stops happen
+  first so ports and the microphone are freed), load Qwen4 if the plan needs it,
+  start this plan's units, then open its window.
+- **Load** — start only this plan's services (no window) after stopping the
+  others, so a forgotten previous plan cannot stay resident.
+- **Stop plan** — stop this plan's services and its window.
+
+The same rule is enforced by systemd itself: every unit of a plan carries
+`Conflicts=` against the units of the other plans. Starting Plan B from the
+tray, a shortcut or `systemctl --user start` therefore stops Plan D's window
+and backend first, so two plans can never share the microphone or a port. Plan
+B now has a persistent desktop unit (`loki-plan-b-desktop.service`) and its own
+launcher (`scripts/loki-plan-b.sh` in that checkout) so it can be managed the
+same way as C and D.
+
+Every step is listed in a log with its exact command result, and **Copy log**
+puts it on the clipboard for pasting into an agent. A failed unload stops the
+switch instead of starting the new plan on top of a busy port. `LOKI_PROFILE`
+tells the window which plan it is; the launchers set `c` or `d`.
+
+### Push to talk
+
+Hold **Super+Space** (either Meta key plus Space) and talk; release either key to
+send. Super alone is ignored, so the desktop launcher shortcut still works, and
+a bounced release cannot restart the same turn. The keys are read from the
+kernel input devices (udev `uaccess` tag, added by
+`/etc/udev/rules.d/70-loki-push-to-talk.rules`), so it works while the window is
+in the background. A rising cue marks the open mic and a falling cue the end;
+release finishes the turn immediately instead of waiting for silence.
+
+While the mic is held open the app takes no typing: the focused field loses
+focus, and key presses are swallowed application-wide, so the chord's space and
+any words typed at the keyboard never reach the filter box or composer. Focus
+returns on release. Escape still passes through.
+
+Voice has three explicit modes in the transport row: **Off**, **Live** (continuous
+listening, turns end on silence) and **Push to talk** (the microphone is closed
+until Super+Space or the PTT button is held). The chosen mode is highlighted,
+and the mode is applied to the voice client as it starts.
+
+The **Push to talk · Super+Space** mode button is also the hold control, in both
+views: click it to select that mode, hold it (or hold Super+Space) to talk. It is
+green while selected and turns red for as long as the microphone is actually
+held open. There is no separate hold button, so the transport row keeps three
+voice buttons: **Off**, **Live**, **Push to talk**. A hold while voice is off
+starts voice and then begins the turn, so the first press is not swallowed.
+
+#### Push to talk must not lose the live experience
+
+Push to talk changes only *when the microphone is open*; everything after a turn
+must behave exactly as it does in Live.
+
+- **Speaking is gated by mute, not by the microphone.** `_say`, `_ack` and the
+  spoken receipts used to return when `_capturing()` was false. In Push to talk
+  the mic shuts on release, so every answer was dropped silently: the worker
+  result arrived (`speech_end_to_reply_observed`) and `speech()` was never
+  called. They now check `_audible()` (not muted, Hex not holding the mic).
+- **The held turn owns the speaker.** A reply paused by a hold is discarded when
+  the held turn is dispatched, so it cannot resume over the new answer. Holding
+  with nothing said resumes it.
+- **The same live signals while held.** The held path emits `mic_level` (the
+  level meter/wave react) and one `speech_started` per hold (the UI shows
+  "Hearing you…" and a coordinator binds the session), and keeps the two-second
+  rolling buffer.
+- **Honest idle status in Push to talk:** the pill reads
+  `Push to talk · hold Super+Space`, never `Listening`, and a long hold stays in
+  "Hearing you…" instead of being reset after four seconds.
+- **No false "No microphone signal":** the mic watchdog ignores the deliberately
+  closed microphone between holds.
+- **Playback gap tracing restored** (`playback gap N s`), which the diagnostics
+  monitor needs to detect stuttered replies; the earlier buffering rewrite had
+  removed it. Audio-device underruns are still counted.
+- **A released turn is final.** The release path calls `_examine(...,
+  trust_release=True)`: any non-empty transcription is sent, even if the engine
+  or the tail heuristic calls it unfinished. Only silence gets "Didn't hear
+  anything". A 15 s request ending "...the opponent is at the top." was
+  transcribed perfectly and then refused as a `fragment` because `top` is three
+  letters; verified fixed with that exact clip.
+- **The clipped-tail heuristic respects punctuation.** A short final word is a
+  clipped token only when the sentence is unpunctuated (or is a single bare
+  word such as "St."); "...at the top." is a finished sentence.
+- **A breath no longer starts recognition.** The first endpoint check ran after
+  0.35 s of silence, which is inside a sentence ("I asked to *please* keep me
+  updated"), and every check blocks the capture loop for the whole
+  transcription. A turn that paused mid-thought therefore paid 2.5 s for a
+  check it did not need, was 2.5 s behind afterwards, and checked the real end
+  late: 6.9 s from last voice to submit. It now waits 1.0 s (`FIRST_CHECK_PAUSE`)
+  for the first check; 0.35 s still triggers the "heard" tone.
+- **Long think-pauses are shortened before recognition.** Recognition cost grows
+  with clip length and the whole turn was re-sent on every check: 12.8 s of
+  audio (5 s of speech, an 8 s think-pause) cost 3 s. `condense_gaps` keeps the
+  first 0.6 s of any silence longer than 2 s; shorter breaths are untouched
+  because cutting those changed the transcription. The stored clip and logged
+  transcript stay complete. Measured on the same failed turn: submit 6.9 s →
+  2.2 s after the last voiced frame.
+- **"Going on?" is a finished question.** `on` joined the words that a full stop
+  settles, so "What is going on?" no longer prompts "Only caught part of that".
+
+### Conversation quality fixes after the first live Plan D session
+The first live session showed answers that sounded evasive: “I can’t confirm
+the details”, “I’m not able to send messages”, and a status report that only
+said “Fixed and verified”. The cause was context and routing, not the model:
+
+- **Last completed work is now in the prompt.** The most recent finished
+  worker result is passed as data, so “what did we finish?” is answered from
+  the record instead of from the one-line summary.
+- **“What did we do last?” is deterministic.** It never calls the model: the
+  answer is the last finished result, two sentences, with how long ago it
+  finished. Same for status reports, whose excerpt grew from 110 to 220 words.
+- **“Ask the worker” is a consultation, not a task.** The request is routed as
+  action and the worker is told to answer the referenced question and not to
+  change files.
+- **Short utterances are accepted.** “What is the last task that we did?” was
+  rejected as a fragment because `did` was treated as a clipped word.
+- **Nothing heard is silently dropped.** If a word was recognised and a later
+  recognition pass over more noise returns nothing, the recognised text is sent
+  instead of the turn ending in “didn’t catch that”.
+- **Faster turns.** A question or finished sentence now waits 1.2 s for a
+  continuation instead of 3.0 s. A replayed status clip dispatched 0.81 s after
+  the last voiced frame (0.95 s for the last-task question), against 3.0 s
+  before.
+
+
+## Plan C — hybrid voice (`feat/plan-c-hybrid-voice`)
+
+Plan C uses Kokoro-82M for buffered spoken replies, Parakeet TDT with
+Silero/Smart Turn for capture, and Plan B's private LFM3-1.7B text model for
+voice routing. The three roles stay local. The OpenCode worker keeps its own
+model and runs independently of the voice turn.
+
+| Role | Address | Service |
+|---|---|---|
+| Speech and default recognition | `127.0.0.1:8791` | Existing warm `loki-web.service` CPU audio endpoints |
+| Voice conversation | `127.0.0.1:8084` | Existing `loki-plan-b-chat.service` |
+| Plan C turns and routing | `127.0.0.1:8793` | `loki-plan-c-web.service`, with an independent SQLite database |
+| Desktop | `opencode-voice-console-plan-c` | `loki-plan-c-desktop.service`, mic opt-in |
+
+`scripts/loki-plan-c.sh backend` and `scripts/loki-plan-c.sh desktop --full`
+are the entry points for those units. To raise the running window, use
+`bash scripts/loki-plan-c.sh desktop --show`. The audio service and voice
+brain are shared, so the window only controls the Plan C backend. Barge-in
+cancels local playback rather than cancelling speech on the shared server.
+Worker completions speak a short excerpt of the result without a second
+model call; the full result stays in the conversation.
+Set `LOKI_STREAMING_ASR=1` on the desktop to opt in to the existing CPU
+Nemotron service, or use `LOKI_STREAMING_ASR_URL` for an alternate instance.
+
+During the busy-worker benchmark at 1.15×, Kokoro produced the medium and long
+test replies in **3.8 s / 7.8 s**, against **10.1 s / 19.4 s** for LFM3-Audio.
+With additional CPU and memory contention that became **7.5 s / 14.7 s**
+against **58.1 s / 100.5 s**. These are times to complete synthesized audio,
+not end-to-end voice-turn times. The desktop waits for complete audio before
+playback. Parakeet made two word errors across 40 reference words in both
+conditions; CPU Nemotron was faster on several clips but missed the final on
+one stress clip within the test window. These are small replay samples.
+Intel Nemotron returned all four stress clips but made 10 word errors across
+the same 40 words. Haru on Intel sustained 0.63× real time during ordinary
+worker activity and 0.37× under added pressure. No sustained idle window was
+available without interrupting the worker.
+
+The local state, WAVs and timing traces live in
+`~/.local/state/opencode-voice-console-plan-c/`. This workstation's Plan C
+database was seeded from a read-only snapshot of Plan B. Benchmark traces and
+generated WAVs are under `/tmp/opencode/loki-audio-bench.KfcVA2/`.
+
+## Plan B — configuration of the previous trial (Dec 11)
 
 Branch `feat/plan-b-duplex-voice`. **V1 on `main` is untouched and stays the
 production app.** This branch reruns Loki's voice path on engines that fit this

@@ -8,21 +8,37 @@ from __future__ import annotations
 
 import array
 import io
+import logging
 import math
 import os
 import queue
 import re
+import sys
 import threading
 import time
 import uuid
 import wave
+from itertools import chain
 from pathlib import Path
+
+from .housekeeping import STATE
 
 SAMPLE_RATE = 16000
 FRAME = 480  # 30 ms
 OUTPUT_RATE = 24000
 HEARD_PAUSE_BYTES = int(SAMPLE_RATE * 2 * .35)
+# The first endpoint check must not fire on a breath inside a sentence. A
+# 0.35 s pause is common mid-thought, and every check costs recognition time on
+# the whole clip (2.5-3 s for a long turn), which stalls the capture loop and
+# delays the submit. Wait for a real pause before transcribing.
+FIRST_CHECK_PAUSE_BYTES = int(SAMPLE_RATE * 2 * 1.0)
 FINAL_PAUSE_BYTES = SAMPLE_RATE * 2 * 3
+# Recognition time grows with clip length, and a turn with a long think-pause
+# was re-sent in full (13 s of audio cost ~3 s to transcribe). Only gaps longer
+# than this are shortened; normal pacing is kept because cutting short breaths
+# changed the transcription.
+CONDENSE_GAP_SECONDS = 2.0
+CONDENSE_KEEP_SECONDS = 0.6
 CHECK_IN_DELAY = 2.0
 
 
@@ -42,10 +58,41 @@ def _rms(pcm16: bytes) -> float:
     return (total / len(samples)) ** 0.5 / 32768.0
 
 
+def condense_gaps(blocks, *, min_gap: float = CONDENSE_GAP_SECONDS,
+                  keep: float = CONDENSE_KEEP_SECONDS) -> bytes:
+    """Shorten long silences in the audio sent to recognition.
+
+    The clip is kept whole for the transcript log, but recognition cost grows
+    with its length and every endpoint check re-sends the whole turn. A turn
+    with an eight-second think-pause was 13 s of audio (~3 s to transcribe) for
+    five seconds of speech. Gaps longer than `min_gap` keep only `keep` seconds
+    of silence; ordinary breaths are untouched, because cutting those changed
+    the transcription.
+    """
+    min_gap_frames = max(1, int(min_gap * SAMPLE_RATE / FRAME))
+    keep_frames = max(1, int(keep * SAMPLE_RATE / FRAME))
+    out: list[bytes] = []
+    run: list[bytes] = []
+
+    def flush() -> None:
+        if run:
+            out.extend(run if len(run) <= min_gap_frames else run[:keep_frames])
+            run.clear()
+
+    for block in blocks:
+        if _rms(block) > .012:
+            flush()
+            out.append(block)
+        else:
+            run.append(block)
+    flush()
+    return b"".join(out)
+
+
 _SHORT_WORDS = {
     "a", "i", "an", "to", "of", "in", "on", "at", "my", "we", "so", "ok",
     "no", "yes", "is", "it", "me", "us", "up", "out", "new", "two", "one",
-    "the", "and", "or", "but", "for", "you", "not", "can", "do", "go", "now",
+    "the", "and", "or", "but", "for", "you", "not", "can", "do", "did", "go", "now",
     "app", "api", "tab", "bug", "web", "run", "fix", "add", "end", "log", "use",
 }
 
@@ -58,14 +105,15 @@ _DANGLING = {
 }
 
 
-_PUNCTUATED_ENDINGS = {"me", "it", "that", "this", "them", "then", "think"}
+_PUNCTUATED_ENDINGS = {"me", "it", "that", "this", "them", "then", "think", "on"}
+_REFERENCE_ENDINGS = {"it", "that", "this", "them"}
 _REQUEST_WITHOUT_OBJECT = re.compile(
     r"(?:can|could|would|will) you (?:add|build|change|create|edit|fix|make|move|"
     r"open|remove|rename|replace|show|tell|update|use)"
 )
 
 
-def looks_unfinished(text: str) -> bool:
+def looks_unfinished(text: str, *, allow_unpunctuated_reference: bool = False) -> bool:
     """True when the tail shows the speaker has not finished the thought."""
     clean = " ".join(str(text or "").strip().split())
     if not clean:
@@ -78,10 +126,17 @@ def looks_unfinished(text: str) -> bool:
     if _REQUEST_WITHOUT_OBJECT.fullmatch(" ".join(words)):
         return True
     punctuated = clean.endswith((".", "!", "?"))
-    if words[-1] in _DANGLING and not (punctuated and words[-1] in _PUNCTUATED_ENDINGS):
+    complete_ending = (
+        (punctuated and words[-1] in _PUNCTUATED_ENDINGS)
+        or (allow_unpunctuated_reference and len(words) > 6 and words[-1] in _REFERENCE_ENDINGS)
+    )
+    if words[-1] in _DANGLING and not complete_ending:
         return True
-    # A very short trailing token is usually a clipped word ("...we were ta").
-    if len(words[-1]) <= 3 and words[-1] not in _SHORT_WORDS:
+    # A very short trailing token is usually a clipped word ("...we were ta"),
+    # except at the end of a punctuated sentence, where it is a real short word
+    # ("...at the top."). A bare one-word utterance like "St." stays a fragment.
+    if (len(words[-1]) <= 3 and words[-1] not in _SHORT_WORDS
+            and (not punctuated or len(words) == 1)):
         return True
     return False
 
@@ -155,6 +210,21 @@ def _heard_cue() -> bytes:
 HEARD_CUE = _heard_cue()
 
 
+def _tone(frequency: float, seconds: float, *, fade: bool = True) -> bytes:
+    frame_count = int(OUTPUT_RATE * seconds)
+    pcm = array.array("h", (
+        int(6200 * math.sin(2 * math.pi * frequency * i / OUTPUT_RATE)
+            * (math.sin(math.pi * i / frame_count) ** 2 if fade else 1.0))
+        for i in range(frame_count)
+    ))
+    return pcm.tobytes()
+
+
+# Distinct from the "heard" blip: push to talk announces the open mic and its end.
+PUSH_START_CUE = _tone(760, .12) + _tone(1040, .10)
+PUSH_STOP_CUE = _tone(1040, .10) + _tone(700, .12)
+
+
 class LocalVoice:
     def __init__(self, audio, backend, browser: str, events, session_getter,
                  voice: str = "bm_fable", speed: float = 1.0):
@@ -176,6 +246,9 @@ class LocalVoice:
         self._inflight = 0.0
         self._speech_cache: dict[tuple[str, str, float], bytes] = {}
         self._hold = None
+        self._push = False
+        self._ptt_flush = False
+        self._mode = "live"
         # How long to wait after a finished-sounding sentence before acting.
         try:
             self.hold_seconds = max(0.6, float(os.environ.get('LOKI_HOLD_SECONDS', '3.0')))
@@ -246,8 +319,29 @@ class LocalVoice:
         """User says the thought is complete: stop waiting and act on it."""
         self._finish_now = True
 
+    # -- push to talk ---------------------------------------------
+    def push_start(self) -> None:
+        """Super is held: say so audibly and start a fresh utterance."""
+        self._push = True
+        self._finish_now = False
+        self._hold = None
+        self._trace("push to talk: start")
+        self._emit("status", text="Listening (push to talk)")
+        self._play.put(("heard", _single((PUSH_START_CUE, OUTPUT_RATE)), self._epoch, None))
+
+    def push_stop(self) -> None:
+        """Super released: end the turn now instead of waiting for silence."""
+        self._push = False
+        if getattr(self, "_mode", "live") == "ptt":
+            self._ptt_flush = True
+        self._trace("push to talk: stop")
+        self._finish_now = True
+        self._emit("status", text="Hearing you…")
+        self._play.put(("heard", _single((PUSH_STOP_CUE, OUTPUT_RATE)), self._epoch, None))
+
+
     def hush(self) -> None:
-        self._trace('hush called')
+        self._trace(f'hush called from {sys._getframe(1).f_code.co_name}')
         self._epoch += 1
         self._hold = None
         while True:
@@ -284,7 +378,7 @@ class LocalVoice:
 
     # -- helpers ---------------------------------------------------
     def _audio_path(self) -> Path:
-        root = Path.home() / '.local/state/opencode-voice-console/audio'
+        root = STATE / 'audio'
         day = root / time.strftime('%Y%m%d')
         day.mkdir(parents=True, exist_ok=True)
         return day
@@ -305,7 +399,7 @@ class LocalVoice:
         return str(path)
 
     def _prune_audio(self, keep_days: int = 2) -> None:
-        root = Path.home() / '.local/state/opencode-voice-console/audio'
+        root = STATE / 'audio'
         cutoff = time.time() - keep_days * 86400
         for folder in root.glob('*'):
             if folder.is_dir() and folder.stat().st_mtime < cutoff:
@@ -321,9 +415,7 @@ class LocalVoice:
 
     def _transcript(self, text: str, decision: str, audio: str = '') -> None:
         try:
-            from pathlib import Path
-
-            path = Path.home() / '.local/state/opencode-voice-console/transcripts.log'
+            path = STATE / 'transcripts.log'
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open('a') as handle:
                 extra = f'\t{audio}' if audio else ''
@@ -338,11 +430,8 @@ class LocalVoice:
 
     def _trace(self, message: str) -> None:
         try:
-            import os
-            from pathlib import Path
-
             if self._debug_path is None:
-                path = Path.home() / '.local/state/opencode-voice-console/voice-debug.log'
+                path = STATE / 'voice-debug.log'
                 path.parent.mkdir(parents=True, exist_ok=True)
                 self._debug_path = path
             with self._debug_path.open('a') as handle:
@@ -353,14 +442,40 @@ class LocalVoice:
     def _emit(self, kind: str, **fields) -> None:
         self.events.put({"type": kind, **fields})
 
+    def set_mode(self, mode: str) -> None:
+        """'live' listens continuously; 'ptt' listens only while the key is held."""
+        self._mode = "ptt" if str(mode).lower() == "ptt" else "live"
+        if self._mode == "ptt":
+            self._push = False
+
     def _capturing(self) -> bool:
+        """Whether the microphone is open. Independent of whether Loki may speak."""
+        if self._muted or self._hex_busy:
+            return False
+        if getattr(self, "_mode", "live") == "ptt":
+            # Only while the key is held, and until the turn it started is sent.
+            return bool(self._push or self._ptt_flush)
+        return True
+
+    def _audible(self) -> bool:
+        """Whether Loki may speak. A closed microphone must never silence a reply.
+
+        In push-to-talk the microphone is shut after release, but the answer
+        still has to be spoken; only mute (or Hex owning the mic) should stop it.
+        """
         return not self._muted and not self._hex_busy
+
+    def _idle_status(self) -> str:
+        if getattr(self, "_mode", "live") == "ptt":
+            return "Push to talk · hold Super+Space"
+        return "Listening"
 
     def _say(self, text: str, *, timing: tuple[str, float] | None = None) -> None:
         text = " ".join(str(text or "").split())
-        if not text or not self._capturing():
+        if not text or not self._audible():
             return
-        sentences = split_sentences(text[:1200])
+        text = text[:1200]
+        sentences = [text] if getattr(self.audio, "whole_reply", False) else split_sentences(text)
         if not sentences:
             return
         epoch = self._epoch
@@ -370,14 +485,17 @@ class LocalVoice:
         def produce() -> None:
             streamer = getattr(self.audio, "speech_chunks", None)
             if streamer is not None:
-                # One request for the whole reply: the engine streams
-                # continuously, so there is no pause while the next sentence is
-                # synthesised. Splitting per sentence left audible gaps.
+                # LFM can generate slower than playback, especially under
+                # load. Buffer the reply so synthesis stalls aren't audible.
+                reply = bytearray()
                 try:
                     for pcm in streamer(text[:1200], self.speed):
                         if epoch != self._epoch or self._stop.is_set():
                             break
-                        chunks.put((pcm,))
+                        reply.extend(pcm)
+                    else:
+                        if reply and epoch == self._epoch and not self._stop.is_set():
+                            chunks.put((bytes(reply),))
                 except Exception as exc:
                     self._emit("status", text=f"Speech unavailable: {exc}")
                 chunks.put(None)
@@ -402,15 +520,15 @@ class LocalVoice:
         threading.Thread(target=produce, name="loki-tts", daemon=True).start()
         self._emit("assistant_start")
         self._emit("assistant", text=text)
-        self._emit("status", text="Speaking…")
+        self._emit("status", text="Preparing audio…")
         self._play.put(("stream", chunks, epoch, timing))
         self._play.join()
         self._emit("done")
         if self.running:
-            self._emit("status", text="Listening")
+            self._emit("status", text=self._idle_status())
 
     def _ack(self, timing: tuple[str, float] | None = None) -> None:
-        if not self._capturing():
+        if not self._audible():
             return
         epoch = self._epoch
         try:
@@ -426,20 +544,26 @@ class LocalVoice:
         self._play.join()
         self._emit("done")
         if self.running:
-            self._emit("status", text="Listening")
+            self._emit("status", text=self._idle_status())
 
     def _queue_feedback(self, kind: str, epoch: int, timing: tuple[str, float] | None = None) -> None:
-        if epoch != self._epoch or not self._capturing() or self._stop.is_set():
+        if epoch != self._epoch or not self._audible() or self._stop.is_set():
             return
         try:
             wav = self.audio.ack(self.speed, self.voice, kind=kind)
         except Exception as exc:
             self._trace(f'spoken feedback unavailable: {exc}')
             return
-        if wav and epoch == self._epoch and self._capturing() and not self._stop.is_set():
+        if wav and epoch == self._epoch and self._audible() and not self._stop.is_set():
             from .voices import ACK_TEXT
             self._emit("spoken_note", text=ACK_TEXT.get(kind, ""))
             self._play.put((kind, _single(wav), epoch, timing))
+
+    def _wait_for_release(self, epoch: int) -> None:
+        """Do not start or continue speech while push to talk is held."""
+        while (self._push and epoch == self._epoch
+               and not self._stop.is_set()):
+            time.sleep(0.05)
 
     def _play_loop(self) -> None:
         import sounddevice as sd
@@ -450,20 +574,34 @@ class LocalVoice:
                 continue
             try:
                 kind, chunks, epoch, timing = job
+                while epoch == self._epoch and not self._stop.is_set():
+                    try:
+                        first = chunks.get(timeout=.1)
+                        break
+                    except queue.Empty:
+                        continue
+                else:
+                    continue
+                if first is None or epoch != self._epoch or self._stop.is_set():
+                    continue
+                if kind != 'heard':
+                    self._wait_for_release(epoch)
+                if epoch != self._epoch or self._stop.is_set():
+                    continue
                 self._playing = kind != 'heard'
+                if kind == "stream":
+                    self._emit("status", text="Speaking…")
                 self._trace('playback start')
                 with sd.RawOutputStream(samplerate=self._out_rate, channels=1,
                                         dtype="int16") as out:
+                    underruns = 0
                     waiting_since = time.monotonic()
-                    while True:
-                        item = chunks.get()
+                    for item in chain((first,), iter(chunks.get, None)):
                         after_wait = time.monotonic()
                         if (kind == "stream" and (after_wait - waiting_since) > 0.35
                                 and getattr(self, "_spoke_once", False)):
                             self._trace(f'playback gap {after_wait - waiting_since:.2f}s')
                         waiting_since = after_wait
-                        if item is None:
-                            break
                         if epoch != self._epoch or self._stop.is_set():
                             break
                         if isinstance(item, tuple):
@@ -478,6 +616,8 @@ class LocalVoice:
                         if rate != self._out_rate:
                             self._out_rate = rate
                         for offset in range(0, len(raw), 960):
+                            if kind != 'heard' and self._push:
+                                self._wait_for_release(epoch)
                             if epoch != self._epoch or self._stop.is_set():
                                 break
                             block = raw[offset:offset + 960]
@@ -487,7 +627,7 @@ class LocalVoice:
                                 self._emit("audio_level", value=_rms(block))
                             output_at = (now if timing is not None
                                          and _rms(block) > .003 else None)
-                            out.write(block)
+                            underruns += bool(out.write(block))
                             self._spoke_once = True
                             if output_at is not None:
                                 turn_id, speech_end = timing
@@ -496,6 +636,8 @@ class LocalVoice:
                                 self._trace(f'turn={turn_id} {metric}='
                                             f'{output_at - speech_end:.3f}s (PCM submitted)')
                                 timing = None
+                    if underruns:
+                        self._trace(f'playback device underruns: {underruns}')
             except Exception as exc:
                 self._emit("status", text=f"Playback failed: {exc}")
             finally:
@@ -508,6 +650,7 @@ class LocalVoice:
         import sounddevice as sd
         threading.Thread(target=self._play_loop, daemon=True).start()
         frames: queue.Queue = queue.Queue()
+        started = False
         try:
             def callback(indata, count, time_info, status):
                 # Translate PortAudio's ADC clock to monotonic time. The
@@ -520,6 +663,7 @@ class LocalVoice:
                                              dtype="int16", blocksize=FRAME,
                                              callback=callback)
             with self._stream:
+                started = True
                 if self._stop.is_set():
                     return
                 self._emit("status", text="Listening")
@@ -531,8 +675,14 @@ class LocalVoice:
                 else:
                     self._loop(frames)
         except Exception as exc:
-            self._emit("status", text=f"Microphone unavailable: {exc}", error=True)
+            logging.getLogger(__name__).exception("Voice capture stopped")
+            message = "Voice capture stopped" if started else "Microphone unavailable"
+            self._emit("status", text=f"{message}: {exc}", error=True)
         finally:
+            if not self._stop.is_set():
+                self._stop.set()
+                if self.streaming is not None:
+                    self.streaming.stop()
             self._stream = None
 
     def _loop(self, frames: queue.Queue) -> None:
@@ -548,19 +698,81 @@ class LocalVoice:
             try:
                 block, frame_end = frames.get(timeout=.2)
             except queue.Empty:
-                continue
+                if self._finish_now:
+                    # The release must still close the turn if the microphone
+                    # has gone quiet (device hiccup, sleep, unplugged).
+                    block, frame_end = bytes(FRAME * 2), time.monotonic()
+                else:
+                    continue
             if not self._capturing():
                 preroll.clear(); preroll_bytes = 0
                 clip.clear(); clip_bytes = 0
                 bound = None
                 continue
+
+            # Push to talk does not need a speech detector to know that a turn
+            # is happening: the key says so. Collect every frame while it is
+            # held, so a quiet VAD decision can never swallow the turn.
+            if getattr(self, "_mode", "live") == "ptt" and self._push:
+                level = _rms(block)
+                # The live loop feeds the level meter and the rolling buffer;
+                # push to talk should look and behave the same while held.
+                if time.monotonic() - getattr(self, "_level_at", 0.0) > .05:
+                    self._level_at = time.monotonic()
+                    self._emit("mic_level", value=level)
+                self._recent.append(block)
+                self._recent_bytes += len(block)
+                while self._recent_bytes > SAMPLE_RATE * 2 * 2 and len(self._recent) > 1:
+                    self._recent_bytes -= len(self._recent.pop(0))
+                if bound is None:
+                    current = self.session_getter()
+                    if current is None:
+                        continue
+                    bound = {"session": current[0], "generation": current[1],
+                             "pending": self._one_pending(current[0]),
+                             "speech_end": frame_end,
+                             "turn_id": "dsk-" + uuid.uuid4().hex}
+                    clip = list(preroll)
+                    clip_bytes = len(b"".join(clip))
+                    preroll.clear(); preroll_bytes = 0
+                    self._ptt_frames = 0
+                    self._ptt_peak = 0.0
+                    # Same signals as a live onset: the wave reacts and any
+                    # coordinator binds its utterance to the current session.
+                    self._emit("speech_started")
+                    self._emit("status", text="Hearing you…")
+                clip.append(block)
+                clip_bytes += len(block)
+                if level > .012:
+                    bound["speech_end"] = frame_end
+                self._ptt_frames = getattr(self, "_ptt_frames", 0) + 1
+                self._ptt_peak = max(getattr(self, "_ptt_peak", 0.0), level)
+                if self._ptt_frames % 30 == 0:
+                    self._trace(f'hold frames={self._ptt_frames} '
+                                f'peak={self._ptt_peak:.3f} bytes={clip_bytes}')
+                continue
+
+            # A hold that never produced a turn still has to close: otherwise
+            # push to talk stays listening and the next hold is ignored.
+            if self._finish_now and bound is None:
+                self._finish_now = False
+                self._ptt_flush = False
+                self._hold = None
+                preroll.clear(); preroll_bytes = 0
+                self._emit("status", text="Didn't hear anything")
+                self._trace('push to talk: no speech in the held turn')
+                continue
             self._recent.append(block)
             self._recent_bytes += len(block)
             while self._recent_bytes > SAMPLE_RATE * 2 * 2 and len(self._recent) > 1:
                 self._recent_bytes -= len(self._recent.pop(0))
-            if self._playing:
+            if self._playing and getattr(self.audio, "keyword_barge", True):
                 self._check_barge_words()
-            voiced = _rms(block) > .012
+            level = _rms(block)
+            if time.monotonic() - getattr(self, "_level_at", 0.0) > .05:
+                self._level_at = time.monotonic()
+                self._emit("mic_level", value=level)
+            voiced = level > .012
             if bound is None:
                 preroll.append(block)
                 preroll_bytes += len(block)
@@ -612,7 +824,8 @@ class LocalVoice:
             if silence >= HEARD_PAUSE_BYTES and clip_bytes >= 8000 and not bound.get("heard"):
                 self._queue_heard_cue(bound)
             if voiced and self._hold is not None:
-                # They carried on: the "finished" guess was wrong.
+                # They carried on: keep the text in case the rest is noise.
+                bound["heard_text"] = self._hold["text"]
                 self._hold = None
             if (
                 self._hold is not None
@@ -624,29 +837,57 @@ class LocalVoice:
                 clip.clear(); clip_bytes = 0; bound = None
                 silence = 0
                 continue
-            if self._finish_now and clip_bytes >= 8000:
+            if self._finish_now:
                 self._finish_now = False
                 self._hold = None
-                text = self._examine(bound, clip, force=True)
-                if text:
-                    self._dispatch(bound, text)
+                if clip_bytes >= 8000 and bound is not None:
+                    # The key release is the finished signal: send what was
+                    # heard rather than second-guessing its ending.
+                    text = self._examine(bound, clip, force=True, trust_release=True)
+                    if text:
+                        self._dispatch(bound, text)
+                    else:
+                        self._report_unsubmitted(bound, keep_listening=False)
                 else:
-                    self._report_unsubmitted(bound, keep_listening=False)
+                    # The key went down and up with nothing usable in between.
+                    # Say so, and close the microphone: a held turn must never
+                    # leave push to talk listening.
+                    self._emit("status", text="Didn't hear anything")
+                    self._trace('push to talk: no speech in the held turn')
                 clip.clear(); clip_bytes = 0; bound = None
                 silence = 0
+                self._ptt_flush = False
                 continue
-            endpoint_pause = FINAL_PAUSE_BYTES if needs_final_check else HEARD_PAUSE_BYTES
-            if (self._hold is None and not final_check_done
+            endpoint_pause = FINAL_PAUSE_BYTES if needs_final_check else FIRST_CHECK_PAUSE_BYTES
+            # Held-to-talk: silence is a pause, not the end. Only the release
+            # (or the hard 55 s cap) closes the turn, so nothing is sent early
+            # and no reply can talk over the speaker.
+            if (getattr(self, "_mode", "live") != "ptt"
+                    and self._hold is None and not final_check_done
                     and silence >= endpoint_pause and clip_bytes >= 8000):
                 outcome = self._examine(bound, clip, force=needs_final_check)
                 if bound["endpoint_issue"] == "error":
                     clip.clear(); clip_bytes = 0; bound = None
                 elif outcome:
+                    bound["heard_text"] = outcome
                     # Measure silence in captured audio: recognition may return
                     # after a continuation is already waiting in the input queue.
-                    hold = self.hold_seconds + (1.0 if self._speech_seconds > 4 else 0.0)
+                    # A question or finished sentence gets a short grace period;
+                    # only an open ending waits the full continuation window.
+                    settled = outcome.rstrip().endswith(('.', '!', '?'))
+                    hold = (1.2 if settled else self.hold_seconds)
+                    hold += (1.0 if self._speech_seconds > 4 else 0.0)
                     self._hold = {"text": outcome, "until": bound["speech_end"] + hold}
                     self._emit("status", text="Checking if you're done…")
+                elif bound.get("heard_text"):
+                    # A finished word was heard, then only noise followed and the
+                    # recogniser returned nothing. Send what was heard instead of
+                    # dropping it with "didn't catch that".
+                    self._trace(f'using earlier text after empty pass: {bound["heard_text"][:60]!r}')
+                    self._dispatch(bound, bound["heard_text"])
+                    clip.clear(); clip_bytes = 0; bound = None
+                    silence = 0
+                    continue
                 elif needs_final_check:
                     keep_listening = bound["endpoint_issue"] == "fragment"
                     self._report_unsubmitted(bound, keep_listening=keep_listening)
@@ -659,6 +900,7 @@ class LocalVoice:
                     self._emit("status", text="Checking if you're done…")
             elif clip_bytes >= SAMPLE_RATE * 2 * 55:
                 text = None if final_check_done else self._examine(bound, clip, force=True)
+                text = text or bound.get("heard_text")
                 if text:
                     self._dispatch(bound, text)
                 else:
@@ -666,21 +908,31 @@ class LocalVoice:
                 self._hold = None
                 clip.clear(); clip_bytes = 0; bound = None
 
-    def _judge(self, verdict: dict, text: str, session: str) -> None:
+    @staticmethod
+    def _streaming_complete(text: str) -> bool:
+        """Fallback when the endpoint model is unavailable."""
+        words = text.split()
+        if not words:
+            return False
+        if text.endswith((".", "!", "?")):
+            return not looks_unfinished(text)
+        # ASR may omit punctuation after a reference like "implement that".
+        # Let the conversation resolve the reference once speech has ended.
+        return len(words) > 6 and not looks_unfinished(text, allow_unpunctuated_reference=True)
+
+    def _judge(self, verdict: dict) -> None:
         """Ask the conversation model whether the thought is finished."""
+        text = verdict["text"]
         try:
             if self.backend is None or not hasattr(self.backend, "endpoint"):
                 raise RuntimeError("no endpoint judge")
-            answer = self.backend.endpoint(session, text)
+            answer = self.backend.endpoint(verdict["bound"]["session"], text)
             verdict["complete"] = bool(answer.get("complete"))
             verdict["prompt"] = str(answer.get("prompt") or "")
         except Exception:
             # The model is unavailable or unsure: use the text shape instead of
             # blocking the turn.
-            words = text.split()
-            closed = text.rstrip().endswith((".", "!", "?"))
-            verdict["complete"] = closed and not looks_unfinished(text) or (
-                not closed and len(words) > 6 and not looks_unfinished(text))
+            verdict["complete"] = self._streaming_complete(text)
             verdict["prompt"] = ""
         verdict["done"] = True
 
@@ -700,7 +952,8 @@ class LocalVoice:
         from .streaming_asr import StreamingAsr
 
         self._emit("status", text="Connecting hearing…")
-        self.streaming = StreamingAsr(self.streaming_asr_url, self.events)
+        asr_events: queue.Queue = queue.Queue()
+        self.streaming = StreamingAsr(self.streaming_asr_url, asr_events)
         self.streaming.start()
         bound = None
         speech_end = 0.0
@@ -747,31 +1000,24 @@ class LocalVoice:
             for verdict in list(verdicts):
                 if not verdict.get("done") and time.monotonic() >= verdict.get("deadline", 1e18):
                     # The model is busy: do not hold the turn hostage. Decide
-                    # from the text now; the verdict can still refine a held one.
-                    words = verdict["text"].split()
-                    closed = verdict["text"].rstrip().endswith((".", "!", "?"))
+                    # from the text now.
                     verdicts.remove(verdict)
-                    if closed or (len(words) > 6 and not looks_unfinished(verdict["text"])):
-                        bound = verdict["bound"]
+                    if self._streaming_complete(verdict["text"]):
                         if self._capturing():
-                            bound["speech_end"] = verdict["speech_end"]
-                            self._dispatch(bound, verdict["text"])
-                        bound = None
+                            verdict_bound = verdict["bound"]
+                            verdict_bound["speech_end"] = verdict["speech_end"]
+                            self._dispatch(verdict_bound, verdict["text"])
                     else:
-                        verdict["complete"] = False
-                        verdict["until"] = time.monotonic() + 4.0
-                        held = verdict
-                        bound = None
+                        held = {**verdict, "complete": False, "until": time.monotonic() + 4.0}
                 elif verdict.get("done"):
                     verdicts.remove(verdict)
                     if verdict.get("complete"):
                         held = None
-                        bound = verdict["bound"]
                         if self._capturing():
-                            bound["speech_end"] = verdict["speech_end"]
-                            self._trace_submission((bound["turn_id"], verdict["speech_end"]))
-                            self._dispatch(bound, verdict["text"])
-                        bound = None
+                            verdict_bound = verdict["bound"]
+                            verdict_bound["speech_end"] = verdict["speech_end"]
+                            self._trace_submission((verdict_bound["turn_id"], verdict["speech_end"]))
+                            self._dispatch(verdict_bound, verdict["text"])
                     else:
                         verdict["until"] = time.monotonic() + 4.0
                         held = verdict
@@ -791,7 +1037,7 @@ class LocalVoice:
             # Then whatever the engine reported since the last frame.
             while True:
                 try:
-                    event = self.events.get_nowait()
+                    event = asr_events.get_nowait()
                 except queue.Empty:
                     break
                 kind = event.get("type")
@@ -845,9 +1091,9 @@ class LocalVoice:
                         self._trace('final without onset; rebound')
                     audio_path = pending_audio.pop(0) if pending_audio else self._write_wav(
                         b"".join(rolling[-int(10 * SAMPLE_RATE / FRAME):]), 'unbound')
-                    self._transcript(text, 'combined' if held is not None else 'heard', audio_path)
                     filler = {"um", "uh", "er", "ah", "hmm", "erm", "mm", "eh"}
                     if all(word.strip(".,!?") in filler for word in text.split()):
+                        self._transcript(text, 'heard', audio_path)
                         # A noise, not a thought: wait for the real words and
                         # never spend a model turn on it.
                         held = {"text": "", "bound": bound,
@@ -855,11 +1101,23 @@ class LocalVoice:
                                 "until": time.monotonic() + 6.0, "complete": False}
                         self._emit("status", text="Hearing you…")
                         continue
+                    # The recogniser can return the continuation before the
+                    # endpoint judge answers for the first half.
+                    if held is None and verdicts:
+                        previous = verdicts[-1]
+                        if ((not previous["done"] or not previous["complete"])
+                                and looks_unfinished(previous["text"], allow_unpunctuated_reference=True)
+                                and all(previous["bound"][key] == bound[key] for key in ("session", "generation"))):
+                            held = verdicts.pop()
+                    if held is not None and any(
+                        held["bound"][key] != bound[key] for key in ("session", "generation")
+                    ):
+                        held = None
+                    self._transcript(text, 'combined' if held is not None else 'heard', audio_path)
                     if held is not None:
                         # The speaker paused, then carried the same thought on.
                         text = (held["text"] + " " + text).strip()
                         bound = held["bound"]
-                        speech_end = held["speech_end"]
                         held = None
                         self._trace(f'combined continuation: {text[:60]!r}')
                     else:
@@ -887,7 +1145,7 @@ class LocalVoice:
                         # starts its own turn instead of joining a stale one.
                         bound = None
                         threading.Thread(target=self._judge,
-                                         args=(verdict, text, bound["session"]),
+                                         args=(verdict,),
                                          daemon=True).start()
                         self._emit("status", text="Thinking…")
                         continue
@@ -929,11 +1187,17 @@ class LocalVoice:
             return None
         return pending[0] if len(pending) == 1 else None
 
-    def _examine(self, bound, clip, force=False):
-        """Return the finished text, or None when the thought is incomplete."""
+    def _examine(self, bound, clip, force=False, *, trust_release=False):
+        """Return the finished text, or None when the thought is incomplete.
+
+        `trust_release` is push to talk: releasing the key is the explicit
+        "I have finished" signal, so any non-empty transcription is sent even
+        if its wording looks clipped. Only silence is refused.
+        """
         self._emit("status", text="Thinking…")
         try:
-            result = self.audio.transcribe(_to_float32(b"".join(clip)), final=force)
+            result = self.audio.transcribe(
+                _to_float32(condense_gaps(clip)), final=force)
         except Exception as exc:
             bound["endpoint_issue"] = "error"
             self._emit("status", text=f"Recognition failed: {exc}")
@@ -941,17 +1205,27 @@ class LocalVoice:
             return ""
         text = str(result.get("text") or "").strip()
         complete = bool(result.get("complete"))
-        unfinished = looks_unfinished(text)
-        if not complete or not text:
+        unfinished = looks_unfinished(text, allow_unpunctuated_reference=True)
+        if complete and text and bound.get("transcribed") != text:
+            bound["transcribed"] = text
+            # A clipped fragment was heard but deliberately not sent; logging it
+            # as "heard" made the monitor call it a lost utterance.
+            decision = "fragment" if unfinished else "heard"
+            self._transcript(text, decision, self._write_wav(b"".join(clip), "utt"))
+        if not text:
             bound["endpoint_issue"] = "empty"
         elif unfinished:
-            bound["endpoint_issue"] = "fragment"
+            bound["endpoint_issue"] = None if trust_release else "fragment"
         else:
             bound["endpoint_issue"] = None
         if bound.get("turn_id"):
             self._trace(f'turn={bound["turn_id"]} endpoint_check '
                         f'final={force} complete={complete} issue={bound["endpoint_issue"]}')
-        if not complete or unfinished:
+        if not text:
+            return None
+        if unfinished and not trust_release:
+            return None
+        if not complete and not trust_release:
             return None
         if not text or not self._capturing():
             self._emit("done")
@@ -979,6 +1253,10 @@ class LocalVoice:
     def _dispatch(self, bound, text: str) -> None:
         if not self._capturing():
             return
+        if getattr(self, "_mode", "live") == "ptt":
+            # The held turn is a barge-in: drop whatever answer was paused while
+            # the key was down, so it cannot talk over the new reply.
+            self.hush()
         if "turn_id" not in bound:
             bound["turn_id"] = "dsk-" + uuid.uuid4().hex
         turn_id = bound["turn_id"]
@@ -1029,6 +1307,8 @@ class LocalVoice:
             self._emit("status", text=str(exc))
             self._emit("done")
             return
+        if bound.get("transcribed") == text:
+            self._transcript(text, "sent")
         receipt_epoch = self._epoch if turn["state"] == "conversing" else None
         if receipt_epoch is not None:
             self._emit("status", text="Waiting for a reply…")

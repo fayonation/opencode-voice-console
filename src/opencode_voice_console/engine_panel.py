@@ -6,11 +6,12 @@ start, restart or stop it, so a failure is visible and recoverable in the app.
 """
 from __future__ import annotations
 
+import os
 import subprocess
 import threading
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QTextEdit,
     QVBoxLayout,
 )
 
@@ -45,6 +47,25 @@ ENGINES: tuple[Engine, ...] = (
            "http://127.0.0.1:8084/health",
            "Voice brain: LFM3-1.7B on CPU, its own model so the worker cannot starve it"),
 )
+
+if kokoro_url := os.environ.get("LOKI_KOKORO_URL", "").rstrip("/"):
+    voice, recognition, backend, thinker = ENGINES
+    backend_url = os.environ.get("LOKI_BACKEND_URL", "http://127.0.0.1:8793").rstrip("/")
+    if os.environ.get("LOKI_SHARED_QWEN") == "1":
+        thinker = replace(thinker, model="Qwen4", health=f"{backend_url}/api/thinker",
+                          detail="Voice and coding share the resident Qwen4 through local admission")
+    if os.environ.get("LOKI_STREAMING_ASR") != "1" and not os.environ.get("LOKI_STREAMING_ASR_URL"):
+        recognition = replace(recognition, model="Parakeet", health=f"{kokoro_url}/api/health",
+                              detail="Parakeet TDT with Silero and Smart Turn on the local CPU audio service")
+    ENGINES = (
+        replace(voice, model="Kokoro-82M", unit="", health=f"{kokoro_url}/api/health",
+                detail="Kokoro-82M from the shared local CPU audio service"),
+        replace(recognition, unit=""),
+        replace(backend, model=f"port {backend_url.rsplit(':', 1)[-1]}",
+                unit=os.environ.get("LOKI_BACKEND_UNIT", "loki-plan-c-web.service"),
+                health=f"{backend_url}/api/health"),
+        replace(thinker, unit=""),
+    )
 
 
 def probe(url: str, timeout: float = 1.5) -> tuple[bool, str]:
@@ -97,6 +118,157 @@ def control(unit: str, action: str) -> str:
     if result.returncode != 0:
         return (result.stderr or result.stdout or f"exit {result.returncode}").strip()[:200]
     return ""
+
+
+class ProfilesPanel(QDialog):
+    """Switch the whole voice stack between experiment plans.
+
+    Each plan is a set of units. Switching stops the other plans' units first,
+    loads the resident model when the plan needs it, then starts the target and
+    opens its window. Errors keep their full text so they can be copied.
+    """
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        from .profiles import BY_ID, PROFILES, current_profile
+
+        self.setWindowTitle("Plan profiles")
+        self.setModal(False)
+        self.resize(680, 380)
+        self._current = current_profile()
+        layout = QVBoxLayout(self)
+        intro = QLabel(
+            "Switch the voice stack between plans. Other plans are stopped first, "
+            "the model is loaded if the plan needs it, then the plan's own window opens."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        self._state: dict[str, QLabel] = {}
+        for profile in PROFILES:
+            row = QHBoxLayout()
+            name = QLabel(profile.label)
+            name.setMinimumWidth(300)
+            name.setToolTip(profile.note)
+            state = QLabel("…")
+            state.setMinimumWidth(90)
+            self._state[profile.id] = state
+            switch = QPushButton("Switch to this plan")
+            switch.clicked.connect(lambda _checked=False, p=profile: self._go(p))
+            load = QPushButton("Load")
+            load.setToolTip("Start this plan's services without closing the current plan")
+            load.clicked.connect(lambda _checked=False, p=profile: self._start_only(p))
+            stop = QPushButton("Stop plan")
+            stop.clicked.connect(lambda _checked=False, p=profile: self._stop_plan(p))
+            row.addWidget(name)
+            row.addWidget(state, 1)
+            row.addWidget(switch)
+            row.addWidget(load)
+            row.addWidget(stop)
+            layout.addLayout(row)
+        self.log = QTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setPlaceholderText("Steps appear here. Copy an error from this box.")
+        self.log.setMinimumHeight(120)
+        layout.addWidget(self.log, 1)
+        footer = QHBoxLayout()
+        copy = QPushButton("Copy log")
+        copy.clicked.connect(self._copy)
+        self.status = QLabel("")
+        self.status.setStyleSheet("font-size: 11px;")
+        close = QPushButton("Close")
+        close.clicked.connect(self.close)
+        footer.addWidget(copy)
+        footer.addWidget(self.status, 1)
+        footer.addWidget(close)
+        layout.addLayout(footer)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self.refresh)
+        self._timer.start(3000)
+        self.refresh()
+
+    # -- state -----------------------------------------------------
+    def refresh(self) -> None:
+        from .profiles import PROFILES, already_there, unit_active
+
+        for profile in PROFILES:
+            running = [unit for unit in profile.units if unit_active(unit)]
+            here = already_there(profile)
+            label = "● this plan" if profile.id == self._current else (
+                "● running" if running else "○ stopped")
+            self._state[profile.id].setText(label)
+            colour = "#34d399" if here or running else "#f87171"
+            if profile.id != self._current and running:
+                colour = "#fbbf24"
+            self._state[profile.id].setStyleSheet(f"color: {colour};")
+
+    def _write(self, text: str) -> None:
+        self.log.append(text)
+        self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
+
+    def _copy(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        QApplication.clipboard().setText(self.log.toPlainText())
+        self.status.setText("Log copied.")
+
+    # -- actions ---------------------------------------------------
+    def _go(self, profile) -> None:
+        from .profiles import switch, summary
+
+        self.log.clear()
+        self.status.setText(f"Switching to {profile.label}…")
+        self._write(f"Switch → {profile.label}")
+
+        def work() -> None:
+            results = switch(profile, on_step=lambda step: self._queued(step.label))
+            self._queued(summary(results))
+            context = "\n".join(f"{r.step.action} {r.step.unit}: {r.detail or 'ok'}" for r in results)
+            self._queued(f"---\n{context}")
+
+        self._run(work)
+
+    def _start_only(self, profile) -> None:
+        """Start a plan without opening its window, still stopping the others."""
+        from .profiles import switch, summary
+
+        self.status.setText(f"Loading {profile.label}…")
+        self._write(f"Load → {profile.label} (other plans stop first)")
+
+        def work() -> None:
+            results = switch(profile, open_window=False,
+                             on_step=lambda step: self._queued(step.label))
+            self._queued(summary(results))
+            context = "\n".join(f"{r.step.action} {r.step.unit}: {r.detail or 'ok'}" for r in results)
+            self._queued(f"---\n{context}")
+
+        self._run(work)
+
+    def _stop_plan(self, profile) -> None:
+        from .profiles import run_systemctl, unit_active
+
+        self.status.setText(f"Stopping {profile.label}…")
+        self._write(f"Stop → {profile.label}")
+
+        def work() -> None:
+            for unit in (*profile.units, profile.desktop):
+                if unit_active(unit):
+                    self._queued(f"{unit}: {run_systemctl('stop', unit) or 'stopped'}")
+            self._queued("Stopped.")
+
+        self._run(work)
+
+    def _queued(self, text: str) -> None:
+        QTimer.singleShot(0, lambda: self._write(text))
+
+    def _run(self, work) -> None:
+        def wrapped() -> None:
+            try:
+                work()
+            except Exception as exc:  # never leave the panel silent
+                self._queued(f"{type(exc).__name__}: {exc}")
+            QTimer.singleShot(0, self.status.setText if False else self.refresh)
+
+        threading.Thread(target=wrapped, daemon=True).start()
 
 
 class EnginePanel(QDialog):
@@ -196,7 +368,7 @@ class EnginePanel(QDialog):
 
     def _act_all(self, action: str) -> None:
         for engine in ENGINES:
-            self._act(engine, action)
+            self._act(engine, action if engine.unit else "check")
 
     def refresh(self) -> None:
         try:
@@ -205,9 +377,9 @@ class EnginePanel(QDialog):
         except Exception:
             pass
         for engine in ENGINES:
-            _, state, start, reload, stop = self._rows[engine.key]
+            name, state, start, reload, stop = self._rows[engine.key]
             ok, why = probe(engine.health)
-            active = unit_active(engine.unit)
+            active = bool(engine.unit) and unit_active(engine.unit)
             if engine.key == "thinker":
                 ok, model, error = served_model(
                     engine.health.replace('/health', '/v1/models'))
@@ -259,6 +431,9 @@ class EngineChip(QFrame):
             row.addWidget(label)
         row.addWidget(self.reload)
         row.addWidget(self.stop)
+        if not engine.unit:
+            self.reload.hide()
+            self.stop.hide()
 
 
 class EngineStrip(QFrame):
@@ -298,10 +473,24 @@ class EngineStrip(QFrame):
         more.setToolTip("All engines, with load and reload")
         more.clicked.connect(lambda: self._on_open and self._on_open())
         row.addWidget(more)
+        plan = QPushButton("Plan · " + (self._plan_id().upper() or "?"))
+        plan.setObjectName("engBtn")
+        plan.setToolTip("Switch the whole voice stack between experiment plans")
+        plan.clicked.connect(self._open_profiles)
+        row.addWidget(plan)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.refresh)
         self._timer.start(2500)
         self.refresh()
+
+    def _open_profiles(self) -> None:
+        self._profiles = ProfilesPanel(self)
+        self._profiles.show()
+
+    def _plan_id(self) -> str:
+        from .profiles import current_profile
+
+        return current_profile()
 
     def _act(self, engine: Engine, action: str) -> None:
         chip = self.chips[engine.key]
@@ -315,7 +504,7 @@ class EngineStrip(QFrame):
         for engine in ENGINES:
             chip = self.chips[engine.key]
             ok, why = probe(engine.health, timeout=0.8)
-            active = unit_active(engine.unit)
+            active = bool(engine.unit) and unit_active(engine.unit)
             if engine.key == "thinker":
                 ok, model, error = served_model(
                     engine.health.replace('/health', '/v1/models'), timeout=0.8)

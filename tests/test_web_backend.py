@@ -128,7 +128,11 @@ def test_exact_transcript_interval_not_timestamp():
     assert client.request_result('A','msg_missing')['state'] == 'queued'
 
 
-def test_fragment_is_not_dispatched_as_work(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("text", "accepted"), [
+    ("we were ta", False),
+    ("Yes I want you to implement that", True),
+])
+def test_action_guard_distinguishes_fragments_from_complete_requests(tmp_path, monkeypatch, text, accepted):
     class InlineThread:
         def __init__(self, **kwargs):
             pass
@@ -149,10 +153,50 @@ def test_fragment_is_not_dispatched_as_work(tmp_path, monkeypatch):
     conversation = SimpleNamespace(respond=lambda *a: {'route': 'action', 'speech': ''})
     backend = WebBackend(client, tmp_path / 'state.sqlite', conversation=conversation)
     gen = backend.select('browser', 'A')
-    turn = backend.submit('browser', 'A', gen, 'frag', 'we were ta', 'chat')
-    backend._converse('browser', 'A', gen, 'frag', 'we were ta')
-    assert client.calls == [], 'a clipped fragment must not reach the worker'
-    assert 'whole idea' in backend.history('A')[0]['result']
+    backend.submit('browser', 'A', gen, 'frag', text, 'chat')
+    backend._converse('browser', 'A', gen, 'frag', text)
+    if accepted:
+        assert len(client.calls) == 1
+        assert backend.history('A')[0]['state'] == 'accepted'
+    else:
+        assert client.calls == [], 'a clipped fragment must not reach the worker'
+        assert 'whole idea' in backend.history('A')[0]['result']
+
+
+def test_last_task_answers_from_the_record_without_the_model(tmp_path, monkeypatch):
+    class InlineThread:
+        def __init__(self, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr('opencode_voice_console.web_backend.threading.Thread', InlineThread)
+
+    class Client2(Client):
+        def get_session(self, sid):
+            return SimpleNamespace(id=sid, title='Loki conversation', provider='bifrost-local',
+                                   busy=False)
+
+    called = []
+    backend = WebBackend(Client2(), tmp_path / 'state.sqlite',
+                         conversation=SimpleNamespace(
+                             respond=lambda *a: called.append(1) or {'route': 'chat', 'speech': 'x'}))
+    gen = backend.select('browser', 'A')
+    backend.submit('browser', 'A', gen, 'work', 'Keep the orb inside the shrinking court.', 'action')
+    backend.update('work', 'done', 'The orb and ice shard now ride the shrinking walls.')
+    text = 'Okay, what is the last task that we did?'
+    backend.submit('browser', 'A', gen, 'last', text, 'chat')
+    backend._converse('browser', 'A', gen, 'last', text)
+    result = backend.history('A')[-1]['result']
+    assert 'ride the shrinking walls' in result
+    assert called == [], 'a last-task question must not wait for the model'
+
+
+def test_consult_request_tells_the_worker_to_answer_not_change_code(tmp_path):
+    backend = WebBackend(Client(), tmp_path / 'state.sqlite')
+    instruction = backend._worker_instruction('A', 'turn', 'Yes, so you should ask the main agent.')
+    assert 'not to change code' in instruction
 
 
 def test_second_action_is_refused_while_one_is_in_flight(tmp_path):
@@ -207,6 +251,8 @@ def test_status_question_uses_real_state_not_the_model(tmp_path, monkeypatch):
     assert quick['result'] == 'The worker in this session is idle.'
     assert 'idle' in details['result'] and 'still marked queued' in details['result']
     assert called == [], 'neither status route should ask the model'
+    backend.update('work', 'done', 'Fixed and verified. Power-ups stay inside the shrinking court.')
+    assert 'Power-ups stay inside the shrinking court.' in backend._status_report('A', client.get_session('A'))
 
 
 def test_repeat_question_returns_the_previous_answer(tmp_path, monkeypatch):
