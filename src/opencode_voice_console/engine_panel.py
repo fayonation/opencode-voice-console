@@ -33,9 +33,9 @@ class Engine:
 
 
 ENGINES: tuple[Engine, ...] = (
-    Engine("voice", "Voice", "LFM3 2B", "loki-plan-b-tts.service",
+    Engine("voice", "Voice", "LFM3", "loki-plan-b-tts.service",
            "http://127.0.0.1:8082/health", "LFM3-Audio speech on llama.cpp (CPU)"),
-    Engine("recognition", "Recognition", "Nemotron 0.6B", "loki-plan-b-asr.service",
+    Engine("recognition", "ASR", "Nemotron", "loki-plan-b-asr.service",
            "http://127.0.0.1:8083/health", "Nemotron streaming ASR + Silero VAD"),
     Engine("backend", "Backend", "branch", "loki-plan-b-web.service",
            "http://127.0.0.1:8792/api/health", "Turns, routing, session binding"),

@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QApplication,
     QComboBox,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -359,7 +360,10 @@ class MainWindow(QMainWindow):
         head.setSpacing(16)
         head.addLayout(titles, 1)
         self.engine_strip = EngineStrip(on_open=self.show_engines)
-        head.addWidget(self.engine_strip, 0, Qt.AlignmentFlag.AlignTop)
+        engine_row = QHBoxLayout()
+        engine_row.setContentsMargins(0, 2, 0, 2)
+        engine_row.addStretch(1)
+        engine_row.addWidget(self.engine_strip)
 
         panes = QSplitter(Qt.Orientation.Vertical)
         panes.setChildrenCollapsible(False)
@@ -436,13 +440,16 @@ class MainWindow(QMainWindow):
         self.start_voice_btn.clicked.connect(self.start_voice)
         self.stop_voice_btn = QPushButton("Stop")
         self.stop_voice_btn.clicked.connect(self.stop_voice)
-        self.end_voice_btn = QPushButton("End voice")
+        self.end_voice_btn = QPushButton("End")
+        self.end_voice_btn.setToolTip("End voice and stop listening")
         self.end_voice_btn.setToolTip("Release the microphone; accepted work continues")
         self.end_voice_btn.clicked.connect(self.stop_voice)
-        self.finish_btn = QPushButton("Done speaking")
+        self.finish_btn = QPushButton("Done")
+        self.finish_btn.setToolTip("I have finished this thought; act on it now")
         self.finish_btn.setToolTip("Send what you have said so far, without waiting for silence")
         self.finish_btn.clicked.connect(self._finish_speaking)
-        self.hush_btn = QPushButton("Stop talking")
+        self.hush_btn = QPushButton("Hush")
+        self.hush_btn.setToolTip("Silence the voice now, without cancelling worker tasks")
         self.hush_btn.setToolTip("Silence Loki now without cancelling work")
         self.hush_btn.clicked.connect(self._hush_voice)
         self.mute_btn = QPushButton("Mute")
@@ -486,20 +493,27 @@ class MainWindow(QMainWindow):
         self.stats_label.setToolTip("Voice model stats")
         self.voice_status = QLabel("Voice idle")
         self.voice_status.setStyleSheet("color: #9ca3af;")
-        head.addWidget(self.voice_status, 0, Qt.AlignmentFlag.AlignTop)
-        controls = QHBoxLayout()
-        controls.setSpacing(6)
-        controls.addWidget(self.start_voice_btn)
-        controls.addWidget(self.mute_btn)
-        controls.addWidget(self.finish_btn)
-        controls.addWidget(self.hush_btn)
-        controls.addWidget(self.end_voice_btn)
-        controls.addSpacing(10)
-        controls.addWidget(self.voice_combo)
-        controls.addWidget(self.speed_combo)
-        controls.addWidget(self.preview_btn)
-        controls.addWidget(self.engines_btn)
-        controls.addStretch(1)
+
+        # One bar, three groups: microphone control, voice choice, window.
+        # Grouping is what makes it readable; the buttons themselves are the
+        # same handlers as before.
+        self.start_voice_btn.setObjectName("primary")
+        transport = self._group(self.start_voice_btn, self.mute_btn, self.finish_btn,
+                                self.hush_btn, self.end_voice_btn)
+        voice_pick = self._group(self.voice_combo, self.speed_combo, self.preview_btn)
+        self.engines_btn.hide()
+        window = self._group(self.compact_btn, self.theme_btn, self.activity_toggle)
+        transport_row = QHBoxLayout()
+        transport_row.setSpacing(10)
+        transport_row.addWidget(transport)
+        transport_row.addStretch(1)
+        transport_row.addWidget(window)
+
+        voice_row = QHBoxLayout()
+        voice_row.setSpacing(10)
+        voice_row.addWidget(voice_pick)
+        voice_row.addStretch(1)
+        voice_row.addWidget(self.voice_status)
 
         status_row = QHBoxLayout()
         status_row.setSpacing(10)
@@ -512,13 +526,12 @@ class MainWindow(QMainWindow):
         status_row.addWidget(self.worker_status)
         status_row.addWidget(self.activity_status)
         status_row.addStretch(1)
-        status_row.addWidget(self.activity_toggle)
-        status_row.addWidget(self.compact_btn)
-        status_row.addWidget(self.theme_btn)
         if self.config.voice_talker == "haru":
             head.addWidget(self._build_haru_bar(), 0, Qt.AlignmentFlag.AlignTop)
         right_layout.addLayout(head)
-        right_layout.addLayout(controls)
+        right_layout.addLayout(engine_row)
+        right_layout.addLayout(transport_row)
+        right_layout.addLayout(voice_row)
         right_layout.addLayout(status_row)
         right_layout.addWidget(panes, 1)
 
@@ -1007,6 +1020,21 @@ class MainWindow(QMainWindow):
             self.pending_timer.setInterval(1500)
             self.pending_timer.timeout.connect(self._refresh_local_pending)
             self.pending_timer.start()
+
+    def _group(self, *widgets) -> QFrame:
+        """A tight, rounded cluster so related controls read as one unit."""
+        frame = QFrame()
+        frame.setObjectName("seg")
+        layout = QHBoxLayout(frame)
+        layout.setContentsMargins(3, 3, 3, 3)
+        layout.setSpacing(6)
+        for widget in widgets:
+            if isinstance(widget, QPushButton):
+                # Style padding is not in the size hint; reserve the text.
+                widget.setMinimumWidth(
+                    widget.fontMetrics().horizontalAdvance(widget.text()) + 26)
+            layout.addWidget(widget)
+        return frame
 
     def show_engines(self) -> None:
         from .engine_panel import EnginePanel
@@ -3542,6 +3570,12 @@ QTextBrowser { background: #0b0b0b; border: 1px solid #262626; border-radius: 8p
 QLineEdit { background: #0b0b0b; border: 1px solid #333; border-radius: 7px; padding: 7px; color: #e5e7eb; }
 QLineEdit:focus { border-color: #f5f5f5; }
 QPushButton { background: #151515; border: 1px solid #444; border-radius: 7px; padding: 7px 12px; color: #e5e7eb; }
+QFrame#seg { border: 1px solid #2c2c2c; border-radius: 10px; background: #141414; }
+QFrame#seg QPushButton { border: none; border-radius: 7px; background: transparent; padding: 6px 10px; }
+QFrame#seg QPushButton:hover { background: #242424; }
+QFrame#seg QPushButton#primary { background: #f5f5f5; color: #111111; font-weight: 600; }
+QFrame#seg QPushButton#primary:hover { background: #ffffff; }
+QFrame#seg QComboBox { border: none; background: transparent; }
 QPushButton:hover { border-color: #f5f5f5; }
 QPushButton:disabled { color: #6b7280; background: #101010; }
 QStatusBar { color: #9ca3af; }
@@ -3564,6 +3598,11 @@ QTextBrowser { background: #ffffff; border: 1px solid #c8c8c8; border-radius: 8p
 QLineEdit { background: #ffffff; border: 1px solid #c8c8c8; border-radius: 7px; padding: 7px; color: #111111; }
 QLineEdit:focus { border-color: #111111; }
 QPushButton { background: #ffffff; border: 1px solid #111111; border-radius: 7px; padding: 7px 12px; color: #111111; }
+QFrame#seg { border: 1px solid #d9d9d9; border-radius: 10px; background: #ffffff; }
+QFrame#seg QPushButton { border: none; border-radius: 7px; background: transparent; padding: 6px 10px; }
+QFrame#seg QPushButton:hover { background: #efefef; }
+QFrame#seg QPushButton#primary { background: #111111; color: #ffffff; font-weight: 600; }
+QFrame#seg QComboBox { border: none; background: transparent; padding: 4px 6px; }
 QPushButton:hover { background: #111111; color: #ffffff; }
 QPushButton:disabled { color: #9ca3af; background: #eeeeee; }
 QStatusBar { color: #555555; }
