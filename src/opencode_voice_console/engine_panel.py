@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import subprocess
 import threading
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 
@@ -53,6 +54,25 @@ def probe(url: str, timeout: float = 1.5) -> tuple[bool, str]:
             return response.status == 200, f"HTTP {response.status}"
     except Exception as exc:  # connection refused, timeout, 5xx
         return False, f"{type(exc).__name__}: {exc}"[:120]
+
+
+def served_model(url: str, timeout: float = 1.5) -> tuple[bool, str, str]:
+    """(ok, model name, error) for the conversation model behind the backend."""
+    import json as _json
+
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            body = _json.loads(response.read() or b"{}")
+        model = str(body.get("model") or "")
+        return bool(body.get("ok")), model.split("/")[-1], str(body.get("error") or "")
+    except urllib.error.HTTPError as exc:
+        try:
+            body = _json.loads(exc.read() or b"{}")
+        except Exception:
+            body = {}
+        return False, "", str(body.get("error") or f"HTTP {exc.code}")[:120]
+    except Exception as exc:
+        return False, "", f"{type(exc).__name__}: {exc}"[:120]
 
 
 def unit_active(unit: str) -> bool:
@@ -160,6 +180,9 @@ class EnginePanel(QDialog):
             _, state, start, reload, stop = self._rows[engine.key]
             ok, why = probe(engine.health)
             active = unit_active(engine.unit)
+            if engine.key == "thinker":
+                ok, model, error = served_model(engine.health)
+                name.setText(f"Thinking · {model or 'none loaded'}")
             if ok:
                 state.setText("● running")
                 state.setStyleSheet("color: #34d399;")
@@ -264,6 +287,10 @@ class EngineStrip(QFrame):
             chip = self.chips[engine.key]
             ok, why = probe(engine.health, timeout=0.8)
             active = unit_active(engine.unit)
+            if engine.key == "thinker":
+                ok, model, error = served_model(engine.health, timeout=0.8)
+                chip.text.setText(f"Thinking · {model[:22]}" if ok and model else "Thinking · none loaded")
+                chip.text.setToolTip(engine.detail if ok else f"No conversation model: {error}")
             if ok:
                 chip.dot.setText("●")
                 chip.dot.setStyleSheet("color: #34d399;")
