@@ -353,9 +353,13 @@ class MainWindow(QMainWindow):
         titles.setSpacing(2)
         titles.addWidget(self.header)
         titles.addWidget(self.meta)
+        from .engine_panel import EngineStrip
+
         head = QHBoxLayout()
         head.setSpacing(16)
         head.addLayout(titles, 1)
+        self.engine_strip = EngineStrip(on_open=self.show_engines)
+        head.addWidget(self.engine_strip, 0, Qt.AlignmentFlag.AlignTop)
 
         panes = QSplitter(Qt.Orientation.Vertical)
         panes.setChildrenCollapsible(False)

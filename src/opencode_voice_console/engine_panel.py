@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -25,17 +26,18 @@ from PySide6.QtWidgets import (
 class Engine:
     key: str
     label: str
+    model: str
     unit: str
     health: str
     detail: str
 
 
 ENGINES: tuple[Engine, ...] = (
-    Engine("voice", "Voice engine", "loki-plan-b-tts.service",
-           "http://127.0.0.1:8082/health", "LFM3-Audio speech, British/Danish voices"),
-    Engine("recognition", "Recognition", "loki-plan-b-asr.service",
+    Engine("voice", "Voice", "LFM3 2B", "loki-plan-b-tts.service",
+           "http://127.0.0.1:8082/health", "LFM3-Audio speech on llama.cpp (CPU)"),
+    Engine("recognition", "Recognition", "Nemotron 0.6B", "loki-plan-b-asr.service",
            "http://127.0.0.1:8083/health", "Nemotron streaming ASR + Silero VAD"),
-    Engine("backend", "Backend", "loki-plan-b-web.service",
+    Engine("backend", "Backend", "branch", "loki-plan-b-web.service",
            "http://127.0.0.1:8792/api/health", "Turns, routing, session binding"),
 )
 
@@ -157,3 +159,85 @@ class EnginePanel(QDialog):
             start.setEnabled(not active)
             reload.setEnabled(active)
             stop.setEnabled(active)
+
+
+class EngineChip(QFrame):
+    """One engine at the top of the window: state, model, reload and stop."""
+
+    def __init__(self, engine: Engine, parent=None) -> None:
+        super().__init__(parent)
+        self.engine = engine
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(7, 2, 5, 2)
+        row.setSpacing(5)
+        self.dot = QLabel("○")
+        self.text = QLabel(f"{engine.label} · {engine.model}")
+        self.text.setToolTip(engine.detail)
+        self.reload = QPushButton("↻")
+        self.reload.setFixedSize(20, 20)
+        self.reload.setToolTip(f"Reload {engine.label.lower()} ({engine.unit})")
+        self.stop = QPushButton("⏻")
+        self.stop.setFixedSize(20, 20)
+        self.stop.setToolTip(f"Stop {engine.label.lower()} ({engine.unit})")
+        for label in (self.dot, self.text):
+            row.addWidget(label)
+        row.addWidget(self.reload)
+        row.addWidget(self.stop)
+
+
+class EngineStrip(QFrame):
+    """Top-right summary of everything the app needs to run."""
+
+    def __init__(self, parent=None, *, on_open=None) -> None:
+        super().__init__(parent)
+        self._on_open = on_open
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        self.chips: dict[str, EngineChip] = {}
+        for engine in ENGINES:
+            chip = EngineChip(engine, self)
+            chip.reload.clicked.connect(
+                lambda _checked=False, e=engine: self._act(e, "restart"))
+            chip.stop.clicked.connect(
+                lambda _checked=False, e=engine: self._act(e, "stop"))
+            self.chips[engine.key] = chip
+            row.addWidget(chip)
+        more = QPushButton("⋯")
+        more.setFixedSize(22, 22)
+        more.setToolTip("All engines, with load and reload")
+        more.clicked.connect(lambda: self._on_open and self._on_open())
+        row.addWidget(more)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self.refresh)
+        self._timer.start(2500)
+        self.refresh()
+
+    def _act(self, engine: Engine, action: str) -> None:
+        chip = self.chips[engine.key]
+        chip.dot.setText("…")
+        chip.dot.setToolTip(f"{action} {engine.unit}…")
+        threading.Thread(target=lambda: control(engine.unit, action),
+                         daemon=True).start()
+        QTimer.singleShot(1200, self.refresh)
+
+    def refresh(self) -> None:
+        for engine in ENGINES:
+            chip = self.chips[engine.key]
+            ok, why = probe(engine.health, timeout=0.8)
+            active = unit_active(engine.unit)
+            if ok:
+                chip.dot.setText("●")
+                chip.dot.setStyleSheet("color: #34d399;")
+                chip.dot.setToolTip(f"{engine.label} running")
+            elif active:
+                chip.dot.setText("◐")
+                chip.dot.setStyleSheet("color: #fbbf24;")
+                chip.dot.setToolTip(f"{engine.label} starting or not answering: {why}")
+            else:
+                chip.dot.setText("○")
+                chip.dot.setStyleSheet("color: #f87171;")
+                chip.dot.setToolTip(f"{engine.label} is stopped: {why}")
+            chip.reload.setEnabled(active)
+            chip.stop.setEnabled(active)
