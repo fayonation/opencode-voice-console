@@ -400,7 +400,10 @@ class MainWindow(QMainWindow):
         self.voice_view.setOpenExternalLinks(False)
         self.voice_view.verticalScrollBar().rangeChanged.connect(self._on_thread_range)
         self.voice_view.verticalScrollBar().actionTriggered.connect(self._on_thread_user_action)
-        voice_layout.addWidget(self.voice_view, 1)
+        # The stretch only takes space the thread does not need: a short
+        # conversation leaves it at the composer, a long one fills the pane.
+        voice_layout.addStretch(1)
+        voice_layout.addWidget(self.voice_view, 100)
 
         self.composer = QLineEdit()
         self.composer.setPlaceholderText("Talk to Loki or type here…")
@@ -593,18 +596,32 @@ class MainWindow(QMainWindow):
         position = bar.value()
         if not getattr(self, "_user_scrolled_up", False):
             position = -1  # follow the newest entry
+        self._conversation_rows = list(rows)
         self.voice_view.setHtml(self._conversation_html(rows))
+        QTimer.singleShot(0, self._anchor_conversation_bottom)
+        self.latest_btn.setVisible(self.voice_view.verticalScrollBar().maximum() > 0)
         if position >= 0:
             bar.setValue(position)
         QTimer.singleShot(0, self._settle_thread_scroll)
 
-    def _conversation_html(self, rows) -> str:
+    def _anchor_conversation_bottom(self) -> None:
+        """Short chats grow upward from the composer, not from the header."""
+        rows = getattr(self, "_conversation_rows", None)
+        if not rows:
+            return
+        height = int(self.voice_view.document().size().height()) + 18
+        if height < self.voice_view.viewport().height():
+            self.voice_view.setMaximumHeight(height)
+        else:
+            self.voice_view.setMaximumHeight(16777215)
+
+    def _conversation_html(self, rows, *, spacer: int = 0) -> str:
         """Chat-style cards: who spoke, when, and the state as a coloured chip."""
         dark = self.dark
-        page = "#0d0d0d" if dark else "#fafafa"
-        you_bg = "#1d1d1d" if dark else "#ffffff"
-        you_border = "#2b2b2b" if dark else "#e2e2e2"
-        reply_bg = "#141414" if dark else "#f2f2f2"
+        page = "#080808" if dark else "#f1f2f4"
+        you_bg = "#202020" if dark else "#ffffff"
+        you_border = "#3d3d3d" if dark else "#c9ccd2"
+        reply_bg = "#2a2a2a" if dark else "#e6edf8"
         muted = "#8b8b8b" if dark else "#6b6b6b"
         ink = "#e8e8e8" if dark else "#151515"
         chips = {
@@ -619,6 +636,8 @@ class MainWindow(QMainWindow):
             "cancelled": ("#94a3b8", "cancelled"),
         }
         blocks = [f"<body style='background:{page};color:{ink}'>"]
+        if spacer > 0:
+            blocks.append(f"<div style='height:{spacer}px'></div>")
         if not rows:
             blocks.append(f"<p style='color:{muted}'><i>Start voice and talk, or type below.</i></p>")
         newest = rows[-1]["id"] if rows else None
@@ -651,8 +670,9 @@ class MainWindow(QMainWindow):
                     f"<p style='margin:8px 0 3px 0'><span style='color:{muted};font-size:11px'>"
                     f"{html.escape(name)}</span> <span style='color:{colour};font-size:11px'>· {label}</span></p>")
                 blocks.append(
-                    f"<table width='100%' cellspacing='0' cellpadding='9' bgcolor='{reply_bg}'>"
-                    f"<tr><td>{html.escape(row['result'])}</td></tr></table>")
+                    f"<table width='100%' cellspacing='0' cellpadding='0' bgcolor='{reply_bg}'>"
+                    f"<tr><td width='4' bgcolor='{colour}'></td>"
+                    f"<td style='padding:9px'>{html.escape(row['result'])}</td></tr></table>")
             elif action:
                 blocks.append(
                     f"<p style='margin:6px 0 0 2px'><span style='color:{colour};font-size:11px'>{label}</span></p>")
@@ -679,7 +699,9 @@ class MainWindow(QMainWindow):
 
     def _on_thread_range(self, _minimum: int, maximum: int) -> None:
         # Content grew (new message, or layout finishing). Follow the end
-        # unless the reader deliberately scrolled up.
+        # unless the reader deliberately scrolled up. A short conversation has
+        # nothing to jump to, so the hint is hidden rather than left floating.
+        self.latest_btn.setVisible(maximum > 0)
         if not getattr(self, "_user_scrolled_up", False):
             self.voice_view.verticalScrollBar().setValue(maximum)
 
@@ -3595,6 +3617,10 @@ class MainWindow(QMainWindow):
         bar = browser.verticalScrollBar()
         bar.setValue(bar.maximum())
 
+    def resizeEvent(self, event: Any) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        QTimer.singleShot(0, self._anchor_conversation_bottom)
+
     def closeEvent(self, event: Any) -> None:  # noqa: N802
         try:
             self._remember_compact_position()
@@ -3620,6 +3646,16 @@ QTextBrowser { background: #0b0b0b; border: 1px solid #262626; border-radius: 8p
 QLineEdit { background: #0b0b0b; border: 1px solid #333; border-radius: 7px; padding: 7px; color: #e5e7eb; }
 QLineEdit:focus { border-color: #f5f5f5; }
 QPushButton { background: #151515; border: 1px solid #444; border-radius: 7px; padding: 7px 12px; color: #e5e7eb; }
+
+QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
+QScrollBar::handle:vertical { background: #3a3a3a; border-radius: 4px; min-height: 28px; }
+QScrollBar::handle:vertical:hover { background: #555555; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
+QScrollBar::handle:horizontal { background: #3a3a3a; border-radius: 4px; min-width: 28px; }
+QScrollBar::handle:horizontal:hover { background: #555555; }
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
 QFrame#seg { border: 1px solid #2c2c2c; border-radius: 10px; background: #141414; }
 QFrame#seg QPushButton { border: none; border-radius: 7px; background: transparent; padding: 6px 10px; }
 QFrame#seg QPushButton:hover { background: #242424; }
@@ -3648,6 +3684,16 @@ QTextBrowser { background: #ffffff; border: 1px solid #c8c8c8; border-radius: 8p
 QLineEdit { background: #ffffff; border: 1px solid #c8c8c8; border-radius: 7px; padding: 7px; color: #111111; }
 QLineEdit:focus { border-color: #111111; }
 QPushButton { background: #ffffff; border: 1px solid #111111; border-radius: 7px; padding: 7px 12px; color: #111111; }
+
+QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
+QScrollBar::handle:vertical { background: #c4c4c4; border-radius: 4px; min-height: 28px; }
+QScrollBar::handle:vertical:hover { background: #9a9a9a; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
+QScrollBar::handle:horizontal { background: #c4c4c4; border-radius: 4px; min-width: 28px; }
+QScrollBar::handle:horizontal:hover { background: #9a9a9a; }
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
 QFrame#seg { border: 1px solid #d9d9d9; border-radius: 10px; background: #ffffff; }
 QFrame#seg QPushButton { border: none; border-radius: 7px; background: transparent; padding: 6px 10px; }
 QFrame#seg QPushButton:hover { background: #efefef; }
