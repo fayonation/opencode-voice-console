@@ -8,6 +8,51 @@ Everything on the voice path runs on this machine. OpenCode sessions keep
 their own models, tools and permission model; the voice layer only binds an
 utterance to one session, forwards it verbatim, and narrates what happened.
 
+## Plan B — this branch (`feat/plan-b-duplex-voice`)
+
+`main` remains **V1**: Kokoro speech, Parakeet recognition, gateway intent. This
+branch keeps V1's session binding, routing, worker watch and UI, and replaces
+the voice path with local engines that fit this machine:
+
+| Role | Service | Port | Model |
+|---|---|---|---|
+| Speaks | `loki-plan-b-tts.service` | 8082 | LFM3-Audio-2B Q8 (llama.cpp, CPU), streaming PCM |
+| Hears | `loki-plan-b-asr.service` | 8083 | Nemotron 3.5 streaming ASR + Silero VAD (speech.cpp) |
+| Thinks | `loki-plan-b-chat.service` | 8084 | LFM3-1.7B-heretic Q4, JSON-schema output, one slot |
+| Orchestrates | `loki-plan-b-web.service` | 8792 | this branch's backend, its own SQLite state |
+
+The coding worker stays on the shared 35B model; the 1.7B exists so worker
+generation cannot starve conversation.
+
+```bash
+export VOICE_TALKER=local LOKI_LFM3_TTS=1 LOKI_STREAMING_ASR=1 \
+       LOKI_BACKEND_URL=http://127.0.0.1:8792 LOKI_CHAT_URL=http://127.0.0.1:8084 \
+       VOICE_INSTANCE=opencode-voice-console-plan-b
+.venv/bin/python -m opencode_voice_console --full
+```
+
+Key behaviours: turn-taking follows the recogniser (not a timer); a trailing-off
+utterance is held, judged by the voice brain, and combined with what follows;
+filler-only speech is never sent; one worker action at a time; late receipts
+settle truthfully; status/repeat/identity never call a model; Hex keeps the mic
+when it dictates.
+
+The header exposes every engine with Reload/Stop (`All` opens the full panel
+with Load/Reload/Stop, debug-data size and cleanup). A wave and an utterance
+strip above the conversation show what was heard and what happened to it, and
+the speed badge reports the thinking model's tokens/s.
+
+Debug trail (local only, pruned automatically): utterance WAVs in
+`~/.local/state/opencode-voice-console/audio/YYYYMMDD/` kept **2 days**,
+`transcripts.log` and `voice-debug.log` trimmed to **2 MB**, turn records
+**30 days**.
+
+Full configuration, measurements and known limits: **`BRANCH.md`**.
+
+> The sections below describe **V1 on `main`** (ConvFill/Kokoro, Haru
+> experiments). They are kept for reference and are not the running setup on
+> this branch.
+
 ## What it is
 
 - **A concierge, not a coder.** The voice layer never edits files or runs

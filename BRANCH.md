@@ -1,73 +1,135 @@
 # Loki — voice experience recovery and experiment plan
 
-## Plan B — duplex voice engine on this branch (Dec 11, current work)
+## Plan B — current configuration (Dec 11)
 
-Branch `feat/plan-b-duplex-voice`. V1 on `main` (Kokoro + Parakeet + Qwen intent)
-stays the production app and its services are not touched by this branch.
+Branch `feat/plan-b-duplex-voice`. **V1 on `main` is untouched and stays the
+production app.** This branch reruns Loki's voice path on engines that fit this
+machine: V1's session binding, routing, worker watch and UI are kept; spoken
+output, recognition and the conversational model are replaced.
 
-**Goal.** Replace the talker path only: keep V1's session binding, routing,
-worker watch and UI, and swap (a) spoken output and (b) recognition for engines
-that fit this machine and sound better.
+### Services
 
-### What runs
-
-| Piece | Service | Endpoint | Notes |
+| Role | Unit | Port | Model / engine |
 |---|---|---|---|
-| Voice engine | `loki-plan-b-tts.service` | `:8082` | LFM3-Audio-2B Q8 on llama.cpp, CPU, 10 threads, `--metrics`. Voices `female`/`male` per language; pinned to `da:male` (Loki) and `fr:female` (Luna). PCM streaming enabled, first 0.5 s in ~0.7 s. |
-| Recognition | `loki-plan-b-asr.service` | `:8083` | speech.cpp with `nemotron-3.5-asr-streaming-0.6b` + `silero-vad`. `/v1/realtime`: `speech_started`, partial `…transcription.delta`, `speech_stopped`, `…completed`. Turn ends on speech, not a timer. |
-| Backend | `loki-plan-b-web.service` | `:8792` | This branch's `opencode_voice_console.web`, **no `--audio`** (Kokoro is not in this path). Own state file `web-plan-b.sqlite3`, copied from V1 so history carried over. |
+| Speaks | `loki-plan-b-tts.service` | `:8082` | LFM3-Audio-2B Q8 on llama.cpp, CPU, 10 threads, `--metrics`. Streams PCM (`speech_chunks`, 0.5 s blocks). Voices are one female + one male per language; pinned to `da:male` (Loki) and `fr:female` (Luna). |
+| Hears | `loki-plan-b-asr.service` | `:8083` | speech.cpp with `nemotron-3.5-asr-streaming-0.6b` + `silero-vad`. `/v1/realtime`: speech_started, partial `…transcription.delta`, speech_stopped, `…completed`. Server VAD silence 1000 ms. |
+| Thinks | `loki-plan-b-chat.service` | `:8084` | **LFM3-1.7B-heretic Q4_K_M** on llama.cpp, CPU, 6 threads, `-c 8192 -np 1` (one slot: `-np 4` silently divides context to 2048 and caused HTTP 500s), `--metrics`, JSON-schema output. |
+| Orchestrates | `loki-plan-b-web.service` | `:8792` | This branch's `opencode_voice_console.web`, **no `--audio`** (Kokoro is not in this path). State file `web-plan-b.sqlite3`, seeded from V1 so history carried over. |
 
-Client env for the branch window: `VOICE_TALKER=local`, `LOKI_LFM3_TTS=1`,
-`LOKI_STREAMING_ASR=1`, `LOKI_BACKEND_URL=http://localhost:8792`,
-`VOICE_INSTANCE=opencode-voice-console-plan-b`, autostart off.
-`scripts/lfm3-serve.sh` and `scripts/nemotron-serve.sh` start the engines;
-`scripts/loki-web-plan-b.sh` starts the backend.
+The **coding worker stays on the shared 35B (Qwen4) through strata**; the 1.7B is
+only the voice brain, so worker generation cannot starve conversation (before
+this split, replies waited 20–100 s behind the worker).
 
-### Code map (this branch)
+### Window environment (desktop trial window)
 
-- `backend_link.py` — `HttpBackend` (port from `LOKI_BACKEND_URL`), `Lfm3Audio`
-  (`speech`, chunked `speech_chunks`, atempo for non-1× speeds), `QwenAudio`
-  kept from the Plan C trial.
-- `streaming_asr.py` — one WebSocket, 16 kHz → 24 kHz resample, events only.
-- `local_voice.py` — `_loop_streaming` (engine VAD closes turns; partial text in
-  the status; one dispatch per utterance) alongside the original `_loop`;
-  falls back to V1 recognition when `:8083` is unreachable.
-- `engine_panel.py` — `EngineStrip` (header cluster) and `EnginePanel`
-  (load/reload/stop per unit) for `:8082`, `:8083`, `:8792`.
-- `web_backend.py` — stale queued receipts settle to `ambiguous` after 10 min of
-  absence; worker "facts" query cached per session (30 min) and injected as
-  “already implemented” context; identity/presence/acknowledgement answered
-  without the model.
-- `ui.py` — grouped header (engines cluster, transport, voice row), chat-style
-  conversation cards with state chips, themed scrollbars, bottom-anchored
-  thread, speed badge fed from `:8082` metrics.
+```
+VOICE_TALKER=local
+LOKI_LFM3_TTS=1                 # speak through :8082
+LOKI_STREAMING_ASR=1            # recognise through :8083
+LOKI_BACKEND_URL=http://127.0.0.1:8792
+LOKI_CHAT_URL=http://127.0.0.1:8084   # voice brain; backend uses the same
+VOICE_INSTANCE=opencode-voice-console-plan-b
+OPENCODE_VOICE_AUTOSTART=0
+```
 
-### Measurements on this machine (RTX 5080 busy with Qwen4, CPU shared)
+`LOKI_CHAT_URL` absent ⇒ the shared gateway (`:18081`) is used instead.
 
-- LFM3 synthesis, idle box: RTF 0.75–0.95; under 16-core synthetic load 0.9–2.2.
-  First streamed PCM 0.67 s (1×), ~3.3 s at 1.15× (ffmpeg atempo window).
-- Qwen3-TTS 0.6B CPU as the Plan C control: RTF ~5.4. Not viable here.
-- Haru Q8 on Intel iGPU: fits (~7.6 GiB) but **0.58×** real time — rejected.
-- Streaming Nemotron: 5.46 s utterance transcribed in 0.42 s; submit 0.97 s
-  after the last voiced frame (was 4–15 s with offline chunking).
+Start scripts: `scripts/lfm3-serve.sh`, `scripts/nemotron-serve.sh`,
+`scripts/loki-web-plan-b.sh`. Units live in `~/.config/systemd/user/`
+(`loki-plan-b-{tts,asr,chat,web}.service`; the window is a transient unit).
 
-### Verified
+### Behaviour that differs from V1
 
-Engine health and load/stop/reload through the in-app panel (stopped `:8083`,
-saw `○ stopped`, clicked Load, back to `●`); streaming turn end-to-end into one
-dispatch; LFM3 preview and playback at 1× and 1.15×; both themes rendered and
-inspected. `tests/test_local_voice.py`, `test_web_backend.py`,
-`test_local_conversation.py`: 42 pass. Branch tests need
-`PYTHONPATH=$PWD/src` — without it the installed V1 package is exercised instead.
+- **Turn-taking**: the recogniser decides when you stopped, not a timer. A final
+  transcript is either sent immediately (clear ending, >3 words), held for the
+  model's opinion when it trails off, or combined with what follows within the
+  hold window. Filler-only utterances ("um", "uh") are held and discarded —
+  never sent to the model.
+- **The model judges the pause**: `POST /api/endpoint` asks the voice brain
+  `{complete, prompt}`; if it says incomplete, Loki waits 4 s then says the
+  model's own short line ("Go on…"). If the brain cannot answer within 1.5 s the
+  text shape decides, so a busy model never blocks a turn.
+- **One action at a time**: a second work request while another is in flight is
+  refused with *“The worker is already on … so I did not start a second task.”*
+  (OpenCode would otherwise merge two instructions and copy one result onto both).
+- **Late receipts**: a turn whose session is no longer selected is cancelled
+  quietly; a queued action the worker no longer holds settles to `ambiguous`
+  after 10 min with a truthful line instead of looking pending forever.
+- **Facts**: once per session the worker is asked what is implemented; the list
+  is cached 30 min and injected as "already implemented, do not propose these".
+- **Deterministic answers**: status, repeat ("didn't catch that" included),
+  busy/done, identity and presence never call a model.
+- **Mic ownership**: Hex's JSON misses dictation, so busy detection also checks
+  Hex's PipeWire capture stream; while Hex holds the mic the capture loop stops
+  and the status says so.
 
-### Open
+### UI
 
-- First real owner conversation on the streaming path (end-of-speech latency).
-- Duplicate suggestions are mitigated by worker facts, not eliminated; the facts
-  prompt is visible in the OpenCode session.
-- `da:male` and `fr:female` read English with Danish/French accents by design;
-  more English timbres need a different engine (Pocket TTS / Piper).
-- Plan C (Qwen voices) parked; Haru (true duplex) parked behind real-time limits.
+- Header: engine cluster (`Voice · LFM3-Audio`, `Hearing · Nemotron`,
+  `Backend · port 8792`, `Thinking · <model>`) with Reload/Stop per unit and
+  **All** for the full Engines window (Load/Reload/Stop/Reload all, plus
+  *Debug data* size and **Clean now**).
+- Start voice becomes a green **Live** button while running.
+- Wave row above the conversation: 170 px mic/out meter plus a strip of the last
+  six utterances with what happened to each — `heard` (amber), `combined`
+  (blue), `sent` (green) — so "what I said" can be compared with "what was sent".
+  The meter keeps moving with your voice while the status says *Thinking*.
+- Conversation: chat cards with timestamps and state chips (done/working/failed),
+  replies attributed to Worker or Luna/Loki, bottom-anchored, themed scrollbars.
+- Speed badge shows the **thinking** model's tokens/s (`:8084`), `–` when idle.
+
+### Debug trail and retention
+
+| What | Where | Kept |
+|---|---|---|
+| Utterance audio (16 kHz mono, 1.5 s preroll) | `~/.local/state/opencode-voice-console/audio/YYYYMMDD/*.wav` | 2 days |
+| Transcripts + decision + audio path | `…/transcripts.log` | trimmed to 2 MB |
+| Timing trace (onset, submit, playback gaps) | `…/voice-debug.log` | trimmed to 2 MB |
+| Conversation turns | `…/web-plan-b.sqlite3` | 30 days |
+
+Cleanup runs at launch and daily (`housekeeping.py`), and from the Engines
+window. Nothing is uploaded. `-unbound.wav` files are audio for finals that
+arrived without an onset — evidence, not a normal case.
+
+### Measurements (this machine)
+
+| Path | Result |
+|---|---|
+| Speech engine (LFM3-Audio Q8, CPU) | RTF 0.74–0.95 idle-ish, 1.5–2.2 under load; first streamed PCM 0.67 s at 1× |
+| Voice brain (LFM3-1.7B Q4, CPU) | 0.8–3.6 s per route decision; 27 tok/s while generating |
+| End-to-end voice reply | ~5 s typical with the private brain; 20–100 s when it shared the 35B slot |
+| Recognition | 5.46 s utterance transcribed in 0.42 s; submit ~1 s after last voiced frame |
+| Rejected alternatives | Qwen3-TTS 0.6B CPU RTF 5.4; Haru Q8 on iGPU 0.58× real time; Qwen CustomVoice has no British timbre |
+
+### Commands
+
+```bash
+# branch tests (PYTHONPATH is required: otherwise the installed V1 package runs)
+PYTHONPATH=$PWD/src .venv/bin/python -m pytest -q \
+  tests/test_local_voice.py tests/test_web_backend.py tests/test_local_conversation.py
+
+systemctl --user status loki-plan-b-{tts,asr,chat,web}.service
+curl -fsS 127.0.0.1:8082/health 127.0.0.1:8083/health 127.0.0.1:8084/health
+curl -fsS 127.0.0.1:8792/api/thinker
+tail -f ~/.local/state/opencode-voice-console/{transcripts.log,voice-debug.log}
+```
+
+### Known limits
+
+- `da:male` / `fr:female` read English with Danish and French accents by design;
+  more English timbres need another engine (Pocket TTS / Piper).
+- Voice replies, speech synthesis and the worker share the CPU. Under heavy
+  worker load playback can gap (logged as `playback gap`); the audio itself is
+  complete.
+- The voice brain's context is 8192 tokens; very long sessions plus worker
+  context will need trimming or a larger context.
+- Worker "facts" prompting is visible as a turn inside the OpenCode session.
+- Plan C (Qwen voices) parked; Haru (true duplex) parked behind its real-time gap.
+
+### History
+
+The sections below are the earlier recovery work (Dec 9–10) and remain as
+reference. They no longer describe the running configuration.
 
 ### Historical plan (pre-Plan B)
 
