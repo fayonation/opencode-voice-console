@@ -188,6 +188,11 @@ class LocalVoice:
         self._recent_bytes = 0
         self._partial_at = 0.0
         self._debug_path = None
+        self.streaming_asr_url = os.environ.get(
+            "LOKI_STREAMING_ASR_URL",
+            "ws://127.0.0.1:8083/v1/realtime" if os.environ.get("LOKI_STREAMING_ASR") == "1" else "",
+        )
+        self.streaming = None
 
     # -- lifecycle -------------------------------------------------
     @property
@@ -219,6 +224,8 @@ class LocalVoice:
 
     def stop(self) -> None:
         self._stop.set()
+        if self.streaming is not None:
+            self.streaming.stop()
         self.hush()
         thread = self._thread
         if thread and thread.is_alive():
@@ -449,7 +456,13 @@ class LocalVoice:
                 if self._stop.is_set():
                     return
                 self._emit("status", text="Listening")
-                self._loop(frames)
+                if self.streaming_asr_url and not self._streaming_ready():
+                    self._emit("status", text="Streaming recogniser is offline; using the local one.")
+                    self.streaming_asr_url = ""
+                if self.streaming_asr_url:
+                    self._loop_streaming(frames)
+                else:
+                    self._loop(frames)
         except Exception as exc:
             self._emit("status", text=f"Microphone unavailable: {exc}", error=True)
         finally:
@@ -585,6 +598,88 @@ class LocalVoice:
                     self._report_unsubmitted(bound, keep_listening=False)
                 self._hold = None
                 clip.clear(); clip_bytes = 0; bound = None
+
+    def _streaming_ready(self) -> bool:
+        """A missing recogniser must not silence the app; fall back to V1's."""
+        import urllib.request
+
+        url = self.streaming_asr_url.replace("ws://", "http://").split("/v1/")[0] + "/health"
+        try:
+            with urllib.request.urlopen(url, timeout=2) as response:
+                return response.status == 200
+        except Exception:
+            return False
+
+    def _loop_streaming(self, frames: queue.Queue) -> None:
+        """Recognition as you speak; the engine decides when the turn ends."""
+        from .streaming_asr import StreamingAsr
+
+        self.streaming = StreamingAsr(self.streaming_asr_url, self.events)
+        self.streaming.start()
+        bound = None
+        speech_end = 0.0
+        saw_speech = False
+        while not self._stop.is_set():
+            # Microphone first: the engine hears every frame, silence included.
+            try:
+                block, frame_end = frames.get(timeout=.05)
+            except queue.Empty:
+                block = None
+            if block is not None:
+                if not self._capturing():
+                    continue
+                voiced = _rms(block) > .012
+                if voiced:
+                    speech_end = frame_end
+                    if bound is None:
+                        current = self.session_getter()
+                        if current is not None:
+                            bound = {"session": current[0], "generation": current[1],
+                                     "pending": self._one_pending(current[0]),
+                                     "speech_end": frame_end,
+                                     "turn_id": "dsk-" + uuid.uuid4().hex}
+                self.streaming.feed(block)
+            # Then whatever the engine reported since the last frame.
+            while True:
+                try:
+                    event = self.events.get_nowait()
+                except queue.Empty:
+                    break
+                kind = event.get("type")
+                if kind == "asr_speech_started":
+                    saw_speech = True
+                    self.hush()  # barge-in: the person is talking
+                    self._emit("speech_started")
+                    self._emit("status", text="Hearing you…")
+                    if bound is None:
+                        current = self.session_getter()
+                        if current is not None:
+                            bound = {"session": current[0], "generation": current[1],
+                                     "pending": self._one_pending(current[0]),
+                                     "speech_end": time.monotonic(),
+                                     "turn_id": "dsk-" + uuid.uuid4().hex}
+                elif kind == "asr_partial":
+                    text = str(event.get("text") or "")
+                    if text:
+                        self._emit("status", text=f"Hearing: {text[-70:]}")
+                elif kind == "asr_speech_stopped":
+                    if bound is not None and not bound.get("heard"):
+                        self._queue_heard_cue(bound)
+                elif kind == "asr_final":
+                    text = str(event.get("text") or "").strip()
+                    if bound is None or not text:
+                        saw_speech = False
+                        continue
+                    bound["speech_end"] = speech_end or time.monotonic()
+                    if not self._capturing():
+                        bound = None
+                        saw_speech = False
+                        continue
+                    self._dispatch(bound, text)
+                    bound = None
+                    saw_speech = False
+                elif kind == "asr_error":
+                    self._emit("status", text=f"Recognition problem: {event.get('text')}")
 
     def _check_barge_words(self) -> None:
         now = time.monotonic()

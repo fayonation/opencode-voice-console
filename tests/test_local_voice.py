@@ -554,3 +554,21 @@ def test_engine_voice_sets_accent_and_gender(tmp_path):
     audio.voice = 'en-us:female'
     payload = __import__('json').loads(audio._payload('hello'))
     assert payload['voice'] == 'female' and payload['lang'] == 'en-us'
+
+
+def test_streaming_client_resamples_16k_to_the_engine_rate():
+    from opencode_voice_console.streaming_asr import StreamingAsr
+
+    client = StreamingAsr('ws://127.0.0.1:8083/v1/realtime', queue.Queue())
+    out = client._resample(loud(480))  # 30 ms of 16 kHz
+    assert len(out) == 480 * 1.5 * 2
+
+
+def test_streaming_client_falls_back_when_the_engine_is_missing():
+    from opencode_voice_console.local_voice import LocalVoice
+
+    audio, backend = Audio(), Backend()
+    frames = queue.Queue()
+    v = LocalVoice(audio, backend, 'probe', queue.Queue(), lambda: None)
+    v.streaming_asr_url = 'ws://127.0.0.1:1/v1/realtime'
+    assert v._streaming_ready() is False
