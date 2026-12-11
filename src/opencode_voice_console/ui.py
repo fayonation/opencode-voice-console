@@ -442,7 +442,6 @@ class MainWindow(QMainWindow):
         self.voice_combo.setToolTip(
             "Kokoro voice. Changing it restarts the voice service when Loki is awake."
         )
-        self.voice_combo.setMinimumWidth(200 if self._engine_voices() else 158)
         if self._engine_voices():
             for voice_id, label in LFM3_VOICES:
                 self.voice_combo.addItem(label, voice_id)
@@ -450,6 +449,12 @@ class MainWindow(QMainWindow):
         else:
             for option in VOICE_OPTIONS:
                 self.voice_combo.addItem(option.label, option.id)
+        # Size to the longest name rather than a fixed width; short labels like
+        # "Luna" and "Loki" should not reserve a 200 px box.
+        metrics = self.voice_combo.fontMetrics()
+        widest = max(metrics.horizontalAdvance(self.voice_combo.itemText(i))
+                     for i in range(self.voice_combo.count()))
+        self.voice_combo.setMinimumWidth(max(88, widest + 44))
         self.voice_combo.currentIndexChanged.connect(self._on_voice_combo)
         self.speed_combo = QComboBox()
         synth = self._synth_name()
