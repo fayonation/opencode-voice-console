@@ -245,7 +245,7 @@ def test_identity_uses_the_selected_voice_even_when_the_model_times_out(tmp_path
             return []
 
     def time_out(text, *args, **kwargs):
-        if text == 'Laura, how are you doing today?':
+        if text == 'Luna, how are you doing today?':
             raise InvalidConversationResponse('Malformed response')
         assert text in ('Tell me a joke.', 'Who are you? Tell me a joke.')
         raise BusyError()
@@ -255,17 +255,17 @@ def test_identity_uses_the_selected_voice_even_when_the_model_times_out(tmp_path
                          conversation=SimpleNamespace(respond=time_out))
     gen = backend.select('desktop', 'A')
     for voice, name, question in [
-        ('ff_siwis', 'Laura', 'Who am I talking to? Are you Loki or Laura?'),
-        ('bm_fable', 'Loki', 'Are you Laura or Loki?'),
+        ('ff_siwis', 'Luna', 'Who am I talking to? Are you Loki or Luna?'),
+        ('bm_fable', 'Loki', 'Are you Luna or Loki?'),
     ]:
         turn = backend.submit('desktop', 'A', gen, voice, question, 'chat', voice=voice)
         assert turn['state'] == 'done'
         assert turn['result'] == f"I'm {name}."
     turn = backend.submit('desktop', 'A', gen, 'ack', 'Okay, okay.', 'chat')
     assert turn['state'] == 'done' and turn['result'] == 'Got it.'
-    turn = backend.submit('desktop', 'A', gen, 'wake', 'Laura, are you up?', 'chat', voice='ff_siwis')
-    assert turn['state'] == 'done' and turn['result'] == "I'm here. It's Laura."
-    turn = backend.submit('desktop', 'A', gen, 'invalid', 'Laura, how are you doing today?', 'chat', voice='ff_siwis')
+    turn = backend.submit('desktop', 'A', gen, 'wake', 'Luna, are you up?', 'chat', voice='ff_siwis')
+    assert turn['state'] == 'done' and turn['result'] == "I'm here. It's Luna."
+    turn = backend.submit('desktop', 'A', gen, 'invalid', 'Luna, how are you doing today?', 'chat', voice='ff_siwis')
     assert turn['state'] == 'done'
     assert turn['result'] == "I heard you, but I couldn't get a usable reply. Could you try again?"
     assert backend.client.calls == []

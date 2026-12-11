@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import requests
 
-from .voices import DEFAULT_VOICE, LAURA_VOICE, voice_option
+from .voices import DEFAULT_VOICE, LUNA_VOICE, voice_option
 
 DEFAULT_CHAT_TIMEOUT = 600.0
 
@@ -61,7 +61,7 @@ class LocalConversation:
         personality = (
             'Be a lovely, warm assistant: kind, attentive, gently upbeat and practical. '
             'Sound caring and natural without teasing, theatricality or excessive familiarity. '
-            if voice == LAURA_VOICE else
+            if voice == LUNA_VOICE else
             'Your personality is a clever, warm trickster: confident, lightly mischievous, with occasional dry wit. '
             'Be playful when it fits the topic, never a nonstop comedian or a theatrical monologue. '
         )

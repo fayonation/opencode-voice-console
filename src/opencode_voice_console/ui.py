@@ -191,9 +191,10 @@ class MainWindow(QMainWindow):
             configured_voice if configured_voice in VOICE_BY_ID else DEFAULT_VOICE
         )
         if self._engine_voices():
-            self._qwen_audio.voice = str(
-                self.settings.value("lfm3_voice", LFM3_DEFAULT_VOICE) or LFM3_DEFAULT_VOICE
-            )
+            chosen = str(self.settings.value("lfm3_voice", LFM3_DEFAULT_VOICE) or "")
+            if chosen not in dict(LFM3_VOICES):
+                chosen = LFM3_DEFAULT_VOICE
+            self._qwen_audio.voice = chosen
             self.voice_name = lfm3_persona(self._qwen_audio.voice)
         self.voice_lang = voice_option(self.voice_name).lang
         try:
@@ -1733,7 +1734,7 @@ class MainWindow(QMainWindow):
                 return
             self._status("Preparing the local voice; choose Preview again in a moment.")
             return
-        text = ("Hi, I’m Laura. I’m glad you’re here. What can I help you with today?"
+        text = ("Hi, I’m Luna. I’m glad you’re here. What can I help you with today?"
                 if voice_id == "ff_siwis" else
                 "Well, hello. Loki here. A little mischief, a little brilliance. "
                 "Shall we make something interesting?")

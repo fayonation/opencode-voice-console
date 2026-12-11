@@ -31,11 +31,11 @@ REPEAT_PHRASES = (
 
 IDENTITY_QUESTION = re.compile(
     r"(?:who (?:are you|am i (?:talking|speaking) to)|what(?: is|'s) your name|which voice are you|"
-    r"are you (?:laura|lora|loki)(?: or (?:laura|lora|loki))?)"
+    r"are you (?:luna|laura|lora|loki)(?: or (?:luna|laura|lora|loki))?)"
 )
 ACKNOWLEDGEMENT = re.compile(r"(?:okay|ok)(?:[ ,.!?]+(?:okay|ok))*")
 PRESENCE_QUESTION = re.compile(
-    r"(?:(?:laura|lora|loki),? )?(?:are you (?:up|there|awake|listening)|can you hear me)"
+    r"(?:(?:luna|laura|lora|loki),? )?(?:are you (?:up|there|awake|listening)|can you hear me)"
 )
 BUSY_QUESTION = re.compile(
     r"(?:(?:okay|ok),? )?(?:are you|is (?:the |your )?worker) "

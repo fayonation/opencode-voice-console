@@ -16,7 +16,7 @@ import urllib.parse
 import urllib.request
 import wave
 
-from .voices import ACK_TEXT, DEFAULT_SPEED, LFM3_DEFAULT_VOICE, LAURA_VOICE
+from .voices import ACK_TEXT, DEFAULT_SPEED, LFM3_DEFAULT_VOICE, LUNA_VOICE
 
 BASE = "http://localhost:8791"
 
@@ -103,7 +103,7 @@ class QwenAudio(HttpAudio):
             data=json.dumps({
                 "model": "Qwen3-TTS-12Hz-0.6B-CustomVoice",
                 "input": text,
-                "voice": "serena" if voice == LAURA_VOICE else "ryan",
+                "voice": "serena" if voice == LUNA_VOICE else "ryan",
                 "language": "en",
                 "response_format": "pcm",
             }).encode(),

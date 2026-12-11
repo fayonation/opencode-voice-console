@@ -38,11 +38,11 @@ def test_previous_voice_does_not_supply_assistant_examples(monkeypatch):
     monkeypatch.setattr('opencode_voice_console.local_conversation.requests.post', post)
     LocalConversation().respond('Hi', 'Loki conversation', [
         {'text': 'Earlier greeting', 'state': 'done', 'voice': 'bm_fable', 'result': "I'm Loki."},
-        {'text': 'Recent greeting', 'state': 'done', 'voice': 'ff_siwis', 'result': "I'm Laura."},
+        {'text': 'Recent greeting', 'state': 'done', 'voice': 'ff_siwis', 'result': "I'm Luna."},
     ], [], voice='ff_siwis')
-    assert messages[0]['content'].startswith('You are Laura,')
+    assert messages[0]['content'].startswith('You are Luna,')
     assert not any(m['role'] == 'assistant' and 'Loki' in m['content'] for m in messages)
-    assert any(m['role'] == 'assistant' and 'Laura' in m['content'] for m in messages)
+    assert any(m['role'] == 'assistant' and 'Luna' in m['content'] for m in messages)
 
 
 def test_rewritten_action_preserves_original_instruction(monkeypatch):

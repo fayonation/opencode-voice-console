@@ -204,11 +204,11 @@ $('theme').onclick=()=>{document.body.classList.toggle('dark');localStorage.loki
 if(localStorage.lokiDark==='true')document.body.classList.add('dark');
 $('new-session').onclick=async()=>{try{const result=await api('/api/new-session',{});sessionStorage.lokiSession=result.id;selected='';generation='';await sessions();}catch(e){showError(e);}};
 $('preview').onclick=()=>{stopAudio();speak($('voice').value==='ff_siwis'
-  ? 'Hello. I am Lora, your sharp-eyed companion. What shall we explore together?'
+  ? 'Hello. I am Luna, your warm companion. What shall we explore together?'
   : 'Well, hello. Loki here. A little mischief, a little brilliance. Shall we make something interesting?',true);};
 $('voice').onchange=()=>{stopAudio();localStorage.lokiVoice=$('voice').value;};
 api('/api/voices').then(data=>{
-  const characters=[['bm_fable','Loki'],['ff_siwis','Lora']];
+  const characters=[['bm_fable','Loki'],['ff_siwis','Luna']];
   const options=characters.map(([id,label])=>{
     const option=document.createElement('option');option.value=id;option.textContent=label;
     option.disabled=!data.voices.some(voice=>voice.id===id);return option;
