@@ -657,14 +657,15 @@ class LocalVoice:
                             bound = {"session": current[0], "generation": current[1],
                                      "pending": self._one_pending(current[0]),
                                      "speech_end": time.monotonic(),
+                                     "heard": True,
                                      "turn_id": "dsk-" + uuid.uuid4().hex}
                 elif kind == "asr_partial":
                     text = str(event.get("text") or "")
                     if text:
                         self._emit("status", text=f"Hearing: {text[-70:]}")
                 elif kind == "asr_speech_stopped":
-                    if bound is not None and not bound.get("heard"):
-                        self._queue_heard_cue(bound)
+                    if bound is not None:
+                        bound["heard"] = True  # partial text already acknowledged
                 elif kind == "asr_final":
                     text = str(event.get("text") or "").strip()
                     if bound is None or not text:
