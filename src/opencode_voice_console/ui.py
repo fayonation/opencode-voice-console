@@ -471,6 +471,9 @@ class MainWindow(QMainWindow):
         self.preview_btn = QPushButton("Preview")
         self.preview_btn.setToolTip(f"Hear the selected {synth} voice and speed")
         self.preview_btn.clicked.connect(lambda: self._preview_voice(self.voice_name))
+        self.engines_btn = QPushButton("Engines")
+        self.engines_btn.setToolTip("See what the app needs, and load, reload or stop it")
+        self.engines_btn.clicked.connect(self.show_engines)
         self.compact_btn = QPushButton("Compact")
         self.compact_btn.clicked.connect(lambda: self.set_compact(True))
         self.theme_btn = QPushButton("Light")
@@ -491,6 +494,7 @@ class MainWindow(QMainWindow):
         controls.addWidget(self.voice_combo)
         controls.addWidget(self.speed_combo)
         controls.addWidget(self.preview_btn)
+        controls.addWidget(self.engines_btn)
         controls.addStretch(1)
 
         status_row = QHBoxLayout()
@@ -999,6 +1003,15 @@ class MainWindow(QMainWindow):
             self.pending_timer.setInterval(1500)
             self.pending_timer.timeout.connect(self._refresh_local_pending)
             self.pending_timer.start()
+
+    def show_engines(self) -> None:
+        from .engine_panel import EnginePanel
+
+        if getattr(self, "_engines", None) is None:
+            self._engines = EnginePanel(self, dark=self.dark)
+        self._engines.show()
+        self._engines.raise_()
+        self._engines.refresh()
 
     # -- compact window / theme / mute -----------------------------
 
@@ -1862,6 +1875,7 @@ class MainWindow(QMainWindow):
             menu.addAction("Reload Haru", self.reload_haru)
             menu.addAction("Unload Haru", self.unload_haru)
             menu.addSeparator()
+            menu.addAction("Engines…", self.show_engines)
             menu.addAction("Expand", lambda: self.set_compact(False))
             menu.addAction("Switch theme", self.toggle_theme)
             menu.exec(self.compact_card.mapToGlobal(position))
@@ -1916,6 +1930,7 @@ class MainWindow(QMainWindow):
             menu.addAction("Wake voice", self.start_voice)
         if running:
             menu.addAction("Stop voice", self.stop_voice)
+        menu.addAction("Engines…", self.show_engines)
         menu.addAction("Expand", lambda: self.set_compact(False))
         menu.addAction("Switch theme", self.toggle_theme)
         menu.exec(self.compact_card.mapToGlobal(position))
