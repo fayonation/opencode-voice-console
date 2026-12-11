@@ -175,8 +175,11 @@ def test_status_question_uses_real_state_not_the_model(tmp_path, monkeypatch):
     monkeypatch.setattr('opencode_voice_console.web_backend.threading.Thread', InlineThread)
 
     class Client2(Client):
+        busy = True
+
         def get_session(self, sid):
-            return SimpleNamespace(id=sid, title='Loki conversation', provider='bifrost-local', busy=True)
+            return SimpleNamespace(id=sid, title='Loki conversation', provider='bifrost-local',
+                                   busy=self.busy)
 
         def recent_text_messages(self, sid, limit):
             return []
@@ -193,6 +196,16 @@ def test_status_question_uses_real_state_not_the_model(tmp_path, monkeypatch):
     assert called == [], 'status must not ask the model'
     assert 'worker is still busy' in result.lower()
     assert 'fire power-up' in result
+
+    backend.update('work', 'queued', '')
+    client.busy = False
+    for turn_id, text in [('quick', 'Okay, are you busy now?'), ('details', 'Status report')]:
+        backend.submit('browser', 'A', gen, turn_id, text, 'chat')
+        backend._converse('browser', 'A', gen, turn_id, text)
+    quick, details = backend.history('A')[-2:]
+    assert quick['result'] == 'The worker in this session is idle.'
+    assert 'idle' in details['result'] and 'still marked queued' in details['result']
+    assert called == [], 'neither status route should ask the model'
 
 
 def test_repeat_question_returns_the_previous_answer(tmp_path, monkeypatch):
@@ -212,3 +225,51 @@ def test_repeat_question_returns_the_previous_answer(tmp_path, monkeypatch):
     backend.submit('browser', 'A', gen, 'two', 'repeat that please', 'chat')
     backend._converse('browser', 'A', gen, 'two', 'repeat that please')
     assert 'trail' in backend.history('A')[-1]['result']
+
+
+def test_identity_uses_the_selected_voice_even_when_the_model_times_out(tmp_path, monkeypatch):
+    from opencode_voice_console.local_conversation import BusyError, InvalidConversationResponse
+
+    class InlineThread:
+        def __init__(self, target, args, **kwargs):
+            self.target, self.args = target, args
+
+        def start(self):
+            self.target(*self.args)
+
+    class ConversationClient(Client):
+        def get_session(self, sid):
+            return SimpleNamespace(id=sid, title='Test')
+
+        def recent_text_messages(self, sid, limit):
+            return []
+
+    def time_out(text, *args, **kwargs):
+        if text == 'Laura, how are you doing today?':
+            raise InvalidConversationResponse('Malformed response')
+        assert text in ('Tell me a joke.', 'Who are you? Tell me a joke.')
+        raise BusyError()
+
+    monkeypatch.setattr('opencode_voice_console.web_backend.threading.Thread', InlineThread)
+    backend = WebBackend(ConversationClient(), tmp_path / 'state.sqlite',
+                         conversation=SimpleNamespace(respond=time_out))
+    gen = backend.select('desktop', 'A')
+    for voice, name, question in [
+        ('ff_siwis', 'Laura', 'Who am I talking to? Are you Loki or Laura?'),
+        ('bm_fable', 'Loki', 'Are you Laura or Loki?'),
+    ]:
+        turn = backend.submit('desktop', 'A', gen, voice, question, 'chat', voice=voice)
+        assert turn['state'] == 'done'
+        assert turn['result'] == f"I'm {name}."
+    turn = backend.submit('desktop', 'A', gen, 'ack', 'Okay, okay.', 'chat')
+    assert turn['state'] == 'done' and turn['result'] == 'Got it.'
+    turn = backend.submit('desktop', 'A', gen, 'wake', 'Laura, are you up?', 'chat', voice='ff_siwis')
+    assert turn['state'] == 'done' and turn['result'] == "I'm here. It's Laura."
+    turn = backend.submit('desktop', 'A', gen, 'invalid', 'Laura, how are you doing today?', 'chat', voice='ff_siwis')
+    assert turn['state'] == 'done'
+    assert turn['result'] == "I heard you, but I couldn't get a usable reply. Could you try again?"
+    assert backend.client.calls == []
+    for turn_id, text in [('timeout', 'Tell me a joke.'), ('mixed', 'Who are you? Tell me a joke.')]:
+        turn = backend.submit('desktop', 'A', gen, turn_id, text, 'chat')
+        assert turn['state'] == 'done'
+        assert turn['result'] == "I couldn't get an answer from the local model in time."

@@ -18,18 +18,26 @@ STATIC = Path(__file__).with_name('web_static')
 
 
 _ACKS: dict = {}
+_ACK_TEXT = {
+    'action': 'On it.',
+    'receipt': 'Check in.',
+    'repeat': "I didn't catch that. Please try again.",
+    'continue': 'I only caught part of that. Please continue.',
+}
 
 
-def ack_wav(audio, voice: str, speed: float) -> bytes:
+def ack_wav(audio, voice: str, speed: float, kind: str = 'action') -> bytes:
     """Pre-synthesized acknowledgement so dispatch is audible immediately."""
-    key = (voice, round(speed, 2))
+    text = _ACK_TEXT[kind]
+    key = (voice, round(speed, 2), kind)
     cached = _ACKS.get(key)
     if cached is None:
         try:
-            cached = audio.speech("On it.", speed, voice)
+            cached = audio.speech(text, speed, voice)
         except Exception:
             cached = b""
-        _ACKS[key] = cached
+        if cached:
+            _ACKS[key] = cached
     return cached
 
 
@@ -147,7 +155,7 @@ def make_handler(backend, audio=None):
                         raise ValueError('CPU audio adapter is not loaded.')
                     return self.send({'wav': base64.b64encode(
                         ack_wav(audio, str(data.get('voice', 'bm_fable')),
-                                float(data.get('speed', 1)))).decode()})
+                                float(data.get('speed', 1)), str(data.get('kind', 'action')))).decode()})
                 if self.path == '/api/speech':
                     if audio is None:
                         raise ValueError('CPU audio adapter is not loaded.')
@@ -188,6 +196,7 @@ def main():
         def warm() -> None:
             for voice in ('bm_fable', 'ff_siwis'):
                 for speed in (1.0, 0.9, 1.15):
+                    ack_wav(audio, voice, speed, 'receipt')
                     ack_wav(audio, voice, speed)
         threading.Thread(target=warm, daemon=True).start()
     server = ThreadingHTTPServer(('127.0.0.1', args.port), make_handler(backend, audio))

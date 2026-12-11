@@ -8,15 +8,21 @@ from __future__ import annotations
 
 import array
 import io
+import math
+import os
 import queue
+import re
 import threading
 import time
 import uuid
 import wave
 
 SAMPLE_RATE = 16000
-import os
 FRAME = 480  # 30 ms
+OUTPUT_RATE = 24000
+HEARD_PAUSE_BYTES = int(SAMPLE_RATE * 2 * .35)
+FINAL_PAUSE_BYTES = SAMPLE_RATE * 2 * 3
+CHECK_IN_DELAY = 2.0
 
 
 def _to_float32(pcm16: bytes) -> bytes:
@@ -39,6 +45,7 @@ _SHORT_WORDS = {
     "a", "i", "an", "to", "of", "in", "on", "at", "my", "we", "so", "ok",
     "no", "yes", "is", "it", "me", "us", "up", "out", "new", "two", "one",
     "the", "and", "or", "but", "for", "you", "not", "can", "do", "go", "now",
+    "app", "api", "tab", "bug", "web", "run", "fix", "add", "end", "log", "use",
 }
 
 _DANGLING = {
@@ -48,6 +55,13 @@ _DANGLING = {
     "lets", "let's", "me", "think", "want", "wanna", "gonna", "is", "are",
     "was", "that", "this", "it", "them", "then", "than", "about", "into",
 }
+
+
+_PUNCTUATED_ENDINGS = {"me", "it", "that", "this", "them", "then", "think"}
+_REQUEST_WITHOUT_OBJECT = re.compile(
+    r"(?:can|could|would|will) you (?:add|build|change|create|edit|fix|make|move|"
+    r"open|remove|rename|replace|show|tell|update|use)"
+)
 
 
 def looks_unfinished(text: str) -> bool:
@@ -60,10 +74,10 @@ def looks_unfinished(text: str) -> bool:
     words = clean.lower().rstrip(".!?").split()
     if not words:
         return True
-    if words[-1] in _DANGLING:
+    if _REQUEST_WITHOUT_OBJECT.fullmatch(" ".join(words)):
         return True
-    tail = set(words[-4:])
-    if tail & {"uh", "um", "er", "hmm", "like", "mean"}:
+    punctuated = clean.endswith((".", "!", "?"))
+    if words[-1] in _DANGLING and not (punctuated and words[-1] in _PUNCTUATED_ENDINGS):
         return True
     # A very short trailing token is usually a clipped word ("...we were ta").
     if len(words[-1]) <= 3 and words[-1] not in _SHORT_WORDS:
@@ -122,6 +136,24 @@ def _single(wav: bytes):
     return chunks
 
 
+def _heard_cue() -> bytes:
+    """An input receipt, with a short lead-in for wireless audio devices."""
+    frame_count = int(OUTPUT_RATE * .24)
+    pcm = array.array("h", (
+        int(5800 * math.sin(2 * math.pi * (620 + 90 * i / frame_count) * i / OUTPUT_RATE)
+            * math.sin(math.pi * i / frame_count) ** 2)
+        for i in range(frame_count)
+    ))
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as handle:
+        handle.setparams((1, 2, OUTPUT_RATE, 0, "NONE", "not compressed"))
+        handle.writeframes(bytes(int(OUTPUT_RATE * .12) * 2) + pcm.tobytes())
+    return buffer.getvalue()
+
+
+HEARD_CUE = _heard_cue()
+
+
 class LocalVoice:
     def __init__(self, audio, backend, browser: str, events, session_getter,
                  voice: str = "bm_fable", speed: float = 1.0):
@@ -135,14 +167,13 @@ class LocalVoice:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._play: queue.Queue = queue.Queue()
-        self._out_rate = 24000
+        self._out_rate = OUTPUT_RATE
         self._epoch = 0
         self._muted = False
         self._hex_busy = False
         self._stream = None
         self._inflight = 0.0
         self._speech_cache: dict[tuple[str, str, float], bytes] = {}
-        self._silence_needed = int(SAMPLE_RATE * 0.7)
         self._hold = None
         # How long to wait after a finished-sounding sentence before acting.
         try:
@@ -225,6 +256,10 @@ class LocalVoice:
 
     cancel_response = hush
 
+    def set_voice(self, voice: str) -> None:
+        self.voice = voice
+        self.hush()
+
     def send_text(self, text: str) -> None:  # parity with socket talkers
         self.hush()
 
@@ -260,7 +295,7 @@ class LocalVoice:
     def _capturing(self) -> bool:
         return not self._muted and not self._hex_busy
 
-    def _say(self, text: str) -> None:
+    def _say(self, text: str, *, timing: tuple[str, float] | None = None) -> None:
         text = " ".join(str(text or "").split())
         if not text or not self._capturing():
             return
@@ -268,6 +303,7 @@ class LocalVoice:
         if not sentences:
             return
         epoch = self._epoch
+        voice = self.voice
         chunks: queue.Queue = queue.Queue()
 
         def produce() -> None:
@@ -275,10 +311,10 @@ class LocalVoice:
                 if epoch != self._epoch or self._stop.is_set():
                     break
                 try:
-                    key = (sentence, self.voice, self.speed)
+                    key = (sentence, voice, self.speed)
                     wav = self._speech_cache.get(key)
                     if wav is None:
-                        wav = self.audio.speech(sentence, self.speed, self.voice)
+                        wav = self.audio.speech(sentence, self.speed, voice)
                         if wav and len(sentence) <= 60:
                             self._speech_cache[key] = wav
                 except Exception as exc:
@@ -292,13 +328,13 @@ class LocalVoice:
         self._emit("assistant_start")
         self._emit("assistant", text=text)
         self._emit("status", text="Speaking…")
-        self._play.put(("stream", chunks, epoch))
+        self._play.put(("stream", chunks, epoch, timing))
         self._play.join()
         self._emit("done")
         if self.running:
             self._emit("status", text="Listening")
 
-    def _ack(self) -> None:
+    def _ack(self, timing: tuple[str, float] | None = None) -> None:
         if not self._capturing():
             return
         epoch = self._epoch
@@ -311,11 +347,22 @@ class LocalVoice:
         self._emit("assistant_start")
         self._emit("assistant", text="On it.")
         self._emit("status", text="Speaking…")
-        self._play.put(("stream", _single(wav), epoch))
+        self._play.put(("ack", _single(wav), epoch, timing))
         self._play.join()
         self._emit("done")
         if self.running:
             self._emit("status", text="Listening")
+
+    def _queue_feedback(self, kind: str, epoch: int, timing: tuple[str, float] | None = None) -> None:
+        if epoch != self._epoch or not self._capturing() or self._stop.is_set():
+            return
+        try:
+            wav = self.audio.ack(self.speed, self.voice, kind=kind)
+        except Exception as exc:
+            self._trace(f'spoken feedback unavailable: {exc}')
+            return
+        if wav and epoch == self._epoch and self._capturing() and not self._stop.is_set():
+            self._play.put((kind, _single(wav), epoch, timing))
 
     def _play_loop(self) -> None:
         import sounddevice as sd
@@ -325,8 +372,8 @@ class LocalVoice:
             except queue.Empty:
                 continue
             try:
-                chunks, epoch = job[1], job[2]
-                self._playing = True
+                kind, chunks, epoch, timing = job
+                self._playing = kind != 'heard'
                 self._trace('playback start')
                 with sd.RawOutputStream(samplerate=self._out_rate, channels=1,
                                         dtype="int16") as out:
@@ -339,12 +386,24 @@ class LocalVoice:
                         with wave.open(io.BytesIO(wav), "rb") as handle:
                             raw = handle.readframes(handle.getnframes())
                             rate = handle.getframerate()
+                        if kind in ('receipt', 'continue', 'repeat'):
+                            raw = bytes(int(rate * .15) * 2) + raw
                         if rate != self._out_rate:
                             self._out_rate = rate
                         for offset in range(0, len(raw), 960):
                             if epoch != self._epoch or self._stop.is_set():
                                 break
-                            out.write(raw[offset:offset + 960])
+                            block = raw[offset:offset + 960]
+                            output_at = (time.monotonic() if timing is not None
+                                         and _rms(block) > .003 else None)
+                            out.write(block)
+                            if output_at is not None:
+                                turn_id, speech_end = timing
+                                metric = ('pause_to_cue_output' if kind == 'heard' else
+                                          f'speech_end_to_first_{"reply" if kind == "stream" else kind}_output')
+                                self._trace(f'turn={turn_id} {metric}='
+                                            f'{output_at - speech_end:.3f}s (PCM submitted)')
+                                timing = None
             except Exception as exc:
                 self._emit("status", text=f"Playback failed: {exc}")
             finally:
@@ -359,7 +418,12 @@ class LocalVoice:
         frames: queue.Queue = queue.Queue()
         try:
             def callback(indata, count, time_info, status):
-                frames.put(bytes(indata))
+                # Translate PortAudio's ADC clock to monotonic time. The
+                # consumer can be behind while it waits on recognition.
+                age = (time_info.currentTime - time_info.inputBufferAdcTime
+                       if time_info.inputBufferAdcTime else count / SAMPLE_RATE)
+                frame_end = time.monotonic() - max(0.0, age - count / SAMPLE_RATE)
+                frames.put((bytes(indata), frame_end))
             self._stream = sd.RawInputStream(samplerate=SAMPLE_RATE, channels=1,
                                              dtype="int16", blocksize=FRAME,
                                              callback=callback)
@@ -379,10 +443,12 @@ class LocalVoice:
         clip: list[bytes] = []
         clip_bytes = 0
         silence = 0
+        needs_final_check = False
+        final_check_done = False
         bound = None
         while not self._stop.is_set():
             try:
-                block = frames.get(timeout=.2)
+                block, frame_end = frames.get(timeout=.2)
             except queue.Empty:
                 continue
             if not self._capturing():
@@ -419,12 +485,14 @@ class LocalVoice:
                 if current is None:
                     continue
                 bound = {"session": current[0], "generation": current[1],
-                         "pending": self._one_pending(current[0])}
+                         "pending": self._one_pending(current[0]), "speech_end": frame_end,
+                         "turn_id": "dsk-" + uuid.uuid4().hex}
                 clip = list(preroll)
                 clip_bytes = preroll_bytes
                 preroll = []
                 preroll_bytes = 0
                 silence = 0
+                needs_final_check = final_check_done = False
                 self._speech_seconds = clip_bytes / (SAMPLE_RATE * 2)
                 self._emit("speech_started")
                 self._emit("status", text="Hearing you…")
@@ -437,21 +505,26 @@ class LocalVoice:
             clip.append(block)
             clip_bytes += len(block)
             if voiced:
+                if final_check_done or self._hold is not None:
+                    self._emit("status", text="Hearing you…")
+                bound["speech_end"] = frame_end
                 self._speech_seconds = clip_bytes / (SAMPLE_RATE * 2)
+                needs_final_check = final_check_done = False
             silence = 0 if voiced else silence + len(block)
+            if silence >= HEARD_PAUSE_BYTES and clip_bytes >= 8000 and not bound.get("heard"):
+                self._queue_heard_cue(bound)
             if voiced and self._hold is not None:
                 # They carried on: the "finished" guess was wrong.
                 self._hold = None
             if (
                 self._hold is not None
                 and not voiced
-                and time.monotonic() >= self._hold["until"]
+                and frame_end >= self._hold["until"]
             ):
                 self._dispatch(bound, self._hold["text"])
                 self._hold = None
                 clip.clear(); clip_bytes = 0; bound = None
                 silence = 0
-                self._silence_needed = int(SAMPLE_RATE * 0.7)
                 continue
             if self._finish_now and clip_bytes >= 8000:
                 self._finish_now = False
@@ -459,28 +532,41 @@ class LocalVoice:
                 text = self._examine(bound, clip, force=True)
                 if text:
                     self._dispatch(bound, text)
+                else:
+                    self._report_unsubmitted(bound, keep_listening=False)
                 clip.clear(); clip_bytes = 0; bound = None
                 silence = 0
                 continue
-            if silence >= self._silence_needed and clip_bytes >= 8000:
-                outcome = self._examine(bound, clip, force=False)
-                if outcome is None:
-                    # Not a finished thought: keep the audio and keep listening.
-                    silence = 0
-                    self._emit("status", text="Hearing you…")
-                elif self._hold is None:
-                    # Sounds finished, but confirm they have not paused to think.
+            endpoint_pause = FINAL_PAUSE_BYTES if needs_final_check else HEARD_PAUSE_BYTES
+            if (self._hold is None and not final_check_done
+                    and silence >= endpoint_pause and clip_bytes >= 8000):
+                outcome = self._examine(bound, clip, force=needs_final_check)
+                if bound["endpoint_issue"] == "error":
+                    clip.clear(); clip_bytes = 0; bound = None
+                elif outcome:
+                    # Measure silence in captured audio: recognition may return
+                    # after a continuation is already waiting in the input queue.
                     hold = self.hold_seconds + (1.0 if self._speech_seconds > 4 else 0.0)
-                    self._hold = {"text": outcome, "until": time.monotonic() + hold}
-                    self._emit("status", text="Hearing you…")
-                    silence = 0
+                    self._hold = {"text": outcome, "until": bound["speech_end"] + hold}
+                    self._emit("status", text="Checking if you're done…")
+                elif needs_final_check:
+                    keep_listening = bound["endpoint_issue"] == "fragment"
+                    self._report_unsubmitted(bound, keep_listening=keep_listening)
+                    if not keep_listening:
+                        clip.clear(); clip_bytes = 0; bound = None
+                    final_check_done = True
+                else:
+                    # Check once more after a longer pause.
+                    needs_final_check = True
+                    self._emit("status", text="Checking if you're done…")
             elif clip_bytes >= SAMPLE_RATE * 2 * 55:
-                text = self._examine(bound, clip, force=True)
+                text = None if final_check_done else self._examine(bound, clip, force=True)
                 if text:
                     self._dispatch(bound, text)
+                else:
+                    self._report_unsubmitted(bound, keep_listening=False)
                 self._hold = None
                 clip.clear(); clip_bytes = 0; bound = None
-                self._silence_needed = int(SAMPLE_RATE * 0.7)
 
     def _check_barge_words(self) -> None:
         now = time.monotonic()
@@ -515,12 +601,23 @@ class LocalVoice:
         try:
             result = self.audio.transcribe(_to_float32(b"".join(clip)), final=force)
         except Exception as exc:
+            bound["endpoint_issue"] = "error"
             self._emit("status", text=f"Recognition failed: {exc}")
             self._emit("done")
             return ""
         text = str(result.get("text") or "").strip()
-        if not result.get("complete") or looks_unfinished(text):
-            self._silence_needed = int(SAMPLE_RATE * 6.0)
+        complete = bool(result.get("complete"))
+        unfinished = looks_unfinished(text)
+        if not complete or not text:
+            bound["endpoint_issue"] = "empty"
+        elif unfinished:
+            bound["endpoint_issue"] = "fragment"
+        else:
+            bound["endpoint_issue"] = None
+        if bound.get("turn_id"):
+            self._trace(f'turn={bound["turn_id"]} endpoint_check '
+                        f'final={force} complete={complete} issue={bound["endpoint_issue"]}')
+        if not complete or unfinished:
             return None
         if not text or not self._capturing():
             self._emit("done")
@@ -529,7 +626,33 @@ class LocalVoice:
             return ""
         return text
 
+    def _report_unsubmitted(self, bound: dict, *, keep_listening: bool) -> None:
+        if not self._capturing() or bound.get("endpoint_issue") == "error":
+            return
+        if keep_listening:
+            self._emit("status", text="Only caught part of that. Please continue…")
+        else:
+            self._emit("status", text="Didn't catch that. Please try again.")
+        kind = "continue" if keep_listening else "repeat"
+        threading.Thread(target=self._queue_feedback, args=(kind, self._epoch), daemon=True).start()
+
+    def _queue_heard_cue(self, bound: dict) -> None:
+        speech_end = bound.get("speech_end")
+        timing = (bound["turn_id"], speech_end) if speech_end is not None else None
+        bound["heard"] = True
+        self._play.put(("heard", _single(HEARD_CUE), self._epoch, timing))
+
     def _dispatch(self, bound, text: str) -> None:
+        if not self._capturing():
+            return
+        if "turn_id" not in bound:
+            bound["turn_id"] = "dsk-" + uuid.uuid4().hex
+        turn_id = bound["turn_id"]
+        speech_end = bound.get("speech_end")
+        timing = (turn_id, speech_end) if speech_end is not None else None
+        if not bound.get("heard"):
+            self._queue_heard_cue(bound)
+        self._emit("status", text="Got it. Preparing a reply…")
         prompt = bound.get("pending")
         route = "answer" if prompt else "chat"
         if cancel_worker(text):
@@ -547,7 +670,8 @@ class LocalVoice:
             route = "chat"
         payload = {"browser": self.browser, "session": bound["session"],
                    "generation": bound["generation"],
-                   "turn_id": "dsk-" + uuid.uuid4().hex, "text": text, "route": route}
+                   "turn_id": turn_id, "text": text, "route": route,
+                   "voice": self.voice}
         if prompt:
             payload["prompt_id"] = prompt["id"]
             payload["fingerprint"] = prompt["fingerprint"]
@@ -558,22 +682,36 @@ class LocalVoice:
                 self._emit("status", text="Still finishing the last task.")
                 return
             self._dispatching = True
-            threading.Thread(target=self._dispatch_action, args=(payload,),
+            threading.Thread(target=self._dispatch_action, args=(payload, timing),
                              daemon=True).start()
             return
         self._emit("user", text=text)
         try:
+            if timing is not None:
+                self._trace_submission(timing)
             turn = self.backend.submit(**payload)
         except Exception as exc:
             self._emit("system", text=str(exc))
             self._emit("status", text=str(exc))
             self._emit("done")
             return
-        self._silence_needed = int(SAMPLE_RATE * 0.7)
-        threading.Thread(target=self._watch, args=(bound["session"], turn["id"]),
+        receipt_epoch = self._epoch if turn["state"] == "conversing" else None
+        if receipt_epoch is not None:
+            self._emit("status", text="Waiting for a reply…")
+        threading.Thread(target=self._watch,
+                         args=(bound["session"], turn["id"], True, timing, receipt_epoch),
                          daemon=True).start()
 
-    def _dispatch_action(self, payload: dict) -> None:
+    def _trace_submission(self, timing: tuple[str, float]) -> None:
+        turn_id, speech_end = timing
+        delay = time.monotonic() - speech_end
+        wall_end = time.time() - delay
+        wall_label = time.strftime('%H:%M:%S', time.localtime(wall_end))
+        milliseconds = int(wall_end % 1 * 1000)
+        self._trace(f'turn={turn_id} last_voiced_frame={wall_label}.{milliseconds:03d} '
+                    f'speech_end_to_submit={delay:.3f}s')
+
+    def _dispatch_action(self, payload: dict, timing: tuple[str, float] | None = None) -> None:
         try:
             deadline = time.monotonic() + 180
             while not self._stop.is_set() and time.monotonic() < deadline:
@@ -585,10 +723,11 @@ class LocalVoice:
                 self._emit("status", text="Waiting for the worker to finish…")
                 time.sleep(2)
             self._emit("user", text=payload["text"])
+            if timing is not None:
+                self._trace_submission(timing)
             turn = self.backend.submit(**payload)
-            self._silence_needed = int(SAMPLE_RATE * 0.7)
-            threading.Thread(target=self._ack, daemon=True).start()
-            threading.Thread(target=self._watch, args=(payload["session"], turn["id"]),
+            threading.Thread(target=self._ack, args=(timing,), daemon=True).start()
+            threading.Thread(target=self._watch, args=(payload["session"], turn["id"], True, timing),
                              daemon=True).start()
         except Exception as exc:
             self._emit("system", text=str(exc))
@@ -597,10 +736,12 @@ class LocalVoice:
         finally:
             self._dispatching = False
 
-    def _watch(self, session: str, turn_id: str, ack: bool = True) -> None:
+    def _watch(self, session: str, turn_id: str, ack: bool = True,
+               timing: tuple[str, float] | None = None, receipt_epoch: int | None = None) -> None:
         spoken = False
         self._acked_turn = False
         deadline = time.monotonic() + 900
+        check_in_at = time.monotonic() + CHECK_IN_DELAY
         self._inflight = deadline
         first = True
         try:
@@ -623,13 +764,24 @@ class LocalVoice:
                     self._emit("status", text=row.get("result") or state)
                     return
                 if state in ("done", "answered", "ambiguous") and row.get("result") and not spoken:
+                    if row.get("route") == "chat" and row.get("voice", self.voice) != self.voice:
+                        return  # Keep the prior character's reply in history, without reading it in the new voice.
                     text = row["result"]
                     if row.get("route") == "action" and state in ("done", "ambiguous"):
                         gist = getattr(self.backend, "gist", None)
                         if gist is not None:
                             text = gist(session, turn_id, text)
                     spoken = True
-                    self._say(text)
+                    if timing is None:
+                        self._say(text)
+                    else:
+                        self._trace(f'turn={turn_id} speech_end_to_reply_observed='
+                                    f'{time.monotonic() - timing[1]:.3f}s')
+                        self._say(text, timing=timing)
                     return
+                if (receipt_epoch is not None and time.monotonic() >= check_in_at
+                        and state in ("conversing", "submitting", "accepted", "queued", "running")):
+                    self._queue_feedback("receipt", receipt_epoch, timing)
+                    receipt_epoch = None
         finally:
             self._inflight = 0.0

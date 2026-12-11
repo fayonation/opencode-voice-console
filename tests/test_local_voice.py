@@ -1,6 +1,8 @@
 import queue
 import time
 
+import pytest
+
 from opencode_voice_console.local_voice import LocalVoice
 
 
@@ -229,11 +231,12 @@ def test_incomplete_turn_keeps_listening_instead_of_discarding():
 
 def test_dangling_endings_are_not_treated_as_finished():
     from opencode_voice_console.local_voice import looks_unfinished
-    for text in ['Okay, so for the next power up, let me think. Um maybe we',
+    for text in ['Okay, so for the next power up, let me think. Um maybe we', 'Can you add?',
                  'Okay, so continuing on the uh power ups stuff, uh we were ta',
                  'I want to add a', 'and then', 'so um', 'maybe we']:
         assert looks_unfinished(text), text
-    for text in ['Add a score display.', 'That looks good!', 'Thanks, done.']:
+    for text in ['Add a score display.', 'That looks good!', 'Thanks, done.',
+                 'Can you hear me?', 'I mean the app.', 'What do you think?']:
         assert not looks_unfinished(text), text
 
 
@@ -279,3 +282,218 @@ def test_cancel_phrases_stop_the_worker():
         assert cancel_worker(text), text
     for text in ['add a score', 'stop talking', 'what is the status']:
         assert not cancel_worker(text), text
+
+
+def test_heard_cue_precedes_reply_and_latency_uses_last_voiced_frame(monkeypatch):
+    import io
+    import sys
+    import threading
+    import wave
+    from types import SimpleNamespace
+
+    audio, backend = Audio(), Backend()
+    v, _, _ = voice(audio, backend)
+    v.hold_seconds = 0  # Run the endpoint hold without waiting in real time.
+    frames = queue.Queue()
+    start = time.monotonic() - 3
+    blocks = [loud()] * 10 + [quiet()] * 12 + [loud()] * 2 + [quiet()] * 13
+    for index, block in enumerate(blocks):
+        frames.put((block, start + index * .03))
+    last_voiced = start + 23 * .03
+
+    wav = io.BytesIO()
+    with wave.open(wav, 'wb') as handle:
+        handle.setparams((1, 2, 24000, 0, 'NONE', 'not compressed'))
+        handle.writeframes(quiet() + loud())
+    audio.speech = lambda *args: wav.getvalue()
+    writes, traces = [], []
+    heard = threading.Event()
+    completed = threading.Event()
+    submit = backend.submit
+    transcribe = audio.transcribe
+
+    def held_transcription(*args, **kwargs):
+        assert heard.wait(1), 'the cue must play before waiting for a transcript'
+        return transcribe(*args, **kwargs)
+
+    def held_submission(**payload):
+        assert heard.wait(1), 'the cue must play without waiting for a backend receipt'
+        return submit(**payload)
+
+    audio.transcribe = held_transcription
+    backend.submit = held_submission
+
+    class Output:
+        def __enter__(self):
+            return SimpleNamespace(write=writes.append)
+
+        def __exit__(self, *args):
+            if not heard.is_set():
+                heard.set()
+            else:
+                completed.set()
+
+    monkeypatch.setitem(sys.modules, 'sounddevice', SimpleNamespace(RawOutputStream=lambda **kwargs: Output()))
+    monkeypatch.setattr(v, '_trace', lambda line: traces.append((line, time.monotonic(), len(writes))))
+    capture = threading.Thread(target=v._loop, args=(frames,), daemon=True)
+    playback = threading.Thread(target=v._play_loop, daemon=True)
+    try:
+        capture.start()
+        playback.start()
+        assert completed.wait(3)
+        cue_writes = writes[:-2]
+        assert cue_writes and any(any(block) for block in cue_writes)
+        assert writes[-2:] == [quiet(), loud()]
+        turn_id = backend.submitted[0]['turn_id']
+        submission, submitted_at, _ = next(entry for entry in traces if 'speech_end_to_submit=' in entry[0])
+        cue, _, _ = next(entry for entry in traces if 'pause_to_cue_output=' in entry[0])
+        output, _, written = next(entry for entry in traces if 'speech_end_to_first_reply_output=' in entry[0])
+        assert all(f'turn={turn_id}' in line for line in (submission, cue, output))
+        assert written == len(cue_writes) + 2  # The leading silent reply block did not count.
+        delay = float(submission.split('speech_end_to_submit=')[1].removesuffix('s'))
+        # The resumed speech moved the boundary forward; queued silence did not.
+        assert abs(delay - (submitted_at - last_voiced)) < .025
+    finally:
+        v.stop()
+        capture.join(1)
+        playback.join(1)
+
+
+def test_confirmed_transcript_is_not_sent_for_recognition_again_during_hold(monkeypatch):
+    audio, backend = Audio(), Backend()
+    v, _, _ = voice(audio, backend)
+    v.hold_seconds = 60
+    transcribe = audio.transcribe
+    calls = []
+
+    def count(*args, **kwargs):
+        calls.append(1)
+        return transcribe(*args, **kwargs)
+
+    class CapturedFrames:
+        blocks = iter([loud()] * 10 + [quiet()] * 30)
+
+        def get(self, timeout):
+            block = next(self.blocks, None)
+            if block is None:
+                v._stop.set()
+                raise queue.Empty
+            return block, time.monotonic()
+
+    monkeypatch.setattr(audio, 'transcribe', count)
+    v._loop(CapturedFrames())
+    assert calls == [1]
+    assert not backend.submitted
+
+
+def test_long_pause_recovers_a_complete_transcript_and_acknowledges_backend_receipt(monkeypatch):
+    audio, backend = Audio(), Backend(state='conversing', result='')
+    v, events, _ = voice(audio, backend)
+    monkeypatch.setattr('opencode_voice_console.local_voice.CHECK_IN_DELAY', .3)
+    modes = []
+
+    def transcribe(pcm, final):
+        modes.append(final)
+        return {'complete': final, 'text': 'tell me about the game' if final else ''}
+
+    def ack(speed, voice_id, *, kind):
+        assert kind == "receipt"
+        assert backend.rows[0]['state'] == 'conversing'
+        return b'cached receipt'
+
+    audio.transcribe = transcribe
+    audio.ack = ack
+    frames = queue.Queue()
+    start = time.monotonic() - 4
+    for index, block in enumerate([loud()] * 10 + [quiet()] * 110):
+        frames.put((block, start + index * .03))
+    import threading
+    capture = threading.Thread(target=v._loop, args=(frames,), daemon=True)
+    try:
+        capture.start()
+        cue = v._play.get(timeout=2)
+        assert cue[0] == 'heard'
+        v._play.task_done()
+        receipt = v._play.get(timeout=2)
+        assert receipt[0] == 'receipt'
+        assert receipt[1].get_nowait() == b'cached receipt'
+        assert modes == [False, True]
+        assert len(backend.submitted) == 1
+        assert any(e.get('text') == 'Waiting for a reply…' for e in drain(events))
+        v._play.task_done()
+    finally:
+        v.stop()
+        capture.join(1)
+
+
+@pytest.mark.parametrize(
+    ('final_text', 'feedback', 'status'),
+    [('', 'repeat', "Didn't catch that. Please try again."),
+     ('Can you add a', 'continue', 'Only caught part of that. Please continue…')],
+)
+def test_unsubmitted_audio_leaves_hearing_status(final_text, feedback, status):
+    import threading
+
+    audio, backend = Audio(), Backend()
+    v, events, _ = voice(audio, backend)
+    modes = []
+
+    def transcribe(pcm, final):
+        modes.append(final)
+        return {'complete': final, 'text': final_text if final else ''}
+
+    audio.transcribe = transcribe
+    audio.ack = lambda speed, voice_id, *, kind: kind.encode()
+    frames = queue.Queue()
+    for block in [loud()] * 10 + [quiet()] * 120:
+        frames.put((block, time.monotonic()))
+    capture = threading.Thread(target=v._loop, args=(frames,), daemon=True)
+    try:
+        capture.start()
+        assert v._play.get(timeout=2)[0] == 'heard'
+        v._play.task_done()
+        feedback_job = v._play.get(timeout=2)
+        assert feedback_job[0] == feedback
+        assert feedback_job[1].get_nowait() == feedback.encode()
+        v._play.task_done()
+        assert modes == [False, True]
+        assert not backend.submitted
+        assert [e['text'] for e in drain(events) if e['type'] == 'status'][-1] == status
+    finally:
+        v.stop()
+        capture.join(1)
+
+
+def test_buffered_continuation_does_not_send_the_first_fragment():
+    audio, backend = Audio(), Backend()
+    v, _, _ = voice(audio, backend)
+    v.hold_seconds = 1.0
+    transcriptions = iter(['Tell me about the game.', 'Tell me about the game and its power-ups.'])
+    audio.transcribe = lambda pcm, final: {'complete': True, 'text': next(transcriptions)}
+
+    class CapturedFrames:
+        blocks = iter([loud()] * 10 + [quiet()] * 15 + [loud()] * 10 + [quiet()] * 40)
+        frame_time = time.monotonic() - 5
+
+        def get(self, timeout):
+            block = next(self.blocks, None)
+            if block is None:
+                v._stop.set()
+                raise queue.Empty
+            self.frame_time += .03
+            return block, self.frame_time
+
+    v._loop(CapturedFrames())
+    assert [turn['text'] for turn in backend.submitted] == ['Tell me about the game and its power-ups.']
+
+
+def test_check_in_is_skipped_when_reply_is_already_available(monkeypatch):
+    audio, backend = Audio(), Backend()
+    v, _, _ = voice(audio, backend)
+    backend.rows = [{'id': 'turn', 'state': 'done', 'route': 'chat', 'result': 'Here is the answer.'}]
+    spoken = []
+    v._say = spoken.append
+    monkeypatch.setattr('opencode_voice_console.local_voice.CHECK_IN_DELAY', 0)
+    v._watch('A', 'turn', receipt_epoch=v._epoch)
+    assert spoken == ['Here is the answer.']
+    assert v._play.empty()

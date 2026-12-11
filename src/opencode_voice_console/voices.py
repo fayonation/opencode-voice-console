@@ -6,7 +6,7 @@ DEFAULT_VOICE = "bm_fable"
 
 # The two characters the owner chose. They are local Kokoro voices, not a
 # general voice catalogue.
-CHARACTERS: tuple[tuple[str, str], ...] = (("bm_fable", "Loki"), ("ff_siwis", "Lora"))
+LAURA_VOICE = "ff_siwis"
 DEFAULT_SPEED = 1.0
 SPEED_OPTIONS: tuple[float, ...] = (1.0, 1.15, 0.9)
 
@@ -25,9 +25,10 @@ class VoiceOption:
 
 VOICE_OPTIONS: tuple[VoiceOption, ...] = (
     VoiceOption("bm_fable", "Loki", "b"),
-    VoiceOption("ff_siwis", "Lora", "f"),
+    VoiceOption(LAURA_VOICE, "Laura", "f"),
 )
 
+CHARACTERS = tuple((option.id, option.label) for option in VOICE_OPTIONS)
 VOICE_BY_ID = {option.id: option for option in VOICE_OPTIONS}
 
 

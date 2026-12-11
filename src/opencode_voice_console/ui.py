@@ -538,7 +538,8 @@ class MainWindow(QMainWindow):
         blocks = []
         newest = rows[-1]["id"] if rows else None
         for row in rows[-40:]:
-            who = "You → worker" if row["route"] == "action" else "You → Loki"
+            who = ("You → worker" if row["route"] == "action"
+                   else f"You → {voice_option(row.get('voice', DEFAULT_VOICE)).label}")
             state = row["state"]
             if state in ("error", "uncertain", "ambiguous") and row["id"] != newest:
                 state = f"earlier issue, fixed since — {state}"
@@ -632,7 +633,8 @@ class MainWindow(QMainWindow):
         route = self.route_combo.currentData() or "chat"
         payload = {"browser": self._local_browser, "session": self.active_id,
                    "generation": self._local_generation,
-                   "turn_id": "ui-" + uuid.uuid4().hex, "text": text, "route": route}
+                   "turn_id": "ui-" + uuid.uuid4().hex, "text": text, "route": route,
+                   "voice": self.voice_name}
         try:
             turn = self._local_backend.submit(**payload)
         except Exception as exc:
@@ -657,7 +659,8 @@ class MainWindow(QMainWindow):
                     text_out = row["result"]
                     if row.get("route") == "action" and row["state"] == "done":
                         text_out = self._local_backend.gist(self.active_id, turn["id"], text_out)
-                    self.ui_events.put({"type": "local_result", "text": text_out})
+                    self.ui_events.put({"type": "local_result", "text": text_out,
+                                        "voice": row.get("voice") if row["route"] == "chat" else None})
                     return
                 if row["state"] in ("error", "uncertain", "ambiguous"):
                     self.ui_events.put({"type": "local_error",
@@ -1188,7 +1191,7 @@ class MainWindow(QMainWindow):
             self._normal_pos = self.pos()
             self.stack.setCurrentWidget(self.compact_card)
             self.statusBar().hide()
-            self.setWindowTitle("Loki")
+            self.setWindowTitle(self.compact_title.text())
             self.setWindowFlags(
                 Qt.WindowType.FramelessWindowHint
                 | Qt.WindowType.WindowStaysOnTopHint
@@ -1211,7 +1214,7 @@ class MainWindow(QMainWindow):
             self._install_drag_filter(False)
             self.stack.setCurrentWidget(self.full_widget)
             self.statusBar().show()
-            self.setWindowTitle("OpenCode Voice Console")
+            self._sync_voice_widgets()
             self.setWindowFlags(Qt.WindowType.Window)
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
             self.setMinimumSize(900, 560)
@@ -1507,15 +1510,17 @@ class MainWindow(QMainWindow):
             self.voice_combo.setCurrentIndex(index)
             self.voice_combo.blockSignals(False)
         option = voice_option(self.voice_name)
-        self.voice_combo.setToolTip(
-            f"{option.label}. "
-            + (
-                "Replies in French."
-                if option.lang == "f"
-                else "British English voice."
+        if self.config.voice_talker == "local":
+            self.compact_title.setText(option.label)
+            self.setWindowTitle(option.label if self._compact else f"{option.label} — OpenCode Voice Console")
+            self.composer.setPlaceholderText(f"Talk to {option.label} or type here…")
+            self.hush_btn.setToolTip(f"Silence {option.label} now without cancelling work")
+            self.voice_combo.setToolTip(f"{option.label}. Switches the voice and personality.")
+        else:
+            language = "Replies in French." if option.lang == "f" else "British English voice."
+            self.voice_combo.setToolTip(
+                f"{option.label}. {language} Changing it restarts the voice service when Loki is awake."
             )
-            + " Changing it restarts the voice service when Loki is awake."
-        )
         speed_index = self.speed_combo.findData(self.voice_speed)
         if speed_index < 0:
             speed_index = self.speed_combo.findData(DEFAULT_SPEED)
@@ -1580,6 +1585,12 @@ class MainWindow(QMainWindow):
         self.voice_lang = option.lang
         self.settings.setValue("voice_name", voice_id)
         self._sync_voice_widgets()
+
+        if self.config.voice_talker == "local":
+            if isinstance(self.voice, LocalVoice):
+                self.voice.set_voice(voice_id)
+            self._status(f"Switched to {option.label}.")
+            return
 
         if was_running:
             self.stop_voice()
@@ -1659,7 +1670,7 @@ class MainWindow(QMainWindow):
                 return
             self._status("Preparing the local voice; choose Preview again in a moment.")
             return
-        text = ("Hello. I am Lora, your sharp-eyed companion. What shall we explore together?"
+        text = ("Hi, I’m Laura. I’m glad you’re here. What can I help you with today?"
                 if voice_id == "ff_siwis" else
                 "Well, hello. Loki here. A little mischief, a little brilliance. "
                 "Shall we make something interesting?")
@@ -3045,11 +3056,13 @@ class MainWindow(QMainWindow):
             return "speaking"
         if "hearing" in lowered or "listening" in lowered or "connected" in lowered:
             return "listening"
+        if "please continue" in lowered or "please try again" in lowered:
+            return "listening"
         if "muted" in lowered:
             return "muted"
         if any(
             word in lowered
-            for word in ("thinking", "working", "using", "muting", "unmuting")
+            for word in ("got it", "waiting for a reply", "checking if", "thinking", "working", "using", "muting", "unmuting")
         ):
             return "thinking"
         if any(
@@ -3081,6 +3094,16 @@ class MainWindow(QMainWindow):
             return "○ Hex has mic"
         if "hearing" in lowered:
             return "● Hearing you..."
+        if "checking if" in lowered:
+            return "● Checking pause"
+        if "please continue" in lowered:
+            return "● Please continue"
+        if "please try again" in lowered:
+            return "● Please try again"
+        if lowered.startswith("got it"):
+            return "● Got it"
+        if "waiting for a reply" in lowered:
+            return "● Waiting for reply"
         if "speaking" in lowered or "announc" in lowered:
             return "● Speaking..."
         if any(word in lowered for word in ("thinking", "working", "using")):
@@ -3320,7 +3343,8 @@ class MainWindow(QMainWindow):
             elif kind == "local_result":
                 text = str(event.get("text") or "")
                 self._append_voice("assistant", text)
-                self._speak_text(text)
+                if event.get("voice") in (None, self.voice_name):
+                    self._speak_text(text)
                 self._set_voice_status("Listening" if self.voice else "Voice idle")
             elif kind == "local_error":
                 self._status(str(event.get("text") or "Local turn failed"), error=True)

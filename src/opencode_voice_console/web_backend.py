@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -10,7 +11,9 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from .local_conversation import BusyError, InvalidConversationResponse
 from .pending_prompts import answer_for, spoken_prompt
+from .voices import DEFAULT_VOICE, voice_option
 
 
 STATUS_PHRASES = (
@@ -24,6 +27,19 @@ STATUS_PHRASES = (
 REPEAT_PHRASES = (
     'repeat that', 'repeat what', 'say that again', 'say it again',
     'what did you say', 'come again', 'repeat the last',
+)
+
+IDENTITY_QUESTION = re.compile(
+    r"(?:who (?:are you|am i (?:talking|speaking) to)|what(?: is|'s) your name|which voice are you|"
+    r"are you (?:laura|lora|loki)(?: or (?:laura|lora|loki))?)"
+)
+ACKNOWLEDGEMENT = re.compile(r"(?:okay|ok)(?:[ ,.!?]+(?:okay|ok))*")
+PRESENCE_QUESTION = re.compile(
+    r"(?:(?:laura|lora|loki),? )?(?:are you (?:up|there|awake|listening)|can you hear me)"
+)
+BUSY_QUESTION = re.compile(
+    r"(?:(?:okay|ok),? )?(?:are you|is (?:the |your )?worker) "
+    r"busy(?: (?:right )?now)?"
 )
 
 
@@ -61,6 +77,8 @@ class WebBackend:
             if name not in columns:
                 default = '0' if name.endswith('_at') else "''"
                 self.db.execute(f"ALTER TABLE turns ADD COLUMN {name} TEXT NOT NULL DEFAULT {default}")
+        if 'voice' not in columns:
+            self.db.execute("ALTER TABLE turns ADD COLUMN voice TEXT NOT NULL DEFAULT 'bm_fable'")
         # No conversational inference survives a host restart. Never replay it:
         # a later user turn must explicitly decide what to do next.
         self.db.execute("UPDATE turns SET state='error', result='Conversation interrupted by host restart; not retried.' WHERE state='conversing'")
@@ -91,7 +109,9 @@ class WebBackend:
         return hashlib.sha256(json.dumps(prompt, sort_keys=True).encode()).hexdigest()
 
     def submit(self, browser: str, session: str, generation: str, turn_id: str,
-               text: str, route: str = 'action', prompt_id: str = '', fingerprint: str = '') -> dict:
+               text: str, route: str = 'action', prompt_id: str = '', fingerprint: str = '',
+               voice: str = DEFAULT_VOICE) -> dict:
+        voice = voice_option(voice).id
         if not text.strip() or len(text) > 16000 or len(turn_id) > 100 or not turn_id:
             raise ValueError('Invalid utterance.')
         if route not in {'action', 'chat', 'answer'}:
@@ -100,7 +120,8 @@ class WebBackend:
             previous = self.db.execute('SELECT * FROM turns WHERE id=?', (turn_id,)).fetchone()
             if previous:
                 if (previous['session'] != session or previous['text'] != text or previous['input_route'] != route
-                        or previous['prompt_id'] != prompt_id or previous['prompt_fingerprint'] != fingerprint):
+                        or previous['prompt_id'] != prompt_id or previous['prompt_fingerprint'] != fingerprint
+                        or previous['voice'] != voice):
                     raise ValueError('Turn ID already belongs to a different request.')
                 return dict(previous)
             self._bound(browser, session, generation)
@@ -138,15 +159,20 @@ class WebBackend:
             # permission reply, and prompt recovery checks its idempotent ID.
             with self.db:
                 now = f'{time.time():.3f}'
-                self.db.execute('INSERT INTO turns (id,session,text,route,state,message,result,result_id,input_route,prompt_id,prompt_fingerprint,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                                (turn_id, session, text, route, 'submitting', message, '', '', route, prompt_id, fingerprint, now, now))
+                self.db.execute(
+                    'INSERT INTO turns (id,session,text,route,state,message,result,result_id,input_route,'
+                    'prompt_id,prompt_fingerprint,created_at,updated_at,voice) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                    (turn_id, session, text, route, 'submitting', message, '', '', route, prompt_id,
+                     fingerprint, now, now, voice))
             try:
                 if route == 'answer':
                     self.client.reply_prompt(matches[0], body)
                     self.update(turn_id, 'answered', 'Answer accepted. The original task continues.')
                 elif route == 'chat':
                     self.update(turn_id, 'conversing', '')
-                    threading.Thread(target=self._converse, args=(browser, session, generation, turn_id, text), daemon=True).start()
+                    threading.Thread(target=self._converse,
+                                     args=(browser, session, generation, turn_id, text, voice),
+                                     daemon=True).start()
                 else:
                     sent = self.client.prompt(session, self._worker_instruction(session, turn_id, text), delivery='queue', message_id=message)
                     if sent.get('id') != message:
@@ -200,10 +226,26 @@ class WebBackend:
         if provider and provider != 'bifrost-local':
             raise ValueError('This session uses a non-local worker. No conversation or answer was sent; select an explicitly local session.')
 
-    def _converse(self, browser, session, generation, turn_id, text):
+    def _converse(self, browser, session, generation, turn_id, text, voice=DEFAULT_VOICE):
         dispatch_started = False
         try:
+            question = ' '.join(text.lower().replace('’', "'").strip(' ?.!').split())
+            clauses = re.split(r'[?!.]+\s*', question)
+            if all(IDENTITY_QUESTION.fullmatch(clause) for clause in clauses):
+                self.update(turn_id, 'done', f"I'm {voice_option(voice).label}.")
+                return
+            if PRESENCE_QUESTION.fullmatch(question):
+                self.update(turn_id, 'done', f"I'm here. It's {voice_option(voice).label}.")
+                return
+            if ACKNOWLEDGEMENT.fullmatch(question):
+                self.update(turn_id, 'done', 'Got it.')
+                return
             info = self.client.get_session(session)
+            if BUSY_QUESTION.fullmatch(question):
+                reply = ('The worker in this session is busy right now.'
+                         if info.busy else 'The worker in this session is idle.')
+                self.update(turn_id, 'done', reply)
+                return
             if text.lower().strip(' ?.!') in {'what session is selected', 'which session is selected', 'what session are we in'}:
                 self.update(turn_id, 'done', f'The selected session is {info.title}.')
                 return
@@ -223,7 +265,16 @@ class WebBackend:
             context = [{'role': m.role, 'text': m.text[:1200]} for m in self.client.recent_text_messages(session, limit=20)]
             history = self.history(session)
             prior = next((i for i, row in enumerate(history) if row['id'] == turn_id), len(history))
-            result = self.conversation.respond(text, info.title, history[:prior], context)
+            args = (text, info.title, history[:prior], context)
+            try:
+                result = (self.conversation.respond(*args) if voice == DEFAULT_VOICE
+                          else self.conversation.respond(*args, voice=voice))
+            except BusyError:
+                self.update(turn_id, 'done', "I couldn't get an answer from the local model in time.")
+                return
+            except InvalidConversationResponse:
+                self.update(turn_id, 'done', "I heard you, but I couldn't get a usable reply. Could you try again?")
+                return
             if result['route'] == 'action':
                 from .local_voice import looks_unfinished
 
@@ -255,14 +306,12 @@ class WebBackend:
 
     def _status_report(self, session: str, info) -> str:
         rows = self.history(session)
-        inflight = [r for r in rows if r['state'] in
+        inflight = [r for r in rows if r['route'] == 'action' and r['state'] in
                     ('submitting', 'accepted', 'queued', 'running', 'awaiting_user')]
-        finished = [r for r in rows if r['state'] in ('done', 'ambiguous') and r.get('result')]
-        actions = [r for r in finished if r.get('route') == 'action']
-        if actions:
-            finished = actions
+        finished = [r for r in rows if r['route'] == 'action'
+                    and r['state'] in ('done', 'ambiguous') and r.get('result')]
         parts = []
-        if inflight:
+        if info.busy and inflight:
             current = inflight[-1]
             try:
                 minutes = max(0.0, (time.time() - float(current.get('created_at') or 0)) / 60)
@@ -270,8 +319,12 @@ class WebBackend:
                 minutes = 0.0
             parts.append(f'The worker is still busy with "{current["text"][:80]}" '
                          f'({current["state"]}, {minutes:.0f} min).')
+        elif info.busy:
+            parts.append(f'The worker is active in {info.title}.')
         else:
             parts.append(f'The worker is idle in {info.title}.')
+            if inflight:
+                parts.append(f'The last voice task is still marked {inflight[-1]["state"]} in the history.')
         try:
             recent = self.client.recent_text_messages(session, limit=2)
         except Exception:
@@ -279,7 +332,7 @@ class WebBackend:
         notes = [m.text for m in recent if m.role == 'assistant' and m.text]
         if notes:
             parts.append('Latest worker note: ' + ' '.join(notes[-1].split())[:160])
-        if inflight:
+        if info.busy and inflight:
             newest = max((m.created for m in recent), default=0) / 1000
             quiet = time.time() - newest if newest else 0
             if quiet > 300:

@@ -80,7 +80,12 @@ There is no type checker configured. Say so when reporting "done".
   (main's unit) or point it at Haru. This branch uses
   `opencode-voice-console-haru.service`.
 - Do not re-enable `s2s-agent`, `convfill-talker`, `voice-web`, `local-lfm3`.
-- Do not launch the Loki window or start services unless asked.
+- After making changes to the app, restart `loki-web.service` if the backend
+  changed, then restart the native desktop service
+  `opencode-voice-console-haru.service` and bring the window forward with
+  `scripts/show.sh`. The owner has authorized these restarts without a
+  separate confirmation. Keep mic autostart off and leave the resident model
+  and OpenCode sessions alone.
 - Do not commit unless asked. `*.wav` is gitignored, including the wake clip.
 - A passing pytest run is not proof the live window hears the mic. Use the
   `voice-console-debug` skill to verify the real loop.
