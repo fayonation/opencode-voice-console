@@ -41,9 +41,9 @@ ENGINES: tuple[Engine, ...] = (
     Engine("backend", "Backend", "port 8792", "loki-plan-b-web.service",
            "http://127.0.0.1:8792/api/health",
            "Loki's own service: conversation turns, routing to the worker, session binding"),
-    Engine("thinker", "Thinking", "Qwen4", "",
-           "http://127.0.0.1:8792/api/thinker",
-           "The resident local model that composes replies"),
+    Engine("thinker", "Thinking", "LFM3 1.7B", "loki-plan-b-chat.service",
+           "http://127.0.0.1:8084/health",
+           "Voice brain: LFM3-1.7B on CPU, its own model so the worker cannot starve it"),
 )
 
 
@@ -63,6 +63,9 @@ def served_model(url: str, timeout: float = 1.5) -> tuple[bool, str, str]:
     try:
         with urllib.request.urlopen(url, timeout=timeout) as response:
             body = _json.loads(response.read() or b"{}")
+        if isinstance(body.get("data"), list):  # OpenAI /v1/models shape
+            first = (body["data"] or [{}])[0].get("id") or ""
+            return True, str(first).split("/")[-1], ""
         model = str(body.get("model") or "")
         return bool(body.get("ok")), model.split("/")[-1], str(body.get("error") or "")
     except urllib.error.HTTPError as exc:
@@ -206,7 +209,8 @@ class EnginePanel(QDialog):
             ok, why = probe(engine.health)
             active = unit_active(engine.unit)
             if engine.key == "thinker":
-                ok, model, error = served_model(engine.health)
+                ok, model, error = served_model(
+                    engine.health.replace('/health', '/v1/models'))
                 name.setText(f"Thinking · {model or 'none loaded'}")
             if ok:
                 state.setText("● running")
@@ -313,7 +317,8 @@ class EngineStrip(QFrame):
             ok, why = probe(engine.health, timeout=0.8)
             active = unit_active(engine.unit)
             if engine.key == "thinker":
-                ok, model, error = served_model(engine.health, timeout=0.8)
+                ok, model, error = served_model(
+                    engine.health.replace('/health', '/v1/models'), timeout=0.8)
                 chip.text.setText(f"Thinking · {model[:22]}" if ok and model else "Thinking · none loaded")
                 chip.text.setToolTip(engine.detail if ok else f"No conversation model: {error}")
             if ok:

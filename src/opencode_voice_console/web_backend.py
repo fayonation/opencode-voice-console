@@ -383,6 +383,18 @@ class WebBackend:
                 self.update(turn_id, 'done', str(result.get('speech') or 'Could you clarify that?'))
                 return
             with self.lock:
+                busy = self.db.execute(
+                    "SELECT id,text FROM turns WHERE session=? AND route='action' AND id!=? "
+                    "AND state IN ('submitting','accepted','queued','running','awaiting_user') "
+                    "ORDER BY rowid DESC LIMIT 1", (session, turn_id)).fetchone()
+                if busy is not None:
+                    # Two utterances can both be classified as work while the
+                    # first is still being classified. Sending both lets the
+                    # worker merge them and copy one result onto both turns.
+                    self.update(turn_id, 'done',
+                                f'The worker is already on "{str(busy["text"])[:60]}", '
+                                'so I did not start a second task.')
+                    return
                 if not self._still_selected(browser, session):
                     # They moved to another session before this was classified.
                     # Keep the record, but do not speak an error for work they left.

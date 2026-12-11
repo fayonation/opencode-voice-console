@@ -857,7 +857,8 @@ class LocalVoice:
                         closed = text.rstrip().endswith((".", "!", "?"))
                         if closed and len(words) > 3 and not looks_unfinished(text):
                             # Nothing to judge: it ends like a finished thought.
-                            self._transcript(text, 'sent', pending_audio.pop(0) if pending_audio else '')
+                            # The audio was already paired when it was heard.
+                            self._transcript(text, 'sent')
                             bound["speech_end"] = speech_end or time.monotonic()
                             self._trace_submission((bound["turn_id"], bound["speech_end"]))
                             if self._capturing():

@@ -394,3 +394,28 @@ def test_worker_facts_are_cached_and_used_as_context(tmp_path, monkeypatch):
     backend._converse('desktop', 'A', gen, 'q', 'Any more ideas for our game?')
     blob = ' '.join(item['text'] for item in seen['context'])
     assert 'Already implemented' in blob and 'Fireball' in blob
+
+
+def test_second_work_request_is_not_sent_while_one_is_running(tmp_path, monkeypatch):
+    _deferred(monkeypatch)
+
+    class OneClient(Client):
+        def get_session(self, sid):
+            return SimpleNamespace(id=sid, title='Pong', busy=True, provider='bifrost-local')
+
+        def recent_text_messages(self, sid, limit):
+            return []
+
+    backend = WebBackend(OneClient(), tmp_path / 'state.sqlite',
+                         conversation=SimpleNamespace(respond=lambda *a, **k: {
+                             'route': 'action', 'speech': '', 'request': ''}))
+    gen = backend.select('desktop', 'A')
+    backend.submit('desktop', 'A', gen, 'first', 'Add a jump sound to the game.', 'action')
+    backend.db.execute("UPDATE turns SET state='running' WHERE id='first'")
+    backend.db.commit()
+    backend.submit('desktop', 'A', gen, 'second', 'Make the ball glow when it is on fire.', 'chat')
+    backend._converse('desktop', 'A', gen, 'second', 'Make the ball glow when it is on fire.')
+    row = next(r for r in backend.history('A') if r['id'] == 'second')
+    assert row['state'] == 'done'
+    assert 'already on' in row['result']
+    assert len(backend.client.calls) == 1, 'only the first task may reach the worker'
