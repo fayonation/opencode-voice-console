@@ -62,8 +62,8 @@ _LFM3_ALL_LANGUAGES: tuple[tuple[str, str], ...] = (
 # language; English text carries that language's accent. The full list is kept
 # above so widening the picker again is a one-line change.
 LFM3_VOICES: tuple[tuple[str, str], ...] = (
-    ("da:male", "Loki · Danish"),
-    ("fr:female", "Luna · French"),
+    ("da:male", "Loki"),
+    ("fr:female", "Luna"),
 )
 LFM3_DEFAULT_VOICE = "da:male"
 
