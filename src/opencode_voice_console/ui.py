@@ -441,7 +441,7 @@ class MainWindow(QMainWindow):
         self.voice_combo.setToolTip(
             "Kokoro voice. Changing it restarts the voice service when Loki is awake."
         )
-        self.voice_combo.setMinimumWidth(158)
+        self.voice_combo.setMinimumWidth(200 if self._engine_voices() else 158)
         if self._engine_voices():
             for voice_id, label in LFM3_VOICES:
                 self.voice_combo.addItem(label, voice_id)

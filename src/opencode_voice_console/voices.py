@@ -37,11 +37,34 @@ VOICE_OPTIONS: tuple[VoiceOption, ...] = (
 # Temporary Plan B catalogue: accents LFM3-Audio can actually produce through
 # llama.cpp (one female and one male per language). The engine's own presets are
 # Mandarin/Japanese/Korean speakers, which is why they sounded wrong in English.
-LFM3_VOICES: tuple[tuple[str, str], ...] = (
-    ("en-gb:female", "Laura · British"),
-    ("en-gb:male", "Loki · British"),
-    ("en-us:female", "Laura · American"),
-    ("en-us:male", "Loki · American"),
+LFM3_LANGUAGES: tuple[tuple[str, str], ...] = (
+    ("en-gb", "British"),
+    ("en-us", "American"),
+    ("fr", "French"),
+    ("de", "German"),
+    ("es", "Spanish"),
+    ("it", "Italian"),
+    ("pt", "Portuguese"),
+    ("nl", "Dutch"),
+    ("pl", "Polish"),
+    ("sv", "Swedish"),
+    ("da", "Danish"),
+    ("fi", "Finnish"),
+    ("el", "Greek"),
+    ("he", "Hebrew"),
+    ("ar", "Arabic"),
+    ("tr", "Turkish"),
+    ("ja", "Japanese"),
+    ("ko", "Korean"),
+    ("zh", "Chinese"),
+)
+# Temporary picker for Plan B: LFM3 offers one female and one male timbre per
+# language. English text in another language's pair carries that accent, which
+# is the point of offering them here.
+LFM3_VOICES: tuple[tuple[str, str], ...] = tuple(
+    (f"{code}:{gender}", f"{'Laura' if gender == 'female' else 'Loki'} · {name}")
+    for code, name in LFM3_LANGUAGES
+    for gender in ("female", "male")
 )
 LFM3_DEFAULT_VOICE = "en-gb:female"
 
