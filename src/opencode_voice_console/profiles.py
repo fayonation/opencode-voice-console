@@ -9,10 +9,14 @@ from __future__ import annotations
 
 import os
 import subprocess
-from dataclasses import dataclass, field
+import sys
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Iterable
 
 MODEL_UNIT = "local-model@qwen4-35b-a3b-heretic-v2-ud-q4-k-xl.service"
+SWITCH_UNIT = "loki-plan-switch.service"
+PRIVATE_CHAT_UNIT = "loki-plan-b-chat.service"
 
 
 @dataclass(frozen=True)
@@ -28,11 +32,11 @@ class Profile:
 PROFILES: tuple[Profile, ...] = (
     Profile("b", "Plan B — LFM3 speech + private 1.7B",
             ("loki-plan-b-tts.service", "loki-plan-b-asr.service",
-             "loki-plan-b-chat.service", "loki-plan-b-web.service"),
+              PRIVATE_CHAT_UNIT, "loki-plan-b-web.service"),
             "loki-plan-b-desktop.service",
             note="Streams LFM3-Audio on CPU; its own 1.7B voice brain."),
     Profile("c", "Plan C — Kokoro speech + private 1.7B",
-            ("loki-plan-c-web.service",), "loki-plan-c-desktop.service",
+             (PRIVATE_CHAT_UNIT, "loki-plan-c-web.service"), "loki-plan-c-desktop.service",
             note="Reuses the warm Kokoro/Parakeet audio service on 8791."),
     Profile("d", "Plan D — Kokoro speech + shared Qwen4",
             ("loki-plan-d-web.service",), "loki-plan-d-desktop.service",
@@ -95,15 +99,17 @@ def unit_active(unit: str) -> bool:
 
 
 def plan_steps(target: Profile, *, active=unit_active,
-               others: Iterable[Profile] = (), open_window: bool = True) -> list[Step]:
+               others: Iterable[Profile] = ()) -> list[Step]:
     """The ordered steps a switch needs. Stops first, so ports are freed."""
     steps: list[Step] = []
+    handled = set(target.units)
     for other in others or PROFILES:
         if other.id == target.id:
             continue
         for unit in other.units:
-            if active(unit):
+            if unit not in handled and active(unit):
                 steps.append(Step(f"Stop {other.label.split(' —')[0]}: {unit}", unit, "stop"))
+                handled.add(unit)
         if active(other.desktop):
             steps.append(Step(f"Close {other.label.split(' —')[0]} window", other.desktop, "stop"))
     if target.needs_model and not active(MODEL_UNIT):
@@ -113,29 +119,21 @@ def plan_steps(target: Profile, *, active=unit_active,
             steps.append(Step(f"Start {unit}", unit, "start"))
     if not active(AUDIO_UNIT):
         steps.append(Step("Start shared audio service", AUDIO_UNIT, "start", optional=True))
-    if open_window and not active(target.desktop):
+    if not active(target.desktop):
         steps.append(Step(f"Open {target.label.split(' —')[0]} window", target.desktop, "start"))
     return steps
 
 
-def already_there(target: Profile, *, active=unit_active) -> bool:
-    """True when only this plan is running."""
-    if not active(target.desktop):
-        return False
-    if any(not active(unit) for unit in target.units):
-        return False
-    for other in PROFILES:
-        if other.id != target.id and any(active(unit) for unit in other.units):
-            return False
-    return not target.needs_model or active(MODEL_UNIT)
+def profile_active(profile: Profile, *, excluding: tuple[str, ...] = (), active=unit_active) -> bool:
+    return active(profile.desktop) or any(active(unit) for unit in profile.units if unit not in excluding)
 
 
 def switch(target: Profile, *, active=unit_active, act=run_systemctl,
-           others: Iterable[Profile] = (), open_window: bool = True,
+           others: Iterable[Profile] = (),
            on_step: Callable[[Step], None] | None = None
            ) -> list[Result]:
     results: list[Result] = []
-    for step in plan_steps(target, active=active, others=others, open_window=open_window):
+    for step in plan_steps(target, active=active, others=others):
         if on_step is not None:
             on_step(step)
         detail = act(step.action, step.unit)
@@ -154,3 +152,66 @@ def summary(results: list[Result]) -> str:
         return f"Done — {len(results)} step(s) completed."
     lines = [f"{r.step.label}: {r.detail}" for r in failed]
     return "\n\n".join(lines)
+
+
+def launch_job(action: str, target: Profile) -> str:
+    """Run outside the desktop's service so stopping it cannot kill the switch."""
+    try:
+        finished = subprocess.run(
+            ["systemd-run", "--user", f"--unit={SWITCH_UNIT}", "--collect",
+             "--service-type=exec", "--", sys.executable, str(Path(__file__).resolve()),
+             action, target.id],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return str(exc)
+    if finished.returncode:
+        return (finished.stderr or finished.stdout).strip() or "Could not start the plan job."
+    return ""
+
+
+def job_log() -> str:
+    try:
+        finished = subprocess.run(
+            ["journalctl", "--user", f"--unit={SWITCH_UNIT}", "--lines=60",
+             "--output=cat", "--no-pager"],
+            capture_output=True, text=True, timeout=3,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    output = finished.stdout.strip()
+    start = output.rfind("Plan action:")
+    return output[start:] if start >= 0 else ""
+
+
+def _main() -> int:
+    if len(sys.argv) != 3 or sys.argv[1] not in ("load", "stop") or sys.argv[2] not in BY_ID:
+        print("Usage: profiles.py {load|stop} {b|c|d}", file=sys.stderr)
+        return 2
+    _, action, profile_id = sys.argv
+    target = BY_ID[profile_id]
+    print(f"Plan action: {action} {target.label}", flush=True)
+    if action == "load":
+        results = switch(target, on_step=lambda step: print(step.label, flush=True))
+    else:
+        results = []
+        in_use = {
+            unit for other in PROFILES
+            if other.id != target.id and profile_active(other, excluding=target.units)
+            for unit in other.units
+        }
+        for unit in (*target.units, target.desktop):
+            if unit not in in_use and unit_active(unit):
+                step = Step(f"Stop {unit}", unit, "stop")
+                print(step.label, flush=True)
+                detail = run_systemctl(step.action, unit)
+                results.append(Result(step, not detail, detail))
+        if not results:
+            print("That plan is already stopped.", flush=True)
+            return 0
+    print(summary(results), flush=True)
+    return int(any(not item.ok and not item.step.optional for item in results))
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

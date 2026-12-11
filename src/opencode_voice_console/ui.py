@@ -1300,6 +1300,7 @@ class MainWindow(QMainWindow):
         self.voice.set_card(self._haru_card(active))
 
     def _build_compact(self) -> QWidget:
+        from .profiles import current_profile
         from .ptt_button import PushToTalkButton
 
         card = LokiCard()
@@ -1307,6 +1308,12 @@ class MainWindow(QMainWindow):
 
         self.orb = ParticleSphere(card)
         self.orb.setGeometry(60, 42, 180, 180)
+
+        self.compact_plan = QPushButton("Plan · " + (current_profile().upper() or "?"), card)
+        self.compact_plan.setAccessibleName("Voice plan profiles")
+        self.compact_plan.setGeometry(116, 12, 68, 22)
+        self.compact_plan.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.compact_plan.clicked.connect(self.engine_strip.show_profiles)
 
         self.compact_title = QLabel("Loki", card)
         self.compact_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1403,6 +1410,7 @@ class MainWindow(QMainWindow):
             self.compact_theme,
             self.compact_power,
             self.compact_stats,
+            self.compact_plan,
         ):
             widget.raise_()
         card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -1669,12 +1677,13 @@ class MainWindow(QMainWindow):
                 }}
                 """
             )
-        for button in (self.compact_theme, self.compact_power):
+        for button in (self.compact_theme, self.compact_power, self.compact_plan):
             button.setIconSize(QSize(14, 14))
             button.setStyleSheet(
                 f"""
                 QPushButton {{
                     background: transparent;
+                    color: {foreground};
                     border: 1.2px solid {foreground};
                     border-radius: 12px;
                     padding: 0;
@@ -1724,6 +1733,7 @@ class MainWindow(QMainWindow):
         if self._compact:
             self._remember_compact_position()
         self._compact = compact
+        self.settings.setValue("window/compact", compact)
         self.hide()
 
         if compact:
@@ -3450,7 +3460,9 @@ class MainWindow(QMainWindow):
                 lowered = text.lower()
                 if "speaking" in lowered:
                     self.wave.set_mode("speaking")
-                elif any(word in lowered for word in ("thinking", "waiting", "checking", "hearing")):
+                elif any(word in lowered for word in (
+                    "thinking", "waiting", "checking", "hearing", "preparing audio", "buffering audio"
+                )):
                     self.wave.set_mode("thinking")
                 elif "listening" in lowered:
                     self.wave.set_mode("listening")
@@ -3522,7 +3534,8 @@ class MainWindow(QMainWindow):
                 else:
                     self._assistant_live = True
                     self._append_voice("assistant", "")
-                    self._set_voice_status("Speaking…")
+                    if self.config.voice_talker != "local":
+                        self._set_voice_status("Speaking…")
             elif kind == "assistant_delta":
                 text = str(event.get("text") or "")
                 if (
@@ -3835,7 +3848,8 @@ class MainWindow(QMainWindow):
             return "muted"
         if any(
             word in lowered
-            for word in ("got it", "waiting for a reply", "checking if", "transcribing", "thinking", "working", "using", "muting", "unmuting")
+            for word in ("got it", "waiting for a reply", "checking if", "transcribing", "thinking",
+                         "working", "using", "muting", "unmuting", "preparing audio", "buffering audio")
         ):
             return "thinking"
         if any(
@@ -3883,6 +3897,10 @@ class MainWindow(QMainWindow):
             return "● Got it"
         if "waiting for a reply" in lowered:
             return "● Waiting for reply"
+        if "preparing audio" in lowered:
+            return "● Preparing audio…"
+        if "buffering audio" in lowered:
+            return "● Buffering audio…"
         if "speaking" in lowered or "announc" in lowered:
             return "● Speaking..."
         if any(word in lowered for word in ("thinking", "working", "using")):

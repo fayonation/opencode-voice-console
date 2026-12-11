@@ -46,14 +46,28 @@ def test_switch_reports_each_step_and_stops_at_a_failed_unload():
     assert "port 8793 in use" in profiles.summary(results)
 
 
-def test_load_without_window_still_stops_the_previous_plan():
-    running = {"loki-plan-b-desktop.service", "loki-plan-b-tts.service"}
-    steps = profiles.plan_steps(profiles.BY_ID["c"], active=running.__contains__,
-                                open_window=False)
+def test_load_replaces_the_previous_plan_and_opens_the_new_window():
+    running = {"loki-plan-b-desktop.service", "loki-plan-b-tts.service", profiles.PRIVATE_CHAT_UNIT}
+    steps = profiles.plan_steps(profiles.BY_ID["c"], active=running.__contains__)
     units = [(step.action, step.unit) for step in steps]
     assert ("stop", "loki-plan-b-tts.service") in units
     assert ("stop", "loki-plan-b-desktop.service") in units
-    assert not any(step.unit == "loki-plan-c-desktop.service" for step in steps)
+    assert all(unit != profiles.PRIVATE_CHAT_UNIT for _, unit in units)
+    assert units[-1] == ("start", "loki-plan-c-desktop.service")
+
+
+def test_load_job_runs_in_its_own_systemd_service(monkeypatch):
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(profiles.subprocess, "run", run)
+    assert profiles.launch_job("load", profiles.BY_ID["b"]) == ""
+    command, = commands
+    assert command[:4] == ["systemd-run", "--user", f"--unit={profiles.SWITCH_UNIT}", "--collect"]
+    assert command[-2:] == ["load", "b"]
 
 
 def test_steps_can_be_run_one_at_a_time():
@@ -62,13 +76,14 @@ def test_steps_can_be_run_one_at_a_time():
     steps = profiles.plan_steps(profiles.BY_ID["c"], active=running.__contains__,
                                 others=[profiles.BY_ID["c"]])
     assert steps == [
+        Step("Start loki-plan-b-chat.service", profiles.PRIVATE_CHAT_UNIT, "start"),
         Step("Start loki-plan-c-web.service", "loki-plan-c-web.service", "start"),
         Step("Start shared audio service", "loki-web.service", "start", optional=True),
         Step("Open Plan C window", "loki-plan-c-desktop.service", "start"),
     ]
     for step in steps[:1]:
         seen.append(step.label)
-    assert seen == ["Start loki-plan-c-web.service"]
+    assert seen == ["Start loki-plan-b-chat.service"]
 
 
 def test_current_profile_follows_the_window_environment(monkeypatch):

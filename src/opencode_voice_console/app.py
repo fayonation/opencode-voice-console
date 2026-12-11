@@ -74,6 +74,8 @@ def main() -> None:
         server.newConnection.connect(on_connection)
 
     start_compact = "--full" not in sys.argv
+    if "--restore-layout" in sys.argv:
+        start_compact = start_compact and window.settings.value("window/compact", False, type=bool)
     if start_compact:
         window.set_compact(True)
     else:

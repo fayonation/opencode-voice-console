@@ -138,12 +138,13 @@ class ProfilesPanel(QDialog):
         self._current = current_profile()
         layout = QVBoxLayout(self)
         intro = QLabel(
-            "Switch the voice stack between plans. Other plans are stopped first, "
-            "the model is loaded if the plan needs it, then the plan's own window opens."
+            "Load a plan to unload the previous one and open the new plan's window."
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
         self._state: dict[str, QLabel] = {}
+        self._actions: list[QPushButton] = []
+        self._last_job_log = ""
         for profile in PROFILES:
             row = QHBoxLayout()
             name = QLabel(profile.label)
@@ -152,16 +153,13 @@ class ProfilesPanel(QDialog):
             state = QLabel("…")
             state.setMinimumWidth(90)
             self._state[profile.id] = state
-            switch = QPushButton("Switch to this plan")
-            switch.clicked.connect(lambda _checked=False, p=profile: self._go(p))
-            load = QPushButton("Load")
-            load.setToolTip("Start this plan's services without closing the current plan")
-            load.clicked.connect(lambda _checked=False, p=profile: self._start_only(p))
+            load = QPushButton("Load plan")
+            load.clicked.connect(lambda _checked=False, p=profile: self._start_job("load", p))
             stop = QPushButton("Stop plan")
-            stop.clicked.connect(lambda _checked=False, p=profile: self._stop_plan(p))
+            stop.clicked.connect(lambda _checked=False, p=profile: self._start_job("stop", p))
+            self._actions.extend((load, stop))
             row.addWidget(name)
             row.addWidget(state, 1)
-            row.addWidget(switch)
             row.addWidget(load)
             row.addWidget(stop)
             layout.addLayout(row)
@@ -183,27 +181,42 @@ class ProfilesPanel(QDialog):
         layout.addLayout(footer)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.refresh)
-        self._timer.start(3000)
+        self._timer.setInterval(3000)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
         self.refresh()
+        self._timer.start()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._timer.stop()
+        super().hideEvent(event)
 
     # -- state -----------------------------------------------------
     def refresh(self) -> None:
-        from .profiles import PROFILES, already_there, unit_active
+        from .profiles import PRIVATE_CHAT_UNIT, PROFILES, SWITCH_UNIT, job_log, profile_active, unit_active
 
+        busy = unit_active(SWITCH_UNIT)
+        for button in self._actions:
+            button.setEnabled(not busy)
+        log = job_log()
+        if log and log != self._last_job_log:
+            self._last_job_log = log
+            self.log.setPlainText(log)
+            self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
+        if busy:
+            self.status.setText("Plan change in progress…")
+        elif self.status.text() == "Plan change in progress…":
+            self.status.clear()
         for profile in PROFILES:
-            running = [unit for unit in profile.units if unit_active(unit)]
-            here = already_there(profile)
+            running = profile_active(profile, excluding=(PRIVATE_CHAT_UNIT,))
             label = "● this plan" if profile.id == self._current else (
                 "● running" if running else "○ stopped")
             self._state[profile.id].setText(label)
-            colour = "#34d399" if here or running else "#f87171"
+            colour = "#34d399" if running else "#f87171"
             if profile.id != self._current and running:
                 colour = "#fbbf24"
             self._state[profile.id].setStyleSheet(f"color: {colour};")
-
-    def _write(self, text: str) -> None:
-        self.log.append(text)
-        self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
 
     def _copy(self) -> None:
         from PySide6.QtWidgets import QApplication
@@ -212,63 +225,19 @@ class ProfilesPanel(QDialog):
         self.status.setText("Log copied.")
 
     # -- actions ---------------------------------------------------
-    def _go(self, profile) -> None:
-        from .profiles import switch, summary
+    def _start_job(self, action: str, profile) -> None:
+        from .profiles import launch_job
 
-        self.log.clear()
-        self.status.setText(f"Switching to {profile.label}…")
-        self._write(f"Switch → {profile.label}")
-
-        def work() -> None:
-            results = switch(profile, on_step=lambda step: self._queued(step.label))
-            self._queued(summary(results))
-            context = "\n".join(f"{r.step.action} {r.step.unit}: {r.detail or 'ok'}" for r in results)
-            self._queued(f"---\n{context}")
-
-        self._run(work)
-
-    def _start_only(self, profile) -> None:
-        """Start a plan without opening its window, still stopping the others."""
-        from .profiles import switch, summary
-
-        self.status.setText(f"Loading {profile.label}…")
-        self._write(f"Load → {profile.label} (other plans stop first)")
-
-        def work() -> None:
-            results = switch(profile, open_window=False,
-                             on_step=lambda step: self._queued(step.label))
-            self._queued(summary(results))
-            context = "\n".join(f"{r.step.action} {r.step.unit}: {r.detail or 'ok'}" for r in results)
-            self._queued(f"---\n{context}")
-
-        self._run(work)
-
-    def _stop_plan(self, profile) -> None:
-        from .profiles import run_systemctl, unit_active
-
-        self.status.setText(f"Stopping {profile.label}…")
-        self._write(f"Stop → {profile.label}")
-
-        def work() -> None:
-            for unit in (*profile.units, profile.desktop):
-                if unit_active(unit):
-                    self._queued(f"{unit}: {run_systemctl('stop', unit) or 'stopped'}")
-            self._queued("Stopped.")
-
-        self._run(work)
-
-    def _queued(self, text: str) -> None:
-        QTimer.singleShot(0, lambda: self._write(text))
-
-    def _run(self, work) -> None:
-        def wrapped() -> None:
-            try:
-                work()
-            except Exception as exc:  # never leave the panel silent
-                self._queued(f"{type(exc).__name__}: {exc}")
-            QTimer.singleShot(0, self.status.setText if False else self.refresh)
-
-        threading.Thread(target=wrapped, daemon=True).start()
+        for button in self._actions:
+            button.setEnabled(False)
+        self.status.setText("Plan change in progress…")
+        self.log.setPlainText(f"{action.capitalize()} → {profile.label}")
+        error = launch_job(action, profile)
+        if error:
+            self.status.setText("Could not start the plan change.")
+            self.log.append(error)
+            for button in self._actions:
+                button.setEnabled(True)
 
 
 class EnginePanel(QDialog):
@@ -442,6 +411,7 @@ class EngineStrip(QFrame):
     def __init__(self, parent=None, *, on_open=None) -> None:
         super().__init__(parent)
         self._on_open = on_open
+        self._profiles: ProfilesPanel | None = None
         # Same rounded cluster as the control bar, so the header reads as one
         # design instead of a separate toolbar.
         self.setObjectName("seg")
@@ -476,16 +446,19 @@ class EngineStrip(QFrame):
         plan = QPushButton("Plan · " + (self._plan_id().upper() or "?"))
         plan.setObjectName("engBtn")
         plan.setToolTip("Switch the whole voice stack between experiment plans")
-        plan.clicked.connect(self._open_profiles)
+        plan.clicked.connect(self.show_profiles)
         row.addWidget(plan)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.refresh)
         self._timer.start(2500)
         self.refresh()
 
-    def _open_profiles(self) -> None:
-        self._profiles = ProfilesPanel(self)
+    def show_profiles(self) -> None:
+        if self._profiles is None:
+            self._profiles = ProfilesPanel(self)
         self._profiles.show()
+        self._profiles.raise_()
+        self._profiles.activateWindow()
 
     def _plan_id(self) -> str:
         from .profiles import current_profile

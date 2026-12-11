@@ -21,12 +21,16 @@ def make_window():
 
 def test_the_same_status_is_not_printed_twice():
     app, window = make_window()
-    for text in ("Hearing you…", "Thinking…", "Listening", "Speaking…"):
+    for text in ("Hearing you…", "Thinking…", "Listening", "Preparing audio…",
+                 "Buffering audio…", "Speaking…"):
         window.voice_events.put({"type": "status", "text": text})
         window._drain_voice()
         app.processEvents()
         assert window.voice_status.text() == text
         assert not window.wave_status.isVisible(), f"{text} was shown twice"
+        if "audio…" in text:
+            assert window.compact_status.text() == f"● {text}"
+            assert window.orb.state == "thinking"
     window.close()
 
 

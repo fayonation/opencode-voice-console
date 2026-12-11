@@ -49,28 +49,25 @@ finished turn and repeated the whole backlog.
 
 ### Plan switcher (in the window)
 
-The header has a **Plan · X** button next to **All**. It opens a Plan profiles
-window listing Plans B, C and D with their state, and three actions per plan:
+The header has a **Plan · X** button next to **All**; the compact card has
+the same button above the orb. It opens a Plan profiles
+window listing Plans B, C and D with their state, and two actions per plan:
 
-- **Switch to this plan** — one go: stop the other plans' units (stops happen
+- **Load plan** — stop the other plans' units (stops happen
   first so ports and the microphone are freed), load Qwen4 if the plan needs it,
   start this plan's units, then open its window.
-- **Load** — start only this plan's services (no window) after stopping the
-  others, so a forgotten previous plan cannot stay resident.
 - **Stop plan** — stop this plan's services and its window.
 
-The same rule is enforced by systemd itself: every unit of a plan carries
-`Conflicts=` against the units of the other plans. Starting Plan B from the
-tray, a shortcut or `systemctl --user start` therefore stops Plan D's window
-and backend first, so two plans can never share the microphone or a port. Plan
-B now has a persistent desktop unit (`loki-plan-b-desktop.service`) and its own
-launcher (`scripts/loki-plan-b.sh` in that checkout) so it can be managed the
-same way as C and D.
+All three desktop units run `scripts/loki-desktop.sh` with their plan letter
+via a `shared-desktop.conf` drop-in. They share the desktop code and preferences
+while keeping separate backends and conversation databases. Plans B and C
+share the private chat engine on `8084`, so switching between them keeps it
+warm. Systemd conflicts stop the previous plan's exclusive units.
 
-Every step is listed in a log with its exact command result, and **Copy log**
-puts it on the clipboard for pasting into an agent. A failed unload stops the
-switch instead of starting the new plan on top of a busy port. `LOKI_PROFILE`
-tells the window which plan it is; the launchers set `c` or `d`.
+The change runs as its own systemd job and continues after the previous window
+closes. The Plan profiles log and **Copy log** show its steps and any errors
+from `journalctl --user -u loki-plan-switch.service`. A failed unload stops
+the switch instead of starting the new plan on top of a busy port.
 
 ### Push to talk
 

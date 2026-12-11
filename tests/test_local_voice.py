@@ -728,10 +728,14 @@ def test_kokoro_uses_shared_audio_without_cancelling_it(monkeypatch):
     v._say(text)
     job = v._play.get(timeout=2)
     assert job[1].get(timeout=2) == b"audio"
+    assert job[1].get(timeout=2) == b"audio"
     assert job[1].get(timeout=2) is None
     audio.cancel()
-    assert calls == [("/api/speech", {"text": text, "speed": v.speed, "voice": v.voice},
-                      "http://127.0.0.1:8791")]
+    assert calls == [
+        ("/api/speech", {"text": sentence, "speed": v.speed, "voice": v.voice},
+         "http://127.0.0.1:8791")
+        for sentence in ("The worker is idle.", "Both paddles can collect orbs.")
+    ]
 
 
 def test_fast_readback_uses_worker_result_without_model_round_trip(monkeypatch):

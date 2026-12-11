@@ -18,7 +18,6 @@ import threading
 import time
 import uuid
 import wave
-from itertools import chain
 from pathlib import Path
 
 from .housekeeping import STATE
@@ -494,7 +493,7 @@ class LocalVoice:
         if not text or not self._audible():
             return
         text = text[:1200]
-        sentences = [text] if getattr(self.audio, "whole_reply", False) else split_sentences(text)
+        sentences = split_sentences(text)
         if not sentences:
             return
         epoch = self._epoch
@@ -542,9 +541,11 @@ class LocalVoice:
         self._emit("status", text="Preparing audio…")
         self._play.put(("stream", chunks, epoch, timing))
         self._play.join()
-        self._emit("done")
-        if self.running:
-            self._emit("status", text=self._idle_status())
+        # A newer turn or Hex already owns the status after a cancellation.
+        if epoch == self._epoch:
+            self._emit("done")
+            if self.running:
+                self._emit("status", text=self._idle_status())
 
     def _ack(self, timing: tuple[str, float] | None = None) -> None:
         if not self._audible():
@@ -561,9 +562,10 @@ class LocalVoice:
         self._emit("status", text="Speaking…")
         self._play.put(("ack", _single(wav), epoch, timing))
         self._play.join()
-        self._emit("done")
-        if self.running:
-            self._emit("status", text=self._idle_status())
+        if epoch == self._epoch:
+            self._emit("done")
+            if self.running:
+                self._emit("status", text=self._idle_status())
 
     def _queue_feedback(self, kind: str, epoch: int, timing: tuple[str, float] | None = None) -> None:
         if epoch != self._epoch or not self._audible() or self._stop.is_set():
@@ -614,13 +616,8 @@ class LocalVoice:
                 with sd.RawOutputStream(samplerate=self._out_rate, channels=1,
                                         dtype="int16") as out:
                     underruns = 0
-                    waiting_since = time.monotonic()
-                    for item in chain((first,), iter(chunks.get, None)):
-                        after_wait = time.monotonic()
-                        if (kind == "stream" and (after_wait - waiting_since) > 0.35
-                                and getattr(self, "_spoke_once", False)):
-                            self._trace(f'playback gap {after_wait - waiting_since:.2f}s')
-                        waiting_since = after_wait
+                    item = first
+                    while item is not None:
                         if epoch != self._epoch or self._stop.is_set():
                             break
                         if isinstance(item, tuple):
@@ -650,7 +647,6 @@ class LocalVoice:
                             output_at = (now if timing is not None
                                          and _rms(block) > .003 else None)
                             underruns += bool(out.write(block))
-                            self._spoke_once = True
                             if output_at is not None:
                                 turn_id, speech_end = timing
                                 metric = ('pause_to_cue_output' if kind == 'heard' else
@@ -658,6 +654,21 @@ class LocalVoice:
                                 self._trace(f'turn={turn_id} {metric}='
                                             f'{output_at - speech_end:.3f}s (PCM submitted)')
                                 timing = None
+                        waiting_since = time.monotonic()
+                        buffering = False
+                        item = None
+                        while epoch == self._epoch and not self._stop.is_set():
+                            try:
+                                item = chunks.get_nowait()
+                                break
+                            except queue.Empty:
+                                if not buffering and time.monotonic() - waiting_since > .35:
+                                    buffering = True
+                                    self._emit("status", text="Buffering audio…")
+                                underruns += bool(out.write(bytes(960)))
+                        if buffering and item is not None:
+                            self._trace(f'playback gap {time.monotonic() - waiting_since:.2f}s')
+                            self._emit("status", text="Speaking…")
                     if underruns:
                         self._trace(f'playback device underruns: {underruns}')
             except Exception as exc:

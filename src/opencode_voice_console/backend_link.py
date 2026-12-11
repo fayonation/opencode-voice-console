@@ -112,7 +112,6 @@ class HttpAudio:
 class KokoroAudio(HttpAudio):
     """Reuse an already-warm audio service without cancelling another client's speech."""
 
-    whole_reply = True
     keyword_barge = False  # Silero onset already interrupts; don't run repeated batch ASR over playback.
 
     def __init__(self, base: str) -> None:
