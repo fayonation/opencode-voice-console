@@ -271,3 +271,11 @@ def test_dangling_endings_are_not_treated_as_finished():
     for text in ['Add a score display.', 'That looks good!', 'Thanks, done.']:
         assert not looks_unfinished(text), text
 
+
+
+def test_cancel_phrases_stop_the_worker():
+    from opencode_voice_console.local_voice import cancel_worker
+    for text in ['Stop the worker.', 'cancel that', 'abort the task please', 'stop working']:
+        assert cancel_worker(text), text
+    for text in ['add a score', 'stop talking', 'what is the status']:
+        assert not cancel_worker(text), text

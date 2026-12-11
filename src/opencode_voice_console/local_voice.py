@@ -104,6 +104,15 @@ def split_sentences(text: str) -> list[str]:
     return out
 
 
+_CANCEL = ("stop the worker", "stop the task", "cancel that", "cancel the task",
+           "abort that", "abort the task", "stop working", "stop it now")
+
+
+def cancel_worker(text: str) -> bool:
+    clean = ' '.join(str(text or '').lower().strip(' ?.!').split())
+    return any(phrase in clean for phrase in _CANCEL)
+
+
 def _single(wav: bytes):
     import queue as _queue
 
@@ -143,6 +152,11 @@ class LocalVoice:
         self._speech_seconds = 0.0
         self._dispatching = False
         self._finish_now = False
+        self._playing = False
+        self._recent: list[bytes] = []
+        self._recent_bytes = 0
+        self._partial_at = 0.0
+        self._debug_path = None
 
     # -- lifecycle -------------------------------------------------
     @property
@@ -152,6 +166,25 @@ class LocalVoice:
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, name="loki-local-voice", daemon=True)
         self._thread.start()
+        threading.Thread(target=self._adopt, name="loki-adopt", daemon=True).start()
+
+    def _adopt(self) -> None:
+        """Announce work accepted before this app started (restart/reconnect)."""
+        current = self.session_getter()
+        if current is None:
+            return
+        try:
+            rows = self.backend.state(current[0]).get('history') or []
+        except Exception:
+            return
+        for row in rows[-6:]:
+            if row.get('route') != 'action':
+                continue
+            if row['state'] not in ('submitting', 'accepted', 'queued', 'running', 'awaiting_user'):
+                continue
+            self._trace(f'adopting in-flight turn {row["id"]}')
+            threading.Thread(target=self._watch, args=(current[0], row['id'], False),
+                             daemon=True).start()
 
     def stop(self) -> None:
         self._stop.set()
@@ -175,6 +208,7 @@ class LocalVoice:
         self._finish_now = True
 
     def hush(self) -> None:
+        self._trace('hush called')
         self._epoch += 1
         self._hold = None
         while True:
@@ -206,6 +240,20 @@ class LocalVoice:
         pass
 
     # -- helpers ---------------------------------------------------
+    def _trace(self, message: str) -> None:
+        try:
+            import os
+            from pathlib import Path
+
+            if self._debug_path is None:
+                path = Path.home() / '.local/state/opencode-voice-console/voice-debug.log'
+                path.parent.mkdir(parents=True, exist_ok=True)
+                self._debug_path = path
+            with self._debug_path.open('a') as handle:
+                handle.write(f'{time.strftime("%H:%M:%S")} {message}\n')
+        except OSError:
+            pass
+
     def _emit(self, kind: str, **fields) -> None:
         self.events.put({"type": kind, **fields})
 
@@ -278,6 +326,8 @@ class LocalVoice:
                 continue
             try:
                 chunks, epoch = job[1], job[2]
+                self._playing = True
+                self._trace('playback start')
                 with sd.RawOutputStream(samplerate=self._out_rate, channels=1,
                                         dtype="int16") as out:
                     while True:
@@ -298,6 +348,8 @@ class LocalVoice:
             except Exception as exc:
                 self._emit("status", text=f"Playback failed: {exc}")
             finally:
+                self._playing = False
+                self._trace('playback end')
                 self._play.task_done()
 
     # -- main loop -------------------------------------------------
@@ -338,6 +390,12 @@ class LocalVoice:
                 clip.clear(); clip_bytes = 0
                 bound = None
                 continue
+            self._recent.append(block)
+            self._recent_bytes += len(block)
+            while self._recent_bytes > SAMPLE_RATE * 2 * 2 and len(self._recent) > 1:
+                self._recent_bytes -= len(self._recent.pop(0))
+            if self._playing:
+                self._check_barge_words()
             voiced = _rms(block) > .012
             if bound is None:
                 preroll.append(block)
@@ -354,6 +412,7 @@ class LocalVoice:
                     continue
                 if not speech:
                     continue
+                self._trace('speech onset confirmed -> barge-in')
                 self.hush()  # barge-in: Loki stops when the person starts
                 self._hold = None
                 current = self.session_getter()
@@ -423,6 +482,26 @@ class LocalVoice:
                 clip.clear(); clip_bytes = 0; bound = None
                 self._silence_needed = int(SAMPLE_RATE * 0.7)
 
+    def _check_barge_words(self) -> None:
+        now = time.monotonic()
+        if now - self._partial_at < .5:
+            return
+        self._partial_at = now
+        window = self._recent[-int(SAMPLE_RATE * 1.6 / FRAME):]
+        if not window:
+            return
+        try:
+            heard = self.audio.transcribe(_to_float32(b"".join(window)), final=True)
+        except Exception:
+            return
+        text = str(heard.get('text') or '').strip().lower()
+        if not text:
+            return
+        words = set(text.replace(',', ' ').replace('.', ' ').split())
+        if words & {'stop', 'stop talking', 'quiet', 'hush', 'shut', 'enough', 'silence'}:
+            self._trace(f'keyword barge-in: {text!r}')
+            self.hush()
+
     def _one_pending(self, session_id: str):
         try:
             pending = self.backend.pending(session_id)
@@ -453,6 +532,15 @@ class LocalVoice:
     def _dispatch(self, bound, text: str) -> None:
         prompt = bound.get("pending")
         route = "answer" if prompt else "chat"
+        if cancel_worker(text):
+            try:
+                self.backend.interrupt(bound["session"])
+                self._emit("user", text=text)
+                self._emit("status", text="Stopped the worker")
+                self._say("Stopped.")
+            except Exception as exc:
+                self._emit("status", text=f"Could not stop the worker: {exc}")
+            return
         words = text.split()
         if route == "action" and (len(words) < 5 or looks_unfinished(text)):
             # Half-finished fragments must not become worker instructions.
@@ -509,7 +597,7 @@ class LocalVoice:
         finally:
             self._dispatching = False
 
-    def _watch(self, session: str, turn_id: str) -> None:
+    def _watch(self, session: str, turn_id: str, ack: bool = True) -> None:
         spoken = False
         self._acked_turn = False
         deadline = time.monotonic() + 900
@@ -526,6 +614,10 @@ class LocalVoice:
                 if row is None:
                     continue
                 state = row["state"]
+                if state == "cancelled" and not spoken:
+                    spoken = True
+                    self._emit("status", text="Stopped")
+                    return
                 if state in ("error", "uncertain") and not spoken:
                     spoken = True
                     self._emit("status", text=row.get("result") or state)

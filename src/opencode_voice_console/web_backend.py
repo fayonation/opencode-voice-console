@@ -21,6 +21,17 @@ STATUS_PHRASES = (
 )
 
 
+REPEAT_PHRASES = (
+    'repeat that', 'repeat what', 'say that again', 'say it again',
+    'what did you say', 'come again', 'repeat the last',
+)
+
+
+def repeat_question(text: str) -> bool:
+    clean = ' '.join(text.lower().strip(' ?.!').split())
+    return any(phrase in clean for phrase in REPEAT_PHRASES)
+
+
 def status_question(text: str) -> bool:
     clean = ' '.join(text.lower().strip(' ?.!').split())
     return any(phrase in clean for phrase in STATUS_PHRASES)
@@ -196,6 +207,14 @@ class WebBackend:
             if text.lower().strip(' ?.!') in {'what session is selected', 'which session is selected', 'what session are we in'}:
                 self.update(turn_id, 'done', f'The selected session is {info.title}.')
                 return
+            if repeat_question(text):
+                earlier = [r for r in self.history(session)[:-1]
+                           if r.get('result') and r['state'] in ('done', 'answered')]
+                if earlier:
+                    self.update(turn_id, 'done', 'Earlier I said: ' + earlier[-1]['result'][:700])
+                else:
+                    self.update(turn_id, 'done', 'I have not said anything earlier in this session.')
+                return
             if status_question(text):
                 self.update(turn_id, 'done', self._status_report(session, info))
                 return
@@ -260,6 +279,12 @@ class WebBackend:
         notes = [m.text for m in recent if m.role == 'assistant' and m.text]
         if notes:
             parts.append('Latest worker note: ' + ' '.join(notes[-1].split())[:160])
+        if inflight:
+            newest = max((m.created for m in recent), default=0) / 1000
+            quiet = time.time() - newest if newest else 0
+            if quiet > 300:
+                parts.append(f'No worker update for {quiet / 60:.0f} minutes, so it may be '
+                             'stalled; say the word and I will interrupt it.')
         if finished:
             gist = ' '.join(finished[-1]['result'].split())[:220]
             parts.append(f'Last finished: {gist}')
@@ -271,6 +296,16 @@ class WebBackend:
             parts.append('One question is waiting for your answer.' if len(waiting) == 1
                          else f'{len(waiting)} questions are waiting for your answer.')
         return ' '.join(parts)
+
+    def interrupt(self, session: str) -> None:
+        """Stop the worker's current run; keep the record truthful."""
+        self.client.interrupt(session)
+        with self.lock, self.db:
+            self.db.execute(
+                "UPDATE turns SET state='cancelled', result='Cancelled at your request.', updated_at=? "
+                "WHERE session=? AND route='action' AND state IN "
+                "('submitting','accepted','queued','running','awaiting_user')",
+                (f'{time.time():.3f}', session))
 
     def update(self, turn_id: str, state: str, result: str, result_id: str = '') -> None:
         with self.lock, self.db:

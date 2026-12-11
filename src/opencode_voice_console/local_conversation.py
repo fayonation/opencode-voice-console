@@ -7,6 +7,10 @@ from pathlib import Path
 import requests
 
 
+class BusyError(RuntimeError):
+    """The shared local model is occupied; answer without waiting."""
+
+
 class LocalConversation:
     _model_id: str | None = None
 
@@ -87,8 +91,15 @@ class LocalConversation:
         payload = {'model':self.model_id(),
                   'messages':messages, 'max_tokens':384, 'stream':False,
                   'chat_template_kwargs':{'enable_thinking':False}}
-        response = requests.post('http://127.0.0.1:18081/v1/chat/completions', headers=headers,
-                                 json=payload, timeout=40)
+        try:
+            timeout = float(os.environ.get('LOKI_CHAT_TIMEOUT', '8'))
+        except ValueError:
+            timeout = 8.0
+        try:
+            response = requests.post('http://127.0.0.1:18081/v1/chat/completions', headers=headers,
+                                     json=payload, timeout=timeout)
+        except requests.exceptions.Timeout as exc:
+            raise BusyError('The worker is using the local model; I could not think in time.') from exc
         if not response.ok:
             # Keep raw backend details local/on screen, never put them into the
             # next conversational model history or an audible response.

@@ -323,8 +323,11 @@ class OpenCodeClient:
             if kind in ("synthetic", "compaction"):
                 continue  # the worker's own continuation, not another request
             if kind == "assistant":
-                if row.get("error"):
-                    return {"state": "error", "text": str(row["error"])}
+                error = row.get("error")
+                if isinstance(error, dict) and error.get("type") == "aborted":
+                    return {"state": "cancelled", "text": "Stopped at your request."}
+                if error:
+                    return {"state": "error", "text": str(error)}
                 if (row.get("time") or {}).get("completed") and _message_text(row):
                     result, result_id = _message_text(row), str(row.get("id") or "")
                     # A stop message alone is not an execution boundary: queued

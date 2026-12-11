@@ -193,3 +193,22 @@ def test_status_question_uses_real_state_not_the_model(tmp_path, monkeypatch):
     assert called == [], 'status must not ask the model'
     assert 'worker is still busy' in result.lower()
     assert 'fire power-up' in result
+
+
+def test_repeat_question_returns_the_previous_answer(tmp_path, monkeypatch):
+    class InlineThread:
+        def __init__(self, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr('opencode_voice_console.web_backend.threading.Thread', InlineThread)
+    client = Client()
+    backend = WebBackend(client, tmp_path / 'state.sqlite')
+    gen = backend.select('browser', 'A')
+    backend.submit('browser', 'A', gen, 'one', 'first question', 'chat')
+    backend.update('one', 'done', 'The first answer was about the trail.')
+    backend.submit('browser', 'A', gen, 'two', 'repeat that please', 'chat')
+    backend._converse('browser', 'A', gen, 'two', 'repeat that please')
+    assert 'trail' in backend.history('A')[-1]['result']

@@ -113,6 +113,9 @@ class HttpBackend:
     def submit(self, **payload) -> dict:
         return _post("/api/turn", payload)
 
+    def interrupt(self, session: str) -> None:
+        _post("/api/interrupt", {"session": session})
+
     def gist(self, session: str, turn_id: str, result: str) -> str:
         try:
             return str(_post("/api/gist", {"session": session, "turn_id": turn_id})["text"])

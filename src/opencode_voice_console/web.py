@@ -153,6 +153,9 @@ def make_handler(backend, audio=None):
                         raise ValueError('CPU audio adapter is not loaded.')
                     text = str(data['text'])[:1200]
                     return self.send({'wav': base64.b64encode(audio.speech(text, float(data.get('speed', 1)), str(data.get('voice', 'bm_george')))).decode()})
+                if self.path == '/api/interrupt':
+                    backend.interrupt(str(data['session']))
+                    return self.send({'interrupted': True})
                 if self.path == '/api/select':
                     return self.send({'generation': backend.select(data['browser'], data['session'])})
                 if self.path == '/api/turn':
