@@ -16,6 +16,7 @@ STUTTER_WINDOW = 10 * 60
 _GAP = re.compile(r"playback gap ([0-9.]+)s")
 _UNDERRUN = re.compile(r"playback device underruns: (\d+)")
 _SUBMIT = re.compile(r"speech_end_to_submit=([0-9.]+)s")
+_RELEASE_SUBMIT = re.compile(r"release_to_submit=([0-9.]+)s")
 
 
 def _lines(path: Path, limit: int = 600) -> list[str]:
@@ -81,7 +82,7 @@ def playback(directory: Path, now: float) -> dict:
             gaps.append(float(match.group(1)))
         if match := _UNDERRUN.search(line):
             underruns += int(match.group(1))
-        if match := _SUBMIT.search(line):
+        if match := _RELEASE_SUBMIT.search(line) or _SUBMIT.search(line):
             submits.append(float(match.group(1)))
     return {
         "gaps": len([gap for gap in gaps if gap >= 0.35]),

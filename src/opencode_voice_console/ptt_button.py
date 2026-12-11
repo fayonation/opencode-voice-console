@@ -37,7 +37,7 @@ class PushToTalkButton(QPushButton):
 
     # -- state -----------------------------------------------------
     def set_selected(self, selected: bool) -> None:
-        """Green when this mode owns the microphone; red while actually held."""
+        """Select this mode; the display theme controls its colors."""
         self.set_armed(selected)
 
     def set_armed(self, armed: bool) -> None:

@@ -392,7 +392,7 @@ class WebBackend:
                     self.update(turn_id, 'done', 'I have not said anything earlier in this session.')
                 return
             if last_task_question(text):
-                self.update(turn_id, 'done', self._last_task_report(session, info))
+                self.update(turn_id, 'done', self._last_task_report(session))
                 return
             if status_question(text):
                 self.update(turn_id, 'done', self._status_report(session, info))
@@ -472,27 +472,22 @@ class WebBackend:
         except Exception as exc:
             self.update(turn_id, 'uncertain' if dispatch_started else 'error', str(exc))
 
-    def _last_task_report(self, session: str, info) -> str:
-        """Answer "what did we do last" from the record, never from the model."""
-        rows = self.history(session)
-        finished = [r for r in rows if r['state'] == 'done' and r.get('result')
-                    and r['route'] in ('action', 'chat')]
-        if not finished:
-            return 'Nothing has finished in this session yet.'
-        row = finished[-1]
-        detail = spoken_gist(row['result'], sentences=2, limit=320)
-        age = ''
-        try:
-            created = float(row.get('created_at') or 0)
-            if created:
-                minutes = (time.time() - created) / 60
-                age = (f' It was {minutes:.0f} minutes ago.' if minutes >= 2
-                       else ' It was just now.')
-        except (TypeError, ValueError):
-            age = ''
-        lead = 'The last thing finished was your task:' if row['route'] == 'action' \
-            else 'The last thing I answered was:'
-        return f'{lead} {detail}{age}'
+    def _last_task_report(self, session: str) -> str:
+        """Report the latest worker task, even if a chat reply came after it."""
+        task = next((row for row in reversed(self.history(session))
+                     if row['route'] == 'action'), None)
+        if task is None:
+            return 'There are no worker tasks recorded in this session yet.'
+        state = task['state']
+        if state == 'done':
+            detail = spoken_gist(task['result'], sentences=1, limit=120)
+            return f'The worker finished your last task. {detail}'.strip()
+        if state == 'awaiting_user':
+            return 'Your last task is waiting for your answer.'
+        if state in ('submitting', 'accepted', 'queued', 'running'):
+            return f'Your last task is {state}. It hasn’t finished yet.'
+        detail = spoken_gist(task['result'], sentences=1, limit=120)
+        return f'The last task isn’t confirmed complete. {detail}'.strip()
 
     def _status_report(self, session: str, info) -> str:
         rows = self.history(session)
@@ -536,7 +531,7 @@ class WebBackend:
             if quiet > 300:
                 parts.append(f'No worker update for {quiet / 60:.0f} minutes, so it may be '
                              'stalled; say the word and I will interrupt it.')
-        if finished:
+        if finished and not inflight:
             gist = spoken_gist(finished[-1]['result'], sentences=2, limit=220)
             parts.append(f'Last finished: {gist}')
         try:

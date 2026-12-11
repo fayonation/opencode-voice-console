@@ -4,7 +4,7 @@ import math
 from typing import Any
 
 from PySide6.QtCore import QElapsedTimer, QRectF, Qt, QTimer, Slot
-from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
     QPushButton,
@@ -17,6 +17,10 @@ from PySide6.QtWidgets import (
 
 CARD_WIDTH = 300
 CARD_HEIGHT = 420
+_RING_POINTS = tuple(
+    (phi, math.cos(phi), math.sin(phi))
+    for phi in (math.tau * index / 72 for index in range(72))
+)
 
 
 class ParticleSphere(QWidget):
@@ -39,7 +43,7 @@ class ParticleSphere(QWidget):
         self.angle = 0.0
         self.time = 0.0
         self.dark = True
-        self._points: list[tuple[float, float, float, float, float, int]] = []
+        self._points = []
         suits = (
             self._heart_path(),
             self._diamond_path(),
@@ -53,11 +57,16 @@ class ParticleSphere(QWidget):
             count = max(3, round(18 * math.cos(lat)))
             for column in range(count):
                 lon = 2 * math.pi * column / count
+                sin_lat, cos_lat = math.sin(lat), math.cos(lat)
+                sin_lon, cos_lon = math.sin(lon), math.cos(lon)
                 self._points.append(
                     (
-                        math.cos(lat) * math.sin(lon),
-                        math.sin(lat),
-                        math.cos(lat) * math.cos(lon),
+                        cos_lat * sin_lon,
+                        sin_lat,
+                        cos_lat * cos_lon,
+                        -sin_lat * sin_lon,
+                        -sin_lat * cos_lon,
+                        cos_lat,
                         lat,
                         lon,
                         index % len(suits),
@@ -67,9 +76,7 @@ class ParticleSphere(QWidget):
         self.clock = QElapsedTimer()
         self.clock.start()
         self.timer = QTimer(self)
-        # Coarse timers let Qt coalesce repaints when the CPU is busy; the
-        # animation is time-based, so skipped frames do not slow the motion.
-        self.timer.setTimerType(Qt.TimerType.CoarseTimer)
+        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.timer.timeout.connect(self.tick)
 
     # -- compatibility / control API -------------------------------
@@ -83,7 +90,10 @@ class ParticleSphere(QWidget):
 
     @Slot(str)
     def set_state(self, state: str) -> None:
-        self.state = str(state).lower()
+        state = str(state).lower()
+        if self.state == state:
+            return
+        self.state = state
         if self.state not in ("listening", "speaking"):
             self.target = 0.0
         self.clock.restart()
@@ -95,11 +105,11 @@ class ParticleSphere(QWidget):
             self.timer.stop()
             return
         interval = {
-            "ready": 120,
-            "connecting": 80,
-            "listening": 50,
-            "speaking": 40,
-            "thinking": 40,
+            "ready": 32,
+            "connecting": 32,
+            "listening": 16,
+            "speaking": 16,
+            "thinking": 16,
             "muted": 0,
             "error": 0,
         }.get(self.state, 80)
@@ -136,7 +146,7 @@ class ParticleSphere(QWidget):
     def tick(self) -> None:
         if not self.isVisible():
             return
-        dt = min(0.05, self.clock.restart() / 1000)
+        dt = self.clock.restart() / 1000
         if self.state in ("muted", "error"):
             return
         self.time += dt
@@ -217,18 +227,16 @@ class ParticleSphere(QWidget):
         squash: float,
     ) -> None:
         path = QPainterPath()
-        count = 72
-        for index in range(count):
-            phi = math.tau * index / count
+        for index, (phi, cosine, sine) in enumerate(_RING_POINTS):
             wave = activity * (
                 0.095 * math.sin(phi * 3 + self.time * 9)
                 + 0.05 * math.sin(phi * 5 - self.time * 7)
                 + 0.024 * math.sin(phi * 9 + self.time * 12)
-            )
+            ) if activity else 0.0
             radius = 66 * (1 + breathe + swallow + wave)
             radius = max(54.0, min(80.0, radius))
-            px = radius * math.cos(phi) * squash
-            py = radius * math.sin(phi)
+            px = radius * cosine * squash
+            py = radius * sine
             if index == 0:
                 path.moveTo(px, py)
             else:
@@ -246,8 +254,7 @@ class ParticleSphere(QWidget):
         painter.translate(self.width() / 2, self.height() / 2)
         scale = min(self.width(), self.height()) / 180
         painter.scale(scale, scale)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#f5f5f5") if self.dark else QColor("#000000"))
+        ink = QColor("#f5f5f5") if self.dark else QColor("#000000")
         cosine, sine = math.cos(self.angle), math.sin(self.angle)
         active = self.state in ("speaking", "listening")
         if active:
@@ -263,15 +270,15 @@ class ParticleSphere(QWidget):
         squash = 1.0 + activity * 0.075 * math.sin(self.time * 4.5)
         self._draw_wave_ring(
             painter,
-            QColor("#f5f5f5") if self.dark else QColor("#000000"),
+            ink,
             activity,
             breathe,
             swallow,
             squash,
         )
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#f5f5f5") if self.dark else QColor("#000000"))
-        for x, y, z, lat, lon, suit in self._points:
+        painter.setBrush(ink)
+        for x, y, z, dlat_x, dlat_z, dlat_y, lat, lon, suit in self._points:
             xx, zz = x * cosine + z * sine, z * cosine - x * sine
             if zz <= 0:
                 continue
@@ -279,25 +286,24 @@ class ParticleSphere(QWidget):
                 0.17 * math.sin(lat * 5 + lon * 2 + self.time * 9)
                 + 0.08 * math.sin(lat * 9 - self.time * 13 + lon * 3)
                 + 0.04 * math.sin(lon * 7 + self.time * 15)
-            )
+            ) if activity else 0.0
             if self.state == "thinking":
                 ripple += 0.02 * math.sin(self.time * 4 + lat * 4)
             radius = 66 * (1 + breathe + swallow + ripple)
             radius = max(54.0, min(80.0, radius))
             px = radius * xx * squash
             py = radius * y
-            px += activity * 7.2 * math.sin(lat * 6 + self.time * 11)
-            py += activity * 5.0 * math.sin(lon * 3 + self.time * 8)
+            if activity:
+                px += activity * 7.2 * math.sin(lat * 6 + self.time * 11)
+                py += activity * 5.0 * math.sin(lon * 3 + self.time * 8)
             size = (1.2 + 4.4 * zz) * (1 + 0.55 * activity)
             size *= 1 + 0.12 * math.sin(self.time * 4.5 + lat * 3 + lon * 2)
             size = max(0.7, size)
             sx = size * (0.42 + 0.58 * zz)
-            dlat_x = -math.sin(lat) * math.sin(lon)
-            dlat_z = -math.sin(lat) * math.cos(lon)
             screen_dx = dlat_x * cosine + dlat_z * sine
-            screen_dy = math.cos(lat)
-            tilt = math.degrees(math.atan2(-screen_dx, screen_dy)) * 0.55
-            tilt += activity * 18.0 * math.sin(lat * 4 + lon * 3 + self.time * 10)
+            tilt = math.degrees(math.atan2(-screen_dx, dlat_y)) * 0.55
+            if activity:
+                tilt += activity * 18.0 * math.sin(lat * 4 + lon * 3 + self.time * 10)
             painter.save()
             painter.translate(px, py)
             painter.rotate(tilt)
@@ -408,15 +414,31 @@ class LokiCard(QWidget):
         self.setAutoFillBackground(False)
         self.setStyleSheet("background: transparent;")
         self._dark = True
+        self._art: QPixmap | None = None
 
     def set_dark(self, dark: bool) -> None:
+        if self._dark == bool(dark):
+            return
         self._dark = bool(dark)
+        self._art = None
         self.update()
 
     # -- painting --------------------------------------------------
 
     def paintEvent(self, _event: Any) -> None:  # noqa: N802
+        ratio = self.devicePixelRatioF()
+        if self._art is None or self._art.devicePixelRatio() != ratio:
+            art = QPixmap(math.ceil(CARD_WIDTH * ratio), math.ceil(CARD_HEIGHT * ratio))
+            art.setDevicePixelRatio(ratio)
+            art.fill(Qt.GlobalColor.transparent)
+            self._paint_art(art)
+            self._art = art
         painter = QPainter(self)
+        painter.drawPixmap(0, 0, self._art)
+        painter.end()
+
+    def _paint_art(self, art: QPixmap) -> None:
+        painter = QPainter(art)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         ink = QColor("#f5f5f5") if self._dark else QColor("#111111")
         card = QColor("#050505") if self._dark else QColor("#ffffff")

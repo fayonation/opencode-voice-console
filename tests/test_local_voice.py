@@ -79,6 +79,39 @@ def quiet(n=480):
     return b'\x00\x00' * n
 
 
+@pytest.mark.parametrize("first_text, pcm, calls", [
+    ("", b"\x40\x00\xc0\xff" * 240, 2),
+    ("", quiet(), 1),
+    ("Already heard", b"\x40\x00\xc0\xff" * 240, 1),
+])
+def test_push_to_talk_retries_only_empty_non_silent_audio(first_text, pcm, calls, monkeypatch):
+    import array
+
+    audio = Audio()
+    v, _, _ = voice(audio, Backend())
+    v.set_mode("ptt")
+    v.push_start()
+    v.push_stop()
+    received = []
+
+    def transcribe(data, final):
+        assert final
+        samples = array.array("f")
+        samples.frombytes(data)
+        received.append(samples)
+        return {"complete": True, "text": first_text if len(received) == 1 else "Recovered speech"}
+
+    monkeypatch.setattr(audio, "transcribe", transcribe)
+    monkeypatch.setattr(v, "_write_wav", lambda *args: "")
+    monkeypatch.setattr(v, "_transcript", lambda *args: None)
+    text = v._examine({}, [pcm], force=True, trust_release=True)
+    assert len(received) == calls
+    assert text == ("Recovered speech" if calls == 2 else first_text or None)
+    if calls == 2:
+        assert len(received[1]) == len(received[0])
+        assert max(map(abs, received[0])) < max(map(abs, received[1])) <= 0.35
+
+
 @pytest.mark.parametrize("endpoint_available", [True, False])
 def test_streaming_unpunctuated_finals_keep_their_session(monkeypatch, endpoint_available):
     class Recognizer:

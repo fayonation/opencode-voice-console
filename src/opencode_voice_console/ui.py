@@ -318,6 +318,9 @@ class MainWindow(QMainWindow):
         self.voice_histories: dict[str, list[dict[str, str]]] = {}
         self._selection_generation = 0
         self._list_signature: tuple[Any, ...] = ()
+        self._session_poll_active = False
+        self._session_poll_generation = 0
+        self._pending_poll_active = False
         self._compact_combo_signature: tuple[Any, ...] = ()
         self._session_signature: tuple[Any, ...] | None = None
         self._assistant_live = False
@@ -746,10 +749,23 @@ class MainWindow(QMainWindow):
         if not self.active_id or self._local_backend is None:
             self.pending_box.hide()
             return
-        try:
-            data = self._local_backend.state(self.active_id)
-        except Exception:
+        if self._pending_poll_active:
             return
+        self._pending_poll_active = True
+        session_id = self.active_id
+        generation = self._selection_generation
+        backend = self._local_backend
+
+        def fetch() -> None:
+            try:
+                data = backend.state(session_id)
+            except Exception:
+                data = None
+            self.ui_events.put({"type": "pending_snapshot", "generation": generation, "data": data})
+
+        threading.Thread(target=fetch, name="loki-pending-poll", daemon=True).start()
+
+    def _apply_local_pending(self, data: dict) -> None:
         rows = list(data.get("history") or [])
         pending = list(data.get("pending") or [])
         busy = bool(data.get("busy"))
@@ -1411,7 +1427,7 @@ class MainWindow(QMainWindow):
 
         self.session_timer = QTimer(self)
         self.session_timer.setInterval(5000)
-        self.session_timer.timeout.connect(self.refresh_sessions)
+        self.session_timer.timeout.connect(self._poll_sessions)
         self.session_timer.start()
 
         self.activity_timer = QTimer(self)
@@ -1627,11 +1643,10 @@ class MainWindow(QMainWindow):
             QPushButton:focus {{ border: 2px solid {foreground}; }}
             """
         )
-        ptt_armed = "#34d399" if self.dark else "#047857"
-        ptt_talk = "#16a34a" if self.dark else "#047857"
+        selected_bg, selected_fg = ("#ffffff", "#000000") if self.dark else ("#000000", "#ffffff")
         mode_font = QFont(MONO_FONT)
         mode_font.setPixelSize(9)
-        for mode, button in self.compact_mode.items():
+        for button in self.compact_mode.values():
             button.setFont(mode_font)
             button.setStyleSheet(
                 f"""
@@ -1644,29 +1659,16 @@ class MainWindow(QMainWindow):
                     font-family: "{MONO_FONT}";
                     font-size: 9px;
                 }}
-                QPushButton[live="true"] {{ background: {ptt_talk}; color: #ffffff; border-color: {ptt_talk}; }}
                 QPushButton:hover {{ background: {hover}; }}
                 QPushButton:disabled {{ color: #4b5563; border-color: #4b5563; }}
+                QPushButton[live="true"], QPushButton[live="true"]:disabled,
+                QPushButton[ptt="armed"], QPushButton[ptt="talking"] {{
+                    background: {selected_bg};
+                    color: {selected_fg};
+                    border-color: {selected_bg};
+                }}
                 """
             )
-        # The compact PTT button shows talking in red like the expanded one.
-        self.compact_mode["ptt"].setStyleSheet(
-            f"""
-            QPushButton {{
-                background: transparent;
-                color: {foreground};
-                border: 1px solid {foreground};
-                border-radius: 6px;
-                padding: 0;
-                font-family: "{MONO_FONT}";
-                font-size: 9px;
-            }}
-            QPushButton[ptt="armed"] {{ background: {ptt_talk}; color: #ffffff; border-color: {ptt_talk}; }}
-            QPushButton[ptt="talking"] {{ background: #dc2626; color: #ffffff; border-color: #dc2626; }}
-            QPushButton:hover {{ background: {hover}; }}
-            QPushButton:disabled {{ color: #4b5563; border-color: #4b5563; }}
-            """
-        )
         for button in (self.compact_theme, self.compact_power):
             button.setIconSize(QSize(14, 14))
             button.setStyleSheet(
@@ -2480,11 +2482,35 @@ class MainWindow(QMainWindow):
     # -- sessions ---------------------------------------------------
 
     def refresh_sessions(self) -> None:
+        self._session_poll_generation += 1
         try:
             sessions = self.client.list_sessions(limit=100)
         except (OpenCodeError, Exception) as exc:
             self._status(f"OpenCode: {exc}", error=True)
             return
+        self._apply_sessions(sessions)
+
+    def _poll_sessions(self) -> None:
+        if self._session_poll_active:
+            return
+        self._session_poll_active = True
+        generation = self._session_poll_generation
+
+        def fetch() -> None:
+            # The interactive client owns its HTTP session on the GUI thread.
+            client = OpenCodeClient(self.config.opencode_url, self.config.opencode_password)
+            event = {"type": "session_snapshot", "generation": generation}
+            try:
+                event["sessions"] = client.list_sessions(limit=100)
+            except Exception as exc:
+                event["error"] = str(exc)
+            finally:
+                client.close()
+            self.ui_events.put(event)
+
+        threading.Thread(target=fetch, name="loki-session-poll", daemon=True).start()
+
+    def _apply_sessions(self, sessions: list[Session]) -> None:
         self.sessions = sessions
         signature = tuple((s.id, s.title, s.busy, s.updated) for s in sessions)
         if signature != self._list_signature:
@@ -3809,7 +3835,7 @@ class MainWindow(QMainWindow):
             return "muted"
         if any(
             word in lowered
-            for word in ("got it", "waiting for a reply", "checking if", "thinking", "working", "using", "muting", "unmuting")
+            for word in ("got it", "waiting for a reply", "checking if", "transcribing", "thinking", "working", "using", "muting", "unmuting")
         ):
             return "thinking"
         if any(
@@ -3839,6 +3865,12 @@ class MainWindow(QMainWindow):
             return "○ Waking Haru…"
         if "hex has the microphone" in lowered:
             return "○ Hex has mic"
+        if lowered.startswith("push to talk"):
+            return "○ Hold Super+Space"
+        if "transcribing" in lowered:
+            return "● Transcribing…"
+        if lowered.startswith(("no speech recognized", "didn't hear anything")):
+            return "○ No speech heard"
         if "hearing" in lowered:
             return "● Hearing you..."
         if "checking if" in lowered:
@@ -3913,7 +3945,10 @@ class MainWindow(QMainWindow):
             self._mirror_status("Listening")
 
     def _tick_activity(self) -> None:
-        self._refresh_active_messages()
+        # Local mode already receives conversation snapshots through the
+        # pending poll; the compact view doesn't display the message pane.
+        if not self._compact or self._local_backend is None:
+            self._refresh_active_messages()
         self._check_pending()
 
     def _check_pending(self) -> None:
@@ -4057,7 +4092,18 @@ class MainWindow(QMainWindow):
             except queue.Empty:
                 return
             kind = event.get("type")
-            if kind == "select":
+            if kind == "session_snapshot":
+                self._session_poll_active = False
+                if event["generation"] == self._session_poll_generation:
+                    if "error" in event:
+                        self._status(f"OpenCode: {event['error']}", error=True)
+                    else:
+                        self._apply_sessions(event["sessions"])
+            elif kind == "pending_snapshot":
+                self._pending_poll_active = False
+                if event["generation"] == self._selection_generation and event["data"] is not None:
+                    self._apply_local_pending(event["data"])
+            elif kind == "select":
                 session = self._find_session(str(event.get("session_id") or ""))
                 if session is None:
                     try:

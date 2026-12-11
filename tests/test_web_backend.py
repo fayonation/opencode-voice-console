@@ -185,12 +185,20 @@ def test_last_task_answers_from_the_record_without_the_model(tmp_path, monkeypat
     gen = backend.select('browser', 'A')
     backend.submit('browser', 'A', gen, 'work', 'Keep the orb inside the shrinking court.', 'action')
     backend.update('work', 'done', 'The orb and ice shard now ride the shrinking walls.')
+    backend.submit('browser', 'A', gen, 'chat', 'Thanks!', 'chat')
+    backend.update('chat', 'done', 'You’re welcome.')
     text = 'Okay, what is the last task that we did?'
     backend.submit('browser', 'A', gen, 'last', text, 'chat')
     backend._converse('browser', 'A', gen, 'last', text)
     result = backend.history('A')[-1]['result']
     assert 'ride the shrinking walls' in result
     assert called == [], 'a last-task question must not wait for the model'
+
+    backend.submit('browser', 'A', gen, 'next', 'Investigate the ice shard freeze.', 'action')
+    backend.update('next', 'running', '')
+    backend.submit('browser', 'A', gen, 'check', text, 'chat')
+    backend._converse('browser', 'A', gen, 'check', text)
+    assert backend.history('A')[-1]['result'] == 'Your last task is running. It hasn’t finished yet.'
 
 
 def test_consult_request_tells_the_worker_to_answer_not_change_code(tmp_path):

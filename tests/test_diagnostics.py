@@ -19,10 +19,12 @@ def test_only_real_problems_are_reported(tmp_path):
     write(tmp_path / "transcripts.log",
           f"{stamp}\theard\tGive me a status report.\t/x.wav\n{stamp}\tsent\tGive me a status report.\n")
     write(tmp_path / "voice-debug.log",
-          f"{stamp} playback gap 0.20s\n{stamp} turn=t speech_end_to_submit=0.810s\n")
+          f"{stamp} playback gap 0.20s\n"
+          f"{stamp} turn=t speech_end_to_submit=14.858s release_to_submit=4.810s\n")
     report = diagnostics.snapshot(tmp_path, [], {"audio service": True, "voice model": True})
     assert report["ok"] and report["alerts"] == []
     assert report["digest"]["heard"] == 1 and report["digest"]["sent"] == 1
+    assert report["digest"]["playback"]["worst_submit"] == 4.81
 
 
 def test_stutter_dropped_utterance_and_dead_engine_are_reported(tmp_path):
