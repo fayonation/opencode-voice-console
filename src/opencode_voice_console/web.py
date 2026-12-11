@@ -167,6 +167,12 @@ def make_handler(backend, audio=None):
                     return self.send({'interrupted': True})
                 if self.path == '/api/select':
                     return self.send({'generation': backend.select(data['browser'], data['session'])})
+                if self.path == '/api/endpoint':
+                    text = str(data['text'])[:1200]
+                    session = str(data['session'])
+                    info = backend.client.get_session(session)
+                    history = [{'text': r['text']} for r in backend.history(session)[-4:]]
+                    return self.send(backend.conversation.endpoint(text, info.title, history))
                 if self.path == '/api/turn':
                     return self.send(backend.submit(**data))
                 self.send({'error': 'Unknown endpoint'}, 404)

@@ -136,6 +136,57 @@ def wake_failure_label(detail: str) -> str:
 @dataclass
 
 
+class UtteranceStrip(QFrame):
+    """Everything heard, with what was done with it, newest last."""
+
+    COLOURS = {"sent": "#34d399", "heard": "#fbbf24", "combined": "#60a5fa"}
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName("uttStrip")
+        self._row = QHBoxLayout(self)
+        self._row.setContentsMargins(4, 2, 4, 2)
+        self._row.setSpacing(6)
+        self._items: list[QFrame] = []
+        self._hint = QLabel("Nothing heard yet")
+        self._hint.setStyleSheet("color: #6b7280; font-size: 11px;")
+        self._row.addWidget(self._hint)
+        self._row.addStretch(1)
+
+    def add(self, text: str, decision: str, when: str, detail: str = "") -> None:
+        text = " ".join(str(text or "").split())
+        if not text:
+            return
+        if self._hint.isVisible():
+            self._hint.hide()
+        card = QFrame()
+        card.setObjectName("uttCard")
+        card.setToolTip((detail or decision) + " — " + text)
+        box = QVBoxLayout(card)
+        box.setContentsMargins(7, 3, 7, 3)
+        box.setSpacing(1)
+        head = QLabel(f"{when} · {decision}")
+        head.setStyleSheet(
+            f"color: {self.COLOURS.get(decision, '#9ca3af')}; font-size: 10px;")
+        body = QLabel(text[:70] + ("…" if len(text) > 70 else ""))
+        body.setStyleSheet("font-size: 11px;")
+        box.addWidget(head)
+        box.addWidget(body)
+        self._row.insertWidget(max(0, self._row.count() - 2), card)
+        self._items.append(card)
+        while len(self._items) > 6:
+            old = self._items.pop(0)
+            old.setParent(None)
+            old.deleteLater()
+
+    def clear_session(self) -> None:
+        for card in self._items:
+            card.setParent(None)
+            card.deleteLater()
+        self._items.clear()
+        self._hint.show()
+
+
 class WaveMeter(QWidget):
     """A live sound wave for the expanded view: mic in, thinking, voice out."""
 
@@ -262,6 +313,9 @@ class MainWindow(QMainWindow):
         self._voice_retries = 0
         self._voice_retry_pending = False
         self._model_loading = False
+        self._last_mic_at = 0.0
+        self._spoken_notes: list[tuple[float, str]] = []
+        self._mic_warned = False
         self._last_session_render: tuple[Session | None, list[Message]] = (None, [])
         self.settings = QSettings("opencode-voice-console", "voice-console")
         configured_voice = str(self.settings.value("voice_name", "") or "")
@@ -363,6 +417,8 @@ class MainWindow(QMainWindow):
         self._hex_watcher.start()
         if self._stats_poller is not None:
             self._stats_poller.start()
+        QTimer.singleShot(1500, self._warm_engines)
+        QTimer.singleShot(4000, self._clean_debug_data)
 
     # -- layout -----------------------------------------------------
 
@@ -614,11 +670,14 @@ class MainWindow(QMainWindow):
         right_layout.addLayout(voice_row)
         right_layout.addLayout(status_row)
         wave_row = QHBoxLayout()
-        wave_row.setSpacing(12)
+        wave_row.setSpacing(10)
         self.wave = WaveMeter()
+        self.wave.setFixedWidth(170)
+        self.utterances = UtteranceStrip()
         self.wave_status = QLabel("Voice off")
         self.wave_status.setStyleSheet("color: #9ca3af;")
-        wave_row.addWidget(self.wave, 1)
+        wave_row.addWidget(self.wave, 0)
+        wave_row.addWidget(self.utterances, 1)
         wave_row.addWidget(self.wave_status, 0, Qt.AlignmentFlag.AlignVCenter)
         right_layout.addLayout(wave_row)
         right_layout.addWidget(panes, 1)
@@ -761,6 +820,11 @@ class MainWindow(QMainWindow):
             elif action:
                 blocks.append(
                     f"<p style='margin:6px 0 0 2px'><span style='color:{colour};font-size:11px'>{label}</span></p>")
+        for when, note in getattr(self, "_spoken_notes", [])[-3:]:
+            stamp = time.strftime("%H:%M", time.localtime(when))
+            blocks.append(
+                f"<p style='margin:6px 0 0 2px;color:{muted};font-size:11px'>"
+                f"Spoken {stamp} · “{html.escape(note)}”</p>")
         blocks.append("</body>")
         return "".join(blocks)
 
@@ -1165,12 +1229,18 @@ class MainWindow(QMainWindow):
         self.activity_timer = QTimer(self)
         self.activity_timer.setInterval(2500)
         self.activity_timer.timeout.connect(self._tick_activity)
+        self.activity_timer.timeout.connect(self._mic_watchdog)
         self.activity_timer.start()
 
         self.stats_timer = QTimer(self)
         self.stats_timer.setInterval(1000)
         self.stats_timer.timeout.connect(self._drain_stats)
         self.stats_timer.start()
+
+        self.housekeep_timer = QTimer(self)
+        self.housekeep_timer.setInterval(24 * 60 * 60 * 1000)
+        self.housekeep_timer.timeout.connect(self._clean_debug_data)
+        self.housekeep_timer.start()
 
         if self.config.voice_talker == "local":
             self.pending_timer = QTimer(self)
@@ -1187,6 +1257,8 @@ class MainWindow(QMainWindow):
         layout.setSpacing(6)
         for widget in widgets:
             if isinstance(widget, QPushButton):
+                widget.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+                widget.installEventFilter(self)
                 # Style padding is not in the size hint; reserve the text.
                 widget.setMinimumWidth(
                     widget.fontMetrics().horizontalAdvance(widget.text()) + 26)
@@ -1517,6 +1589,13 @@ class MainWindow(QMainWindow):
         elif not enabled and self._drag_filter_installed:
             app.removeEventFilter(self)
             self._drag_filter_installed = False
+
+    def _hover_paint(self, obj: Any, entered: bool) -> None:
+        if not isinstance(obj, QPushButton):
+            return
+        obj.setProperty("hovered", "true" if entered else "false")
+        obj.style().unpolish(obj)
+        obj.style().polish(obj)
 
     def eventFilter(self, obj: Any, event: Any) -> bool:  # noqa: N802
         if (
@@ -3032,6 +3111,9 @@ class MainWindow(QMainWindow):
                 value = float(event.get("value") or 0.0)
                 self.orb.set_activity(value)
                 self.wave.add_level(value, "mic" if kind == "mic_level" else "out")
+                if kind == "mic_level":
+                    self._last_mic_at = time.monotonic()
+                    self._mic_warned = False
             elif kind == "status":
                 text = str(event.get("text") or "")
                 failed = bool(event.get("error"))
@@ -3058,6 +3140,20 @@ class MainWindow(QMainWindow):
                         self._voice_retry_pending = False
                         self._set_voice_status("Retrying voice…")
                         QTimer.singleShot(2500, self.start_voice)
+            elif kind == "utterance":
+                self.utterances.add(
+                    str(event.get("text") or ""),
+                    str(event.get("decision") or "heard"),
+                    time.strftime("%H:%M:%S"),
+                    str(event.get("audio") or ""))
+            elif kind == "spoken_note":
+                text = str(event.get("text") or "").strip()
+                if text:
+                    self._spoken_notes.append((time.time(), text))
+                    self._spoken_notes = self._spoken_notes[-8:]
+                    if self.active_id:
+                        self._local_history_sig = None
+                        self._render_local_history(self._conversation_rows or [])
             elif kind == "user":
                 text = str(event.get("text") or "")
                 t_recv = float(event.get("_t_recv") or 0.0)
@@ -3456,6 +3552,41 @@ class MainWindow(QMainWindow):
 
     # -- pending / announcements -----------------------------------
 
+    def _clean_debug_data(self) -> None:
+        from . import housekeeping
+
+        threading.Thread(target=housekeeping.clean, daemon=True).start()
+
+    def _warm_engines(self) -> None:
+        """Load model kernels once so the first real sentence is not cold."""
+        if self._qwen_audio is None:
+            return
+        voice = self.voice_name
+
+        def work() -> None:
+            try:
+                self._qwen_audio.speech("Ready.", 1.0, voice)
+            except Exception:
+                pass  # the engines header already reports a dead voice engine
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _mic_watchdog(self) -> None:
+        """Silence you can see: report when the mic sends nothing, then clears."""
+        if self.voice is None or not self.voice.running:
+            return
+        if getattr(self, "hex_mic_busy", False):
+            return
+        last = getattr(self, "_last_mic_at", 0.0)
+        quiet_for = time.monotonic() - last if last else 999
+        if quiet_for > 3.0 and not getattr(self, "_mic_warned", False):
+            self._mic_warned = True
+            self.wave_status.setText("No microphone signal")
+            self._status("No microphone signal yet — check the input device.", error=True)
+        elif quiet_for < 1.0 and getattr(self, "_mic_warned", False):
+            self._mic_warned = False
+            self.wave_status.setText("Listening")
+
     def _tick_activity(self) -> None:
         self._refresh_active_messages()
         self._check_pending()
@@ -3792,19 +3923,22 @@ QScrollBar::handle:horizontal { background: #3a3a3a; border-radius: 4px; min-wid
 QScrollBar::handle:horizontal:hover { background: #555555; }
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
 QFrame#engDivider { background: #2c2c2c; border: none; }
+QFrame#uttStrip { background: transparent; }
+QFrame#uttCard { background: #141414; border: 1px solid #2c2c2c; border-radius: 8px; }
 QFrame#engChip { background: transparent; }
 QLabel#engName { color: #cfcfcf; font-size: 11px; }
 QLabel#engDot { font-size: 11px; }
 QFrame#seg QPushButton#engBtn { color: #9a9a9a; padding: 2px 6px; font-size: 10px; background: transparent; }
-QFrame#seg QPushButton#engBtn:hover { color: #e8e8e8; background: #242424; }
+QFrame#seg QPushButton#engBtn:hover { color: #ffffff; background: #000000; }
 QFrame#seg { border: 1px solid #2c2c2c; border-radius: 10px; background: #141414; }
 QFrame#seg QPushButton { border: none; border-radius: 7px; background: transparent; padding: 6px 10px; }
-QFrame#seg QPushButton:hover { background: #242424; }
+QPushButton[hovered="true"] { background: #000000; color: #ffffff; }
+QFrame#seg QPushButton:hover { background: #000000; }
 QFrame#seg QPushButton#primary { background: #f5f5f5; color: #111111; font-weight: 600; }
 QFrame#seg QPushButton#primary[live="true"] { background: #16a34a; color: #06170c; }
 QFrame#seg QPushButton#primary:hover { background: #ffffff; }
 QFrame#seg QComboBox { border: none; background: transparent; }
-QPushButton:hover { border-color: #f5f5f5; }
+QPushButton:hover { background: #000000; border-color: #f5f5f5; }
 QPushButton:disabled { color: #6b7280; background: #101010; }
 QStatusBar { color: #9ca3af; }
 QSplitter::handle { background: #3a3a3a; }
@@ -3837,14 +3971,17 @@ QScrollBar::handle:horizontal { background: #c4c4c4; border-radius: 4px; min-wid
 QScrollBar::handle:horizontal:hover { background: #9a9a9a; }
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
 QFrame#engDivider { background: #dcdcdc; border: none; }
+QFrame#uttStrip { background: transparent; }
+QFrame#uttCard { background: #ffffff; border: 1px solid #dcdcdc; border-radius: 8px; }
 QFrame#engChip { background: transparent; }
 QLabel#engName { color: #2c2c2c; font-size: 11px; }
 QLabel#engDot { font-size: 11px; }
 QFrame#seg QPushButton#engBtn { color: #6b6b6b; padding: 2px 6px; font-size: 10px; background: transparent; }
-QFrame#seg QPushButton#engBtn:hover { color: #111111; background: #ededed; }
+QFrame#seg QPushButton#engBtn:hover { color: #ffffff; background: #111111; }
 QFrame#seg { border: 1px solid #d9d9d9; border-radius: 10px; background: #ffffff; }
 QFrame#seg QPushButton { border: none; border-radius: 7px; background: transparent; padding: 6px 10px; }
-QFrame#seg QPushButton:hover { background: #efefef; }
+QPushButton[hovered="true"] { background: #111111; color: #ffffff; }
+QFrame#seg QPushButton:hover { background: #111111; color: #ffffff; }
 QFrame#seg QPushButton#primary { background: #111111; color: #ffffff; font-weight: 600; }
 QFrame#seg QPushButton#primary[live="true"] { background: #16a34a; color: #ffffff; }
 QFrame#seg QComboBox { border: none; background: transparent; padding: 4px 6px; }

@@ -303,6 +303,9 @@ class HttpBackend:
     def interrupt(self, session: str) -> None:
         _post("/api/interrupt", {"session": session})
 
+    def endpoint(self, session: str, text: str) -> dict:
+        return _post("/api/endpoint", {"session": session, "text": text})
+
     def gist(self, session: str, turn_id: str, result: str) -> str:
         try:
             return str(_post("/api/gist", {"session": session, "turn_id": turn_id})["text"])

@@ -56,6 +56,45 @@ class LocalConversation:
             raise ValueError('No grounded spoken summary available.')
         return str(response['speech'])[:700]
 
+    def endpoint(self, text: str, title: str, history: list[dict]) -> dict:
+        """Is this a finished thought, or a pause in the middle of one?"""
+        messages = [
+            {'role': 'system', 'content': (
+                'You decide whether a spoken request is finished. Reply with JSON only: '
+                '{"complete": true|false, "prompt": "..."} . '
+                'complete is true when the speaker has said a whole thought that can be acted on '
+                'or answered now. It is false when the sentence trails off, depends on something '
+                'not yet said, or the speaker is obviously still forming the request. '
+                'When complete is false, prompt is one short natural line the assistant can say to '
+                'invite the rest, in the speakers own style, at most six words. '
+                'When complete is true, prompt is an empty string. '
+                'Judge meaning, not punctuation or word count. Selected session: ' + title)},
+        ]
+        for row in history[-4:]:
+            messages.append({'role': 'user', 'content': row['text'][:400]})
+        messages.append({'role': 'user', 'content': text})
+        key = os.environ.get('LOKI_LOCAL_API_KEY', '')
+        if not key:
+            key = (Path.home() / '.local/share/bifrost-local/app-keys/opencode-local-llama.key').read_text().strip()
+        headers = {'Authorization': 'Bearer ' + key, 'x-bf-passthrough-extra-params': 'true',
+                   # Voice answers outrank bulk worker generations in the gate.
+                   'x-local-priority': 'lead', 'x-local-client': 'loki'}
+        payload = {'model': self.model_id(), 'messages': messages, 'max_tokens': 96,
+                   'stream': False, 'chat_template_kwargs': {'enable_thinking': False}}
+        try:
+            response = requests.post('http://127.0.0.1:18081/v1/chat/completions',
+                                     headers=headers, json=payload, timeout=5)
+        except requests.exceptions.Timeout as exc:
+            raise BusyError('The local model timed out.') from exc
+        if not response.ok:
+            raise InvalidConversationResponse(f'HTTP {response.status_code}')
+        content = response.json()['choices'][0]['message']['content']
+        result = json.loads(str(content).strip().removeprefix('```json').removesuffix('```'))
+        if (not isinstance(result, dict) or set(result) != {'complete', 'prompt'}
+                or not isinstance(result['complete'], bool) or not isinstance(result['prompt'], str)):
+            raise InvalidConversationResponse('Invalid endpoint response.')
+        return result
+
     def respond(self, text: str, title: str, history: list[dict], context: list,
                 *, voice: str = DEFAULT_VOICE) -> dict:
         personality = (

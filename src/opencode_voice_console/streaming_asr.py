@@ -22,7 +22,7 @@ class StreamingAsr:
     """One conversation-scoped connection; feed 16 kHz PCM as it arrives."""
 
     def __init__(self, url: str, events: "queue.Queue[dict]", *,
-                 silence_ms: int = 600, sample_rate: int = 16000) -> None:
+                 silence_ms: int = 1000, sample_rate: int = 16000) -> None:
         self.url = url
         self.events = events
         self.silence_ms = silence_ms
@@ -91,6 +91,8 @@ class StreamingAsr:
                                            "silence_duration_ms": self.silence_ms},
                     }},
                 }}))
+                # Announce readiness: before this point audio is only queued.
+                self.events.put({"type": "asr_ready"})
                 while not self._stop.is_set():
                     pcm = self._queue.get()
                     if pcm is None:

@@ -11,7 +11,7 @@ DEFAULT_SPEED = 1.0
 SPEED_OPTIONS: tuple[float, ...] = (1.0, 1.15, 0.9)
 ACK_TEXT = {
     "action": "On it.",
-    "receipt": "Check in.",
+    "receipt": "One moment.",
     "repeat": "I didn't catch that. Please try again.",
     "continue": "I only caught part of that. Please continue.",
 }

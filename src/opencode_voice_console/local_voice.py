@@ -16,6 +16,7 @@ import threading
 import time
 import uuid
 import wave
+from pathlib import Path
 
 SAMPLE_RATE = 16000
 FRAME = 480  # 30 ms
@@ -282,6 +283,59 @@ class LocalVoice:
         pass
 
     # -- helpers ---------------------------------------------------
+    def _audio_path(self) -> Path:
+        root = Path.home() / '.local/state/opencode-voice-console/audio'
+        day = root / time.strftime('%Y%m%d')
+        day.mkdir(parents=True, exist_ok=True)
+        return day
+
+    def _write_wav(self, pcm: bytes, label: str) -> str:
+        """Keep the microphone audio behind each utterance, for debugging."""
+        if not pcm:
+            return ""
+        folder = self._audio_path()
+        name = f'{time.strftime("%H%M%S")}-{label}.wav'
+        path = folder / name
+        try:
+            with wave.open(str(path), 'wb') as handle:
+                handle.setparams((1, 2, SAMPLE_RATE, 0, 'NONE', 'not compressed'))
+                handle.writeframes(pcm)
+        except OSError:
+            return ""
+        return str(path)
+
+    def _prune_audio(self, keep_days: int = 2) -> None:
+        root = Path.home() / '.local/state/opencode-voice-console/audio'
+        cutoff = time.time() - keep_days * 86400
+        for folder in root.glob('*'):
+            if folder.is_dir() and folder.stat().st_mtime < cutoff:
+                for item in folder.glob('*.wav'):
+                    try:
+                        item.unlink()
+                    except OSError:
+                        pass
+                try:
+                    folder.rmdir()
+                except OSError:
+                    pass
+
+    def _transcript(self, text: str, decision: str, audio: str = '') -> None:
+        try:
+            from pathlib import Path
+
+            path = Path.home() / '.local/state/opencode-voice-console/transcripts.log'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open('a') as handle:
+                extra = f'\t{audio}' if audio else ''
+                handle.write(f'{time.strftime("%H:%M:%S")}\t{decision}\t{text}{extra}\n')
+        except OSError:
+            pass
+        if audio:
+            self._last_audio = audio
+        else:
+            audio = getattr(self, "_last_audio", "")
+        self._emit("utterance", text=text, decision=decision, audio=audio)
+
     def _trace(self, message: str) -> None:
         try:
             import os
@@ -314,23 +368,23 @@ class LocalVoice:
         chunks: queue.Queue = queue.Queue()
 
         def produce() -> None:
+            streamer = getattr(self.audio, "speech_chunks", None)
+            if streamer is not None:
+                # One request for the whole reply: the engine streams
+                # continuously, so there is no pause while the next sentence is
+                # synthesised. Splitting per sentence left audible gaps.
+                try:
+                    for pcm in streamer(text[:1200], self.speed):
+                        if epoch != self._epoch or self._stop.is_set():
+                            break
+                        chunks.put((pcm,))
+                except Exception as exc:
+                    self._emit("status", text=f"Speech unavailable: {exc}")
+                chunks.put(None)
+                return
             for sentence in sentences:
                 if epoch != self._epoch or self._stop.is_set():
                     break
-                streamer = getattr(self.audio, "speech_chunks", None)
-                if streamer is not None:
-                    # Play each phrase as the engine produces it. A whole
-                    # sentence on this CPU costs seconds; the first 0.5 s of
-                    # audio arrives in well under one.
-                    try:
-                        for pcm in streamer(sentence, self.speed):
-                            if epoch != self._epoch or self._stop.is_set():
-                                break
-                            chunks.put((pcm,))
-                    except Exception as exc:
-                        self._emit("status", text=f"Speech unavailable: {exc}")
-                        break
-                    continue
                 try:
                     key = (sentence, voice, self.speed)
                     wav = self._speech_cache.get(key)
@@ -383,6 +437,8 @@ class LocalVoice:
             self._trace(f'spoken feedback unavailable: {exc}')
             return
         if wav and epoch == self._epoch and self._capturing() and not self._stop.is_set():
+            from .voices import ACK_TEXT
+            self._emit("spoken_note", text=ACK_TEXT.get(kind, ""))
             self._play.put((kind, _single(wav), epoch, timing))
 
     def _play_loop(self) -> None:
@@ -398,8 +454,14 @@ class LocalVoice:
                 self._trace('playback start')
                 with sd.RawOutputStream(samplerate=self._out_rate, channels=1,
                                         dtype="int16") as out:
+                    waiting_since = time.monotonic()
                     while True:
                         item = chunks.get()
+                        after_wait = time.monotonic()
+                        if (kind == "stream" and (after_wait - waiting_since) > 0.35
+                                and getattr(self, "_spoke_once", False)):
+                            self._trace(f'playback gap {after_wait - waiting_since:.2f}s')
+                        waiting_since = after_wait
                         if item is None:
                             break
                         if epoch != self._epoch or self._stop.is_set():
@@ -426,6 +488,7 @@ class LocalVoice:
                             output_at = (now if timing is not None
                                          and _rms(block) > .003 else None)
                             out.write(block)
+                            self._spoke_once = True
                             if output_at is not None:
                                 turn_id, speech_end = timing
                                 metric = ('pause_to_cue_output' if kind == 'heard' else
@@ -603,6 +666,24 @@ class LocalVoice:
                 self._hold = None
                 clip.clear(); clip_bytes = 0; bound = None
 
+    def _judge(self, verdict: dict, text: str, session: str) -> None:
+        """Ask the conversation model whether the thought is finished."""
+        try:
+            if self.backend is None or not hasattr(self.backend, "endpoint"):
+                raise RuntimeError("no endpoint judge")
+            answer = self.backend.endpoint(session, text)
+            verdict["complete"] = bool(answer.get("complete"))
+            verdict["prompt"] = str(answer.get("prompt") or "")
+        except Exception:
+            # The model is unavailable or unsure: use the text shape instead of
+            # blocking the turn.
+            words = text.split()
+            closed = text.rstrip().endswith((".", "!", "?"))
+            verdict["complete"] = closed and not looks_unfinished(text) or (
+                not closed and len(words) > 6 and not looks_unfinished(text))
+            verdict["prompt"] = ""
+        verdict["done"] = True
+
     def _streaming_ready(self) -> bool:
         """A missing recogniser must not silence the app; fall back to V1's."""
         import urllib.request
@@ -618,11 +699,18 @@ class LocalVoice:
         """Recognition as you speak; the engine decides when the turn ends."""
         from .streaming_asr import StreamingAsr
 
+        self._emit("status", text="Connecting hearing…")
         self.streaming = StreamingAsr(self.streaming_asr_url, self.events)
         self.streaming.start()
         bound = None
         speech_end = 0.0
-        saw_speech = False
+        held: dict | None = None  # a thought paused mid-sentence
+        verdicts: list[dict] = []  # every final gets its own judgement
+        rolling: list[bytes] = []   # last ~40 s, for evidence
+        rolling_bytes = 0
+        segment: list[bytes] | None = None
+        pending_audio: list[str] = []
+        self._prune_audio()
         while not self._stop.is_set():
             # Microphone first: the engine hears every frame, silence included.
             try:
@@ -630,9 +718,18 @@ class LocalVoice:
             except queue.Empty:
                 block = None
             if block is not None:
+                level = _rms(block)
+                rolling.append(block)
+                rolling_bytes += len(block)
+                while rolling_bytes > SAMPLE_RATE * 2 * 40 and len(rolling) > 1:
+                    rolling_bytes -= len(rolling.pop(0))
+                if segment is not None:
+                    segment.append(block)
+                if not getattr(self, "_first_frame", False):
+                    self._first_frame = True
+                    self._trace('first microphone frame')
                 if not self._capturing():
                     continue
-                level = _rms(block)
                 if time.monotonic() - getattr(self, "_level_at", 0.0) > .05:
                     self._level_at = time.monotonic()
                     self._emit("mic_level", value=level)
@@ -647,6 +744,46 @@ class LocalVoice:
                                      "speech_end": frame_end,
                                      "turn_id": "dsk-" + uuid.uuid4().hex}
                 self.streaming.feed(block)
+            for verdict in list(verdicts):
+                if not verdict.get("done") and time.monotonic() >= verdict.get("deadline", 1e18):
+                    # The model is busy: do not hold the turn hostage. Decide
+                    # from the text now; the verdict can still refine a held one.
+                    words = verdict["text"].split()
+                    closed = verdict["text"].rstrip().endswith((".", "!", "?"))
+                    verdicts.remove(verdict)
+                    if closed or (len(words) > 6 and not looks_unfinished(verdict["text"])):
+                        bound = verdict["bound"]
+                        if self._capturing():
+                            bound["speech_end"] = verdict["speech_end"]
+                            self._dispatch(bound, verdict["text"])
+                        bound = None
+                    else:
+                        verdict["complete"] = False
+                        verdict["until"] = time.monotonic() + 4.0
+                        held = verdict
+                elif verdict.get("done"):
+                    verdicts.remove(verdict)
+                    if verdict.get("complete"):
+                        held = None
+                        bound = verdict["bound"]
+                        if self._capturing():
+                            bound["speech_end"] = verdict["speech_end"]
+                            self._trace_submission((bound["turn_id"], verdict["speech_end"]))
+                            self._dispatch(bound, verdict["text"])
+                        bound = None
+                    else:
+                        verdict["until"] = time.monotonic() + 4.0
+                        held = verdict
+            if held is not None and time.monotonic() >= held.get("until", 1e18):
+                if held.get("complete") is False:
+                    if held.get("prompt"):
+                        self._say(held["prompt"])
+                    else:
+                        self._say("Go on…")
+                    self._emit("status", text="Hearing you…")
+                else:
+                    self._dispatch(held["bound"], held["text"])
+                bound, held = None, None
             # Then whatever the engine reported since the last frame.
             while True:
                 try:
@@ -654,8 +791,13 @@ class LocalVoice:
                 except queue.Empty:
                     break
                 kind = event.get("type")
-                if kind == "asr_speech_started":
-                    saw_speech = True
+                if kind == "asr_ready":
+                    self._trace('hearing session ready')
+                    self._emit("status", text="Listening")
+                elif kind == "asr_speech_started":
+                    # Keep a little audio from before the onset as well; the
+                    # engine heard that too, and it is where words get lost.
+                    segment = list(rolling[-int(1.5 * SAMPLE_RATE / FRAME):])
                     self.hush()  # barge-in: the person is talking
                     self._emit("speech_started")
                     self._emit("status", text="Hearing you…")
@@ -672,23 +814,74 @@ class LocalVoice:
                     if text:
                         self._emit("status", text=f"Hearing: {text[-70:]}")
                 elif kind == "asr_speech_stopped":
+                    if segment:
+                        path = self._write_wav(b"".join(segment), 'utt')
+                        if path:
+                            pending_audio.append(path)
+                    segment = None
                     if bound is not None:
                         bound["heard"] = True  # partial text already acknowledged
                 elif kind == "asr_final":
                     text = str(event.get("text") or "").strip()
-                    if bound is None or not text:
-                        saw_speech = False
+                    if not text:
+                        held = None
+                        continue
+                    if bound is None:
+                        # The engine can start a new item without us seeing an
+                        # onset (a short pause, or a reconnect). Recover the
+                        # binding instead of dropping what was said.
+                        current = self.session_getter()
+                        if current is None:
+                            held = None
+                            continue
+                        bound = {"session": current[0], "generation": current[1],
+                                 "pending": self._one_pending(current[0]),
+                                 "speech_end": time.monotonic(),
+                                 "turn_id": "dsk-" + uuid.uuid4().hex}
+                        self._trace('final without onset; rebound')
+                    audio_path = pending_audio.pop(0) if pending_audio else self._write_wav(
+                        b"".join(rolling[-int(10 * SAMPLE_RATE / FRAME):]), 'unbound')
+                    self._transcript(text, 'combined' if held is not None else 'heard', audio_path)
+                    if held is not None:
+                        # The speaker paused, then carried the same thought on.
+                        text = (held["text"] + " " + text).strip()
+                        bound = held["bound"]
+                        speech_end = held["speech_end"]
+                        held = None
+                        self._trace(f'combined continuation: {text[:60]!r}')
+                    else:
+                        # Ask the model whether this is a whole thought. The
+                        # heuristic only decides what to do if it cannot answer.
+                        self._trace(f'final: {text[:70]!r}')
+                        words = text.split()
+                        closed = text.rstrip().endswith((".", "!", "?"))
+                        if closed and len(words) > 3 and not looks_unfinished(text):
+                            # Nothing to judge: it ends like a finished thought.
+                            self._transcript(text, 'sent', pending_audio.pop(0) if pending_audio else '')
+                            bound["speech_end"] = speech_end or time.monotonic()
+                            self._trace_submission((bound["turn_id"], bound["speech_end"]))
+                            if self._capturing():
+                                self._dispatch(bound, text)
+                            bound = None
+                            continue
+                        verdict = {"text": text, "bound": bound,
+                                   "speech_end": speech_end or time.monotonic(),
+                                   "done": False, "complete": True, "prompt": "",
+                                   "deadline": time.monotonic() + 1.5}
+                        verdicts.append(verdict)
+                        threading.Thread(target=self._judge,
+                                         args=(verdict, text, bound["session"]),
+                                         daemon=True).start()
+                        self._emit("status", text="Thinking…")
                         continue
                     bound["speech_end"] = speech_end or time.monotonic()
                     # Streaming turns need the same latency trail as the old loop.
                     self._trace_submission((bound["turn_id"], bound["speech_end"]))
                     if not self._capturing():
                         bound = None
-                        saw_speech = False
                         continue
                     self._dispatch(bound, text)
                     bound = None
-                    saw_speech = False
                 elif kind == "asr_error":
                     self._emit("status", text=f"Recognition problem: {event.get('text')}")
 
@@ -904,6 +1097,7 @@ class LocalVoice:
                         self._say(text, timing=timing)
                     return
                 if (receipt_epoch is not None and time.monotonic() >= check_in_at
+                        and time.monotonic() - check_in_at < 8
                         and state in ("conversing", "submitting", "accepted", "queued", "running")):
                     self._queue_feedback("receipt", receipt_epoch, timing)
                     receipt_epoch = None

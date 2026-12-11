@@ -112,9 +112,19 @@ class EnginePanel(QDialog):
         for engine in ENGINES:
             layout.addLayout(self._build_row(engine))
         footer = QHBoxLayout()
+        from .housekeeping import clean as clean_data, human, sizes
+
+        self._clean_data, self._human, self._sizes = clean_data, human, sizes
+        self.storage = QLabel("")
+        self.storage.setStyleSheet("font-size: 11px;")
+        clean_now = QPushButton("Clean now")
+        clean_now.setToolTip("Delete audio older than 2 days and trim logs")
+        clean_now.clicked.connect(self._clean)
         reload_all = QPushButton("Reload all")
         reload_all.clicked.connect(lambda: self._act_all("restart"))
         footer.addWidget(reload_all)
+        footer.addWidget(self.storage)
+        footer.addWidget(clean_now)
         footer.addStretch(1)
         close = QPushButton("Close")
         close.clicked.connect(self.close)
@@ -124,6 +134,16 @@ class EnginePanel(QDialog):
         self._timer.timeout.connect(self.refresh)
         self._timer.start(2000)
         self.refresh()
+
+    def _clean(self) -> None:
+        self.storage.setText("cleaning…")
+        result = {}
+
+        def work() -> None:
+            result.update(self._clean_data())
+
+        threading.Thread(target=work, daemon=True).start()
+        QTimer.singleShot(600, self.refresh)
 
     def _build_row(self, engine: Engine):
         row = QHBoxLayout()
@@ -176,6 +196,11 @@ class EnginePanel(QDialog):
             self._act(engine, action)
 
     def refresh(self) -> None:
+        try:
+            total = sum(self._sizes().values())
+            self.storage.setText(f"Debug data {self._human(total)}")
+        except Exception:
+            pass
         for engine in ENGINES:
             _, state, start, reload, stop = self._rows[engine.key]
             ok, why = probe(engine.health)
