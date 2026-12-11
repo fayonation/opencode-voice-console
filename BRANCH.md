@@ -1,5 +1,76 @@
 # Loki — voice experience recovery and experiment plan
 
+## Plan B — duplex voice engine on this branch (Dec 11, current work)
+
+Branch `feat/plan-b-duplex-voice`. V1 on `main` (Kokoro + Parakeet + Qwen intent)
+stays the production app and its services are not touched by this branch.
+
+**Goal.** Replace the talker path only: keep V1's session binding, routing,
+worker watch and UI, and swap (a) spoken output and (b) recognition for engines
+that fit this machine and sound better.
+
+### What runs
+
+| Piece | Service | Endpoint | Notes |
+|---|---|---|---|
+| Voice engine | `loki-plan-b-tts.service` | `:8082` | LFM3-Audio-2B Q8 on llama.cpp, CPU, 10 threads, `--metrics`. Voices `female`/`male` per language; pinned to `da:male` (Loki) and `fr:female` (Luna). PCM streaming enabled, first 0.5 s in ~0.7 s. |
+| Recognition | `loki-plan-b-asr.service` | `:8083` | speech.cpp with `nemotron-3.5-asr-streaming-0.6b` + `silero-vad`. `/v1/realtime`: `speech_started`, partial `…transcription.delta`, `speech_stopped`, `…completed`. Turn ends on speech, not a timer. |
+| Backend | `loki-plan-b-web.service` | `:8792` | This branch's `opencode_voice_console.web`, **no `--audio`** (Kokoro is not in this path). Own state file `web-plan-b.sqlite3`, copied from V1 so history carried over. |
+
+Client env for the branch window: `VOICE_TALKER=local`, `LOKI_LFM3_TTS=1`,
+`LOKI_STREAMING_ASR=1`, `LOKI_BACKEND_URL=http://localhost:8792`,
+`VOICE_INSTANCE=opencode-voice-console-plan-b`, autostart off.
+`scripts/lfm3-serve.sh` and `scripts/nemotron-serve.sh` start the engines;
+`scripts/loki-web-plan-b.sh` starts the backend.
+
+### Code map (this branch)
+
+- `backend_link.py` — `HttpBackend` (port from `LOKI_BACKEND_URL`), `Lfm3Audio`
+  (`speech`, chunked `speech_chunks`, atempo for non-1× speeds), `QwenAudio`
+  kept from the Plan C trial.
+- `streaming_asr.py` — one WebSocket, 16 kHz → 24 kHz resample, events only.
+- `local_voice.py` — `_loop_streaming` (engine VAD closes turns; partial text in
+  the status; one dispatch per utterance) alongside the original `_loop`;
+  falls back to V1 recognition when `:8083` is unreachable.
+- `engine_panel.py` — `EngineStrip` (header cluster) and `EnginePanel`
+  (load/reload/stop per unit) for `:8082`, `:8083`, `:8792`.
+- `web_backend.py` — stale queued receipts settle to `ambiguous` after 10 min of
+  absence; worker "facts" query cached per session (30 min) and injected as
+  “already implemented” context; identity/presence/acknowledgement answered
+  without the model.
+- `ui.py` — grouped header (engines cluster, transport, voice row), chat-style
+  conversation cards with state chips, themed scrollbars, bottom-anchored
+  thread, speed badge fed from `:8082` metrics.
+
+### Measurements on this machine (RTX 5080 busy with Qwen4, CPU shared)
+
+- LFM3 synthesis, idle box: RTF 0.75–0.95; under 16-core synthetic load 0.9–2.2.
+  First streamed PCM 0.67 s (1×), ~3.3 s at 1.15× (ffmpeg atempo window).
+- Qwen3-TTS 0.6B CPU as the Plan C control: RTF ~5.4. Not viable here.
+- Haru Q8 on Intel iGPU: fits (~7.6 GiB) but **0.58×** real time — rejected.
+- Streaming Nemotron: 5.46 s utterance transcribed in 0.42 s; submit 0.97 s
+  after the last voiced frame (was 4–15 s with offline chunking).
+
+### Verified
+
+Engine health and load/stop/reload through the in-app panel (stopped `:8083`,
+saw `○ stopped`, clicked Load, back to `●`); streaming turn end-to-end into one
+dispatch; LFM3 preview and playback at 1× and 1.15×; both themes rendered and
+inspected. `tests/test_local_voice.py`, `test_web_backend.py`,
+`test_local_conversation.py`: 42 pass. Branch tests need
+`PYTHONPATH=$PWD/src` — without it the installed V1 package is exercised instead.
+
+### Open
+
+- First real owner conversation on the streaming path (end-of-speech latency).
+- Duplicate suggestions are mitigated by worker facts, not eliminated; the facts
+  prompt is visible in the OpenCode session.
+- `da:male` and `fr:female` read English with Danish/French accents by design;
+  more English timbres need a different engine (Pocket TTS / Piper).
+- Plan C (Qwen voices) parked; Haru (true duplex) parked behind real-time limits.
+
+### Historical plan (pre-Plan B)
+
 **Branch:** `feat/haru-speechcpp-voice` · **Handoff:** 2026-12-10  
 **Status:** OPEN — real owner experience is not satisfactory; no production winner yet.  
 **Scope:** This replaces BRANCH.md and consolidates the older voice plans, Dec 9 report, Haru working config and latest Dec 10 branch report. Follow the checklist below, update this same file as work progresses, and stop once the experience works. Do not start another open-ended optimization project.
