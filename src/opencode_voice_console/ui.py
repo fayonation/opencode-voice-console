@@ -3656,6 +3656,12 @@ QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
 QScrollBar::handle:horizontal { background: #3a3a3a; border-radius: 4px; min-width: 28px; }
 QScrollBar::handle:horizontal:hover { background: #555555; }
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
+QFrame#engDivider { background: #2c2c2c; border: none; }
+QFrame#engChip { background: transparent; }
+QLabel#engName { color: #cfcfcf; font-size: 11px; }
+QLabel#engDot { font-size: 11px; }
+QFrame#seg QPushButton#engBtn { color: #9a9a9a; padding: 2px 6px; font-size: 10px; background: transparent; }
+QFrame#seg QPushButton#engBtn:hover { color: #e8e8e8; background: #242424; }
 QFrame#seg { border: 1px solid #2c2c2c; border-radius: 10px; background: #141414; }
 QFrame#seg QPushButton { border: none; border-radius: 7px; background: transparent; padding: 6px 10px; }
 QFrame#seg QPushButton:hover { background: #242424; }
@@ -3694,6 +3700,12 @@ QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
 QScrollBar::handle:horizontal { background: #c4c4c4; border-radius: 4px; min-width: 28px; }
 QScrollBar::handle:horizontal:hover { background: #9a9a9a; }
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
+QFrame#engDivider { background: #dcdcdc; border: none; }
+QFrame#engChip { background: transparent; }
+QLabel#engName { color: #2c2c2c; font-size: 11px; }
+QLabel#engDot { font-size: 11px; }
+QFrame#seg QPushButton#engBtn { color: #6b6b6b; padding: 2px 6px; font-size: 10px; background: transparent; }
+QFrame#seg QPushButton#engBtn:hover { color: #111111; background: #ededed; }
 QFrame#seg { border: 1px solid #d9d9d9; border-radius: 10px; background: #ffffff; }
 QFrame#seg QPushButton { border: none; border-radius: 7px; background: transparent; padding: 6px 10px; }
 QFrame#seg QPushButton:hover { background: #efefef; }

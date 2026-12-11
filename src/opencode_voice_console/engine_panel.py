@@ -167,21 +167,23 @@ class EngineChip(QFrame):
     def __init__(self, engine: Engine, parent=None) -> None:
         super().__init__(parent)
         self.engine = engine
-        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setObjectName("engChip")
+        self.setFrameShape(QFrame.Shape.NoFrame)
         row = QHBoxLayout(self)
-        row.setContentsMargins(7, 2, 5, 2)
-        row.setSpacing(5)
+        row.setContentsMargins(8, 1, 6, 1)
+        row.setSpacing(4)
         self.dot = QLabel("○")
+        self.dot.setObjectName("engDot")
         self.text = QLabel(f"{engine.label} · {engine.model}")
+        self.text.setObjectName("engName")
         self.text.setToolTip(engine.detail)
         # Words, not icon glyphs: the desktop font here has no reliable glyphs
         # for ↻ / ⏻, and a missing glyph reads as a broken control.
-        small = "QPushButton { padding: 1px 5px; font-size: 10px; }"
         self.reload = QPushButton("Reload")
-        self.reload.setStyleSheet(small)
+        self.reload.setObjectName("engBtn")
         self.reload.setToolTip(f"Reload {engine.label.lower()} ({engine.unit})")
         self.stop = QPushButton("Stop")
-        self.stop.setStyleSheet(small)
+        self.stop.setObjectName("engBtn")
         self.stop.setToolTip(f"Stop {engine.label.lower()} ({engine.unit})")
         for label in (self.dot, self.text):
             row.addWidget(label)
@@ -195,11 +197,20 @@ class EngineStrip(QFrame):
     def __init__(self, parent=None, *, on_open=None) -> None:
         super().__init__(parent)
         self._on_open = on_open
+        # Same rounded cluster as the control bar, so the header reads as one
+        # design instead of a separate toolbar.
+        self.setObjectName("seg")
         row = QHBoxLayout(self)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(6)
+        row.setContentsMargins(3, 2, 3, 2)
+        row.setSpacing(0)
         self.chips: dict[str, EngineChip] = {}
-        for engine in ENGINES:
+        for index, engine in enumerate(ENGINES):
+            if index:
+                divider = QFrame()
+                divider.setObjectName("engDivider")
+                divider.setFrameShape(QFrame.Shape.VLine)
+                divider.setFixedWidth(1)
+                row.addWidget(divider)
             chip = EngineChip(engine, self)
             chip.reload.clicked.connect(
                 lambda _checked=False, e=engine: self._act(e, "restart"))
@@ -207,8 +218,13 @@ class EngineStrip(QFrame):
                 lambda _checked=False, e=engine: self._act(e, "stop"))
             self.chips[engine.key] = chip
             row.addWidget(chip)
+        divider = QFrame()
+        divider.setObjectName("engDivider")
+        divider.setFrameShape(QFrame.Shape.VLine)
+        divider.setFixedWidth(1)
+        row.addWidget(divider)
         more = QPushButton("All")
-        more.setStyleSheet("QPushButton { padding: 1px 6px; font-size: 10px; }")
+        more.setObjectName("engBtn")
         more.setToolTip("All engines, with load and reload")
         more.clicked.connect(lambda: self._on_open and self._on_open())
         row.addWidget(more)
