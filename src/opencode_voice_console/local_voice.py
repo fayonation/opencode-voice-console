@@ -419,7 +419,11 @@ class LocalVoice:
                             if epoch != self._epoch or self._stop.is_set():
                                 break
                             block = raw[offset:offset + 960]
-                            output_at = (time.monotonic() if timing is not None
+                            now = time.monotonic()
+                            if now - getattr(self, "_out_level_at", 0.0) > .05:
+                                self._out_level_at = now
+                                self._emit("audio_level", value=_rms(block))
+                            output_at = (now if timing is not None
                                          and _rms(block) > .003 else None)
                             out.write(block)
                             if output_at is not None:
@@ -628,7 +632,11 @@ class LocalVoice:
             if block is not None:
                 if not self._capturing():
                     continue
-                voiced = _rms(block) > .012
+                level = _rms(block)
+                if time.monotonic() - getattr(self, "_level_at", 0.0) > .05:
+                    self._level_at = time.monotonic()
+                    self._emit("mic_level", value=level)
+                voiced = level > .012
                 if voiced:
                     speech_end = frame_end
                     if bound is None:

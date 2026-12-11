@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from PySide6.QtCore import QEvent, QSettings, QSize, Qt, QTimer
-from PySide6.QtGui import QActionGroup, QColor, QFont, QGuiApplication
+from PySide6.QtCore import QEvent, QRectF, QSettings, QSize, Qt, QTimer
+from PySide6.QtGui import QActionGroup, QColor, QFont, QGuiApplication, QPainter
 from PySide6.QtWidgets import (
     QSizePolicy,
     QApplication,
@@ -134,6 +134,83 @@ def wake_failure_label(detail: str) -> str:
 
 
 @dataclass
+
+
+class WaveMeter(QWidget):
+    """A live sound wave for the expanded view: mic in, thinking, voice out."""
+
+    COLOURS = {
+        "idle": "#4b5563",
+        "listening": "#34d399",
+        "thinking": "#60a5fa",
+        "speaking": "#e5e7eb",
+    }
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setMinimumHeight(42)
+        self.setMaximumHeight(42)
+        self.mode = "idle"
+        self.levels = [0.0] * 64
+        self.phase = 0.0
+        self.timer = QTimer(self)
+        self.timer.setInterval(40)
+        self.timer.timeout.connect(self._tick)
+        self.timer.start()
+
+    def set_mode(self, mode: str) -> None:
+        if mode != self.mode:
+            self.mode = mode
+            if mode in ("idle", "listening"):
+                self.levels = [0.0] * 64
+            self.update()
+
+    def add_level(self, value: float, source: str) -> None:
+        amplitude = min(1.0, max(0.0, float(value) * 9.0))
+        self.levels.append(amplitude)
+        self.levels.pop(0)
+        if source == "mic" and self.mode not in ("speaking", "thinking"):
+            self.set_mode("listening")
+        elif source == "out":
+            self.set_mode("speaking")
+
+    def _tick(self) -> None:
+        self.phase += 0.25
+        if self.mode in ("thinking", "speaking", "idle"):
+            # Synthetic motion so the wave still moves without fresh samples.
+            floor = 0.12 if self.mode == "thinking" else 0.05
+            self.levels.append(floor)
+            self.levels.pop(0)
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        colour = QColor(self.COLOURS.get(self.mode, "#4b5563"))
+        painter.setPen(Qt.PenStyle.NoPen)
+        width = self.width()
+        height = self.height()
+        count = len(self.levels)
+        gap = 3
+        bar = max(2.0, (width - gap * (count - 1)) / count)
+        mid = height / 2
+        import math
+
+        for index, level in enumerate(self.levels):
+            if self.mode in ("thinking", "idle") and level <= 0.0:
+                level = 0.05
+            wobble = 1.0
+            if self.mode in ("thinking", "speaking"):
+                wobble = 0.65 + 0.35 * abs(math.sin(self.phase + index * 0.35))
+            amplitude = max(0.04, level * wobble) * (height * 0.46)
+            x = index * (bar + gap)
+            alpha = 0.35 + 0.65 * min(1.0, level * 2.2)
+            color = QColor(colour)
+            color.setAlphaF(min(1.0, alpha))
+            painter.setBrush(color)
+            painter.drawRoundedRect(QRectF(x, mid - amplitude, bar, amplitude * 2), bar / 2, bar / 2)
+
+
 class PendingSend:
     session_id: str
     title: str
@@ -536,6 +613,14 @@ class MainWindow(QMainWindow):
         right_layout.addLayout(transport_row)
         right_layout.addLayout(voice_row)
         right_layout.addLayout(status_row)
+        wave_row = QHBoxLayout()
+        wave_row.setSpacing(12)
+        self.wave = WaveMeter()
+        self.wave_status = QLabel("Voice off")
+        self.wave_status.setStyleSheet("color: #9ca3af;")
+        wave_row.addWidget(self.wave, 1)
+        wave_row.addWidget(self.wave_status, 0, Qt.AlignmentFlag.AlignVCenter)
+        right_layout.addLayout(wave_row)
         right_layout.addWidget(panes, 1)
 
         root.addWidget(left)
@@ -1532,6 +1617,10 @@ class MainWindow(QMainWindow):
         if busy:
             self._stop_preview_process()
         running = self.voice is not None and self.voice.running
+        if self.voice is not None and hasattr(self.voice, "set_hex_busy"):
+            # The capture loop checks this flag; without it Loki keeps listening
+            # while Hex dictates and transcribes the owner's words.
+            self.voice.set_hex_busy(busy)
         if busy and running and self.voice is not None:
             self.voice.cancel_response()
             already = any(
@@ -1545,8 +1634,12 @@ class MainWindow(QMainWindow):
                 )
         self._apply_mute_state()
         if busy:
+            self.wave.set_mode("idle")
+            self.wave_status.setText("Hex has the microphone")
             self._status("Hex has the microphone; Loki paused.")
         elif not self.manual_muted:
+            self.wave.set_mode("listening" if running else "idle")
+            self.wave_status.setText("Listening" if running else "Voice off")
             self._status("Hex released the microphone; Loki listening.")
 
     def _update_mute_buttons(self) -> None:
@@ -2530,6 +2623,8 @@ class MainWindow(QMainWindow):
                 voice=self.voice_name,
                 speed=self.voice_speed,
             )
+            if hasattr(self.voice, "set_hex_busy"):
+                self.voice.set_hex_busy(self.hex_mic_busy)
         elif self.config.voice_talker == "haru":
             label = active.title if active is not None else ""
             self.voice = HaruVoiceClient(
@@ -2587,6 +2682,13 @@ class MainWindow(QMainWindow):
         self._set_voice_status("Voice off")
 
     def _set_voice_state(self, running: bool) -> None:
+        self.start_voice_btn.setText("Live" if running else "Start voice")
+        self.start_voice_btn.setProperty("live", running)
+        self.start_voice_btn.style().unpolish(self.start_voice_btn)
+        self.start_voice_btn.style().polish(self.start_voice_btn)
+        if not running:
+            self.wave.set_mode("idle")
+            self.wave_status.setText("Voice off")
         self.start_voice_btn.setEnabled(not running)
         self.stop_voice_btn.setEnabled(running)
         self.compact_power.setToolTip("Stop voice" if running else "Start voice")
@@ -2927,18 +3029,30 @@ class MainWindow(QMainWindow):
                     # Barge-in keeps the mic live; room noise must not flatten
                     # the wave that is driving the sphere during a reply.
                     continue
-                self.orb.set_activity(float(event.get("value") or 0.0))
+                value = float(event.get("value") or 0.0)
+                self.orb.set_activity(value)
+                self.wave.add_level(value, "mic" if kind == "mic_level" else "out")
             elif kind == "status":
                 text = str(event.get("text") or "")
                 failed = bool(event.get("error"))
                 self._set_voice_status(text, error=failed)
+                lowered = text.lower()
+                if "speaking" in lowered:
+                    self.wave.set_mode("speaking")
+                elif any(word in lowered for word in ("thinking", "waiting", "checking", "hearing")):
+                    self.wave.set_mode("thinking")
+                elif "listening" in lowered:
+                    self.wave.set_mode("listening")
+                elif "voice off" in lowered or "stopped" in lowered:
+                    self.wave.set_mode("idle")
+                self.wave_status.setText(text)
                 if text == "Listening":
                     self._voice_retries = 0
                     self._voice_retry_pending = False
                 elif text == "Voice stopped" or failed:
                     self._set_voice_state(False)
                     self.voice = None
-                    self._hex_watcher.interval = 3.0
+                    self._hex_watcher.interval = 1.0
                     if self._voice_retry_pending and self._voice_retries < 5:
                         self._voice_retries += 1
                         self._voice_retry_pending = False
@@ -3028,6 +3142,7 @@ class MainWindow(QMainWindow):
                 else:
                     self._set_voice_status("Hearing you…")
             elif kind == "done":
+                self.wave.set_mode("listening" if self.voice else "idle")
                 self._set_voice_status("Listening")
             elif kind == "warning":
                 self._status(str(event.get("text") or ""), error=True)
@@ -3686,6 +3801,7 @@ QFrame#seg { border: 1px solid #2c2c2c; border-radius: 10px; background: #141414
 QFrame#seg QPushButton { border: none; border-radius: 7px; background: transparent; padding: 6px 10px; }
 QFrame#seg QPushButton:hover { background: #242424; }
 QFrame#seg QPushButton#primary { background: #f5f5f5; color: #111111; font-weight: 600; }
+QFrame#seg QPushButton#primary[live="true"] { background: #16a34a; color: #06170c; }
 QFrame#seg QPushButton#primary:hover { background: #ffffff; }
 QFrame#seg QComboBox { border: none; background: transparent; }
 QPushButton:hover { border-color: #f5f5f5; }
@@ -3730,6 +3846,7 @@ QFrame#seg { border: 1px solid #d9d9d9; border-radius: 10px; background: #ffffff
 QFrame#seg QPushButton { border: none; border-radius: 7px; background: transparent; padding: 6px 10px; }
 QFrame#seg QPushButton:hover { background: #efefef; }
 QFrame#seg QPushButton#primary { background: #111111; color: #ffffff; font-weight: 600; }
+QFrame#seg QPushButton#primary[live="true"] { background: #16a34a; color: #ffffff; }
 QFrame#seg QComboBox { border: none; background: transparent; padding: 4px 6px; }
 QPushButton:hover { background: #111111; color: #ffffff; }
 QPushButton:disabled { color: #9ca3af; background: #eeeeee; }

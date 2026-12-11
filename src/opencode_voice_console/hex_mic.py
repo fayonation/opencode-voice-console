@@ -12,6 +12,8 @@ def capture_is_active(payload: dict[str, Any]) -> bool:
     """Interpret `hex status --json` without assuming one exact version."""
     capture = payload.get("capture") or {}
     meeting = payload.get("meeting") or {}
+    if capture.get("pending_jobs"):
+        return True
     if capture.get("recording"):
         return True
     if str(capture.get("state") or "").lower() in (
@@ -33,7 +35,7 @@ class HexMicWatcher(threading.Thread):
         events: "Queue[dict[str, Any]]",
         stop_event: threading.Event,
         *,
-        interval: float = 2.5,
+        interval: float = 0.8,
         hex_path: str | None = None,
     ) -> None:
         super().__init__(name="hex-mic-watcher", daemon=True)
@@ -41,6 +43,28 @@ class HexMicWatcher(threading.Thread):
         self.stop_event = stop_event
         self.interval = interval
         self.hex_path = hex_path or shutil.which("hex") or "/home/fay/.local/bin/hex"
+
+    @staticmethod
+    def streaming(pid: int | None) -> bool:
+        """True while any PipeWire client of Hex's holds a capture stream.
+
+        Hex's JSON only reports meetings while a *dictation* is in progress, so
+        the stream itself is the reliable signal that the mic is taken.
+        """
+        if not pid:
+            return False
+        try:
+            result = subprocess.run(["pactl", "--format=json", "list", "source-outputs"],
+                                    capture_output=True, text=True, timeout=2)
+            if result.returncode != 0:
+                return False
+            for stream in json.loads(result.stdout or "[]"):
+                props = stream.get("properties") or {}
+                if str(props.get("application.process.id")) == str(pid):
+                    return True
+        except Exception:
+            return False
+        return False
 
     def probe(self) -> bool:
         try:
@@ -56,6 +80,8 @@ class HexMicWatcher(threading.Thread):
             return False
         try:
             payload = json.loads(result.stdout)
+            if self.streaming(payload.get("pid")):
+                return True
         except (TypeError, ValueError):
             return False
         return capture_is_active(payload)
