@@ -174,11 +174,14 @@ class EngineChip(QFrame):
         self.dot = QLabel("○")
         self.text = QLabel(f"{engine.label} · {engine.model}")
         self.text.setToolTip(engine.detail)
-        self.reload = QPushButton("↻")
-        self.reload.setFixedSize(20, 20)
+        # Words, not icon glyphs: the desktop font here has no reliable glyphs
+        # for ↻ / ⏻, and a missing glyph reads as a broken control.
+        small = "QPushButton { padding: 1px 5px; font-size: 10px; }"
+        self.reload = QPushButton("Reload")
+        self.reload.setStyleSheet(small)
         self.reload.setToolTip(f"Reload {engine.label.lower()} ({engine.unit})")
-        self.stop = QPushButton("⏻")
-        self.stop.setFixedSize(20, 20)
+        self.stop = QPushButton("Stop")
+        self.stop.setStyleSheet(small)
         self.stop.setToolTip(f"Stop {engine.label.lower()} ({engine.unit})")
         for label in (self.dot, self.text):
             row.addWidget(label)
@@ -204,8 +207,8 @@ class EngineStrip(QFrame):
                 lambda _checked=False, e=engine: self._act(e, "stop"))
             self.chips[engine.key] = chip
             row.addWidget(chip)
-        more = QPushButton("⋯")
-        more.setFixedSize(22, 22)
+        more = QPushButton("All")
+        more.setStyleSheet("QPushButton { padding: 1px 6px; font-size: 10px; }")
         more.setToolTip("All engines, with load and reload")
         more.clicked.connect(lambda: self._on_open and self._on_open())
         row.addWidget(more)
