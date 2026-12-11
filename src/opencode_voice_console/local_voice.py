@@ -761,6 +761,7 @@ class LocalVoice:
                         verdict["complete"] = False
                         verdict["until"] = time.monotonic() + 4.0
                         held = verdict
+                        bound = None
                 elif verdict.get("done"):
                     verdicts.remove(verdict)
                     if verdict.get("complete"):
@@ -776,6 +777,9 @@ class LocalVoice:
                         held = verdict
             if held is not None and time.monotonic() >= held.get("until", 1e18):
                 if held.get("complete") is False:
+                    if not held.get("text"):
+                        bound, held = None, None
+                        continue
                     if held.get("prompt"):
                         self._say(held["prompt"])
                     else:
@@ -842,6 +846,15 @@ class LocalVoice:
                     audio_path = pending_audio.pop(0) if pending_audio else self._write_wav(
                         b"".join(rolling[-int(10 * SAMPLE_RATE / FRAME):]), 'unbound')
                     self._transcript(text, 'combined' if held is not None else 'heard', audio_path)
+                    filler = {"um", "uh", "er", "ah", "hmm", "erm", "mm", "eh"}
+                    if all(word.strip(".,!?") in filler for word in text.split()):
+                        # A noise, not a thought: wait for the real words and
+                        # never spend a model turn on it.
+                        held = {"text": "", "bound": bound,
+                                "speech_end": speech_end or time.monotonic(),
+                                "until": time.monotonic() + 6.0, "complete": False}
+                        self._emit("status", text="Hearing you…")
+                        continue
                     if held is not None:
                         # The speaker paused, then carried the same thought on.
                         text = (held["text"] + " " + text).strip()
@@ -870,6 +883,9 @@ class LocalVoice:
                                    "done": False, "complete": True, "prompt": "",
                                    "deadline": time.monotonic() + 1.5}
                         verdicts.append(verdict)
+                        # The verdict owns this utterance now; the next speech
+                        # starts its own turn instead of joining a stale one.
+                        bound = None
                         threading.Thread(target=self._judge,
                                          args=(verdict, text, bound["session"]),
                                          daemon=True).start()

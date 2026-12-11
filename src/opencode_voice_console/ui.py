@@ -202,6 +202,7 @@ class WaveMeter(QWidget):
         self.setMinimumHeight(42)
         self.setMaximumHeight(42)
         self.mode = "idle"
+        self.last_mic_at = 0.0
         self.levels = [0.0] * 64
         self.phase = 0.0
         self.timer = QTimer(self)
@@ -220,14 +221,20 @@ class WaveMeter(QWidget):
         amplitude = min(1.0, max(0.0, float(value) * 9.0))
         self.levels.append(amplitude)
         self.levels.pop(0)
-        if source == "mic" and self.mode not in ("speaking", "thinking"):
-            self.set_mode("listening")
+        if source == "mic":
+            # Your voice stays visible even while the model composes a reply:
+            # "thinking" must not look like "not listening".
+            self.last_mic_at = time.monotonic()
+            if self.mode not in ("speaking", "thinking"):
+                self.set_mode("listening")
         elif source == "out":
             self.set_mode("speaking")
 
     def _tick(self) -> None:
         self.phase += 0.25
-        if self.mode in ("thinking", "speaking", "idle"):
+        mic_recent = time.monotonic() - getattr(self, "last_mic_at", 0.0) < 0.4
+        if self.mode in ("thinking", "speaking", "idle") and not (
+                self.mode == "thinking" and mic_recent):
             # Synthetic motion so the wave still moves without fresh samples.
             floor = 0.12 if self.mode == "thinking" else 0.05
             self.levels.append(floor)
@@ -377,9 +384,14 @@ class MainWindow(QMainWindow):
         if self.config.voice_talker != "haru":
             # Plan B speaks through llama-server on :8082; the V1 badge read
             # the old voice service, which shows nothing here.
-            engine_stats = ({"Lfm3Audio": "http://127.0.0.1:8082",
-                             "QwenAudio": "http://127.0.0.1:8081"}
-                            .get(type(self._qwen_audio).__name__))
+            chat = os.environ.get("LOKI_CHAT_URL", "")
+            if chat and ":18081" not in chat:
+                # A private voice brain reports its own tokens/second.
+                engine_stats = chat
+            else:
+                engine_stats = ({"Lfm3Audio": "http://127.0.0.1:8082",
+                                 "QwenAudio": "http://127.0.0.1:8081"}
+                                .get(type(self._qwen_audio).__name__))
             self._stats_poller = VoiceStatsPoller(
                 self.stats_events,
                 self._stats_stop,

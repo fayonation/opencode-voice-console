@@ -35,6 +35,7 @@ STATUS_PHRASES = (
 REPEAT_PHRASES = (
     'repeat that', 'repeat what', 'say that again', 'say it again',
     'what did you say', 'come again', 'repeat the last',
+    "didn't catch that", 'did not catch that', "didn't hear that", 'did not hear that',
 )
 
 IDENTITY_QUESTION = re.compile(
