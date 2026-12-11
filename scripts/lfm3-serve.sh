@@ -14,4 +14,4 @@ exec "$SERVER" \
   -ngl 0 -t "${LFM3_THREADS:-10}" -tb "${LFM3_THREADS:-10}" \
   --host 127.0.0.1 --port "$PORT" --no-webui \
   --tts-lang en-gb --tts-voice female \
-  --ctx-size 4096
+  --ctx-size 4096 --metrics

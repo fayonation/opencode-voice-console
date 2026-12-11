@@ -243,10 +243,15 @@ class MainWindow(QMainWindow):
             )
         self._stats_poller = None
         if self.config.voice_talker != "haru":
+            # Plan B speaks through llama-server on :8082; the V1 badge read
+            # the old voice service, which shows nothing here.
+            engine_stats = ({"Lfm3Audio": "http://127.0.0.1:8082",
+                             "QwenAudio": "http://127.0.0.1:8081"}
+                            .get(type(self._qwen_audio).__name__))
             self._stats_poller = VoiceStatsPoller(
                 self.stats_events,
                 self._stats_stop,
-                llm_url=self.config.voice_llm_url,
+                llm_url=engine_stats or self.config.voice_llm_url,
                 unit=self.config.voice_model_unit,
             )
         self._haru_seed = HARU_SEED

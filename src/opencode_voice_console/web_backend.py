@@ -15,6 +15,14 @@ from .local_conversation import BusyError, InvalidConversationResponse
 from .pending_prompts import answer_for, spoken_prompt
 from .voices import DEFAULT_VOICE, voice_option
 
+STALE_QUEUE_S = 600
+FACTS_TTL_S = 1800
+FACTS_PROMPT = (
+    'For the voice assistant only: list the features currently implemented in this '
+    'project, one per line, at most 15 lines, newest first. No code, no file paths, '
+    'no commentary.'
+)
+
 
 STATUS_PHRASES = (
     'status', 'what is happening', "what's happening", 'what are you doing',
@@ -79,6 +87,12 @@ class WebBackend:
                 self.db.execute(f"ALTER TABLE turns ADD COLUMN {name} TEXT NOT NULL DEFAULT {default}")
         if 'voice' not in columns:
             self.db.execute("ALTER TABLE turns ADD COLUMN voice TEXT NOT NULL DEFAULT 'bm_fable'")
+        self.db.execute("""
+            CREATE TABLE IF NOT EXISTS facts (
+                session TEXT PRIMARY KEY, text TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT '',
+                pending_message TEXT NOT NULL DEFAULT '',
+                pending_at TEXT NOT NULL DEFAULT '')""")
         # No conversational inference survives a host restart. Never replay it:
         # a later user turn must explicitly decide what to do next.
         self.db.execute("UPDATE turns SET state='error', result='Conversation interrupted by host restart; not retried.' WHERE state='conversing'")
@@ -86,6 +100,7 @@ class WebBackend:
 
     def select(self, browser: str, session: str) -> str:
         self.client.get_session(session)
+        threading.Thread(target=self.refresh_facts, args=(session,), daemon=True).start()
         generation = uuid.uuid4().hex
         with self.lock, self.db:
             self.db.execute("INSERT OR REPLACE INTO bindings VALUES (?,?,?)", (browser, session, generation))
@@ -95,6 +110,70 @@ class WebBackend:
         row = self.db.execute("SELECT * FROM bindings WHERE client=?", (browser,)).fetchone()
         if row is None or row['session'] != session or row['generation'] != generation:
             raise ValueError("Selection changed; this unsubmitted turn was discarded.")
+
+    # -- what already exists, asked once and cached -------------------
+    def facts(self, session: str) -> str:
+        with self.lock:
+            row = self.db.execute("SELECT text, updated_at FROM facts WHERE session=?",
+                                  (session,)).fetchone()
+        if row is None:
+            return ''
+        try:
+            if time.time() - float(row['updated_at'] or 0) > FACTS_TTL_S:
+                return ''
+        except (TypeError, ValueError):
+            return ''
+        return str(row['text'] or '')
+
+    def refresh_facts(self, session: str) -> None:
+        """Ask the worker what exists, once, without creating a voice turn."""
+        with self.lock, self.db:
+            row = self.db.execute("SELECT * FROM facts WHERE session=?", (session,)).fetchone()
+            if row is not None and row['pending_message']:
+                return
+            try:
+                fresh = self.facts(session)
+            except Exception:
+                fresh = ''
+            if fresh:
+                return
+            message = 'msg_' + uuid.uuid4().hex
+            self.db.execute(
+                "INSERT INTO facts (session, text, updated_at, pending_message, pending_at) "
+                "VALUES (?, '', '', ?, ?) ON CONFLICT(session) DO UPDATE SET "
+                "pending_message=excluded.pending_message, pending_at=excluded.pending_at",
+                (session, message, f'{time.time():.3f}'))
+        try:
+            if self.client.get_session(session).busy:
+                with self.lock, self.db:
+                    self.db.execute("UPDATE facts SET pending_message='' WHERE session=?", (session,))
+                return
+            sent = self.client.prompt(session, FACTS_PROMPT, delivery='queue', message_id=message)
+            if sent.get('id') != message:
+                raise ValueError('facts request not confirmed')
+        except Exception:
+            with self.lock, self.db:
+                self.db.execute("UPDATE facts SET pending_message='' WHERE session=?", (session,))
+
+    def _settle_facts(self) -> None:
+        with self.lock:
+            rows = [dict(r) for r in self.db.execute(
+                "SELECT * FROM facts WHERE pending_message != ''")]
+        for row in rows:
+            try:
+                if self.client.get_session(row['session']).busy:
+                    continue
+                sent_at = float(row['pending_at'] or 0)
+                texts = [m for m in self.client.recent_text_messages(row['session'], limit=4)
+                         if m.role == 'assistant' and m.created / 1000 > sent_at]
+            except Exception:
+                continue
+            if not texts:
+                continue
+            with self.lock, self.db:
+                self.db.execute(
+                    "UPDATE facts SET text=?, updated_at=?, pending_message='' WHERE session=?",
+                    (texts[-1].text[:2000], f'{time.time():.3f}', row['session']))
 
     def _still_selected(self, browser: str, session: str) -> bool:
         """Late work may land after the person left and returned.
@@ -274,6 +353,10 @@ class WebBackend:
             if self.conversation is None:
                 raise RuntimeError('Local conversation adapter is disabled.')
             context = [{'role': m.role, 'text': m.text[:1200]} for m in self.client.recent_text_messages(session, limit=20)]
+            known = self.facts(session)
+            if known:
+                context.append({'role': 'assistant',
+                                'text': 'Already implemented, do not propose these again: ' + known})
             history = self.history(session)
             prior = next((i for i, row in enumerate(history) if row['id'] == turn_id), len(history))
             args = (text, info.title, history[:prior], context)
@@ -394,6 +477,7 @@ class WebBackend:
                 pass
 
     def reconcile(self) -> None:
+        self._settle_facts()
         with self.lock:
             rows = [dict(r) for r in self.db.execute("SELECT * FROM turns WHERE route='action' AND state IN ('accepted','queued','running','submitting','uncertain','awaiting_user')")]
         for row in rows:
@@ -402,7 +486,17 @@ class WebBackend:
                 if outcome['state'] == 'queued':
                     inbox = self.client._json('GET', f"/api/session/{row['session']}/inbox").get('data') or []
                     if not any(item.get('id') == row['message'] for item in inbox):
-                        # Absence is not a negative receipt (may be in transit).
+                        # Absence is not a negative receipt at first (a prompt
+                        # may still be in transit), but a request the worker
+                        # never holds must not look pending for days.
+                        try:
+                            age = time.time() - float(row.get('created_at') or 0)
+                        except (TypeError, ValueError):
+                            age = 0.0
+                        if age > STALE_QUEUE_S and not self.client.get_session(row['session']).busy:
+                            self.update(row['id'], 'ambiguous',
+                                        'The worker no longer has this request queued, so I cannot '
+                                        'confirm whether it ran. Nothing is pending now.')
                         continue
                 if self.client.pending_prompts(row['session']) and outcome['state'] in {'running', 'queued'}:
                     outcome['state'] = 'awaiting_user'

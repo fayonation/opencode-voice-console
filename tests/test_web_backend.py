@@ -1,3 +1,4 @@
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -334,3 +335,62 @@ def test_leaving_the_session_drops_late_work_without_an_error(tmp_path, monkeypa
     assert row['state'] == 'cancelled'
     assert row['result'] == 'Session left before this was sent.'
     assert backend.client.calls == []
+
+
+def test_stale_queued_request_stops_looking_pending(tmp_path, monkeypatch):
+    _deferred(monkeypatch)
+
+    class IdleClient(Client):
+        def get_session(self, sid):
+            return SimpleNamespace(id=sid, title='Pong', busy=False)
+
+        def request_result(self, sid, message):
+            return {'state': 'queued'}
+
+        def _json(self, method, path, **kwargs):
+            return {'data': []}  # never queued any more
+
+    backend = WebBackend(IdleClient(), tmp_path / 'state.sqlite')
+    gen = backend.select('desktop', 'A')
+    backend.submit('desktop', 'A', gen, 'old', 'Add a fireball power-up to the ball please.', 'action')
+    backend.db.execute("UPDATE turns SET created_at='0' WHERE id='old'")
+    backend.db.commit()
+    backend.reconcile()
+    row = next(r for r in backend.history('A') if r['id'] == 'old')
+    assert row['state'] == 'ambiguous'
+    assert 'cannot confirm' in row['result']
+
+
+def test_worker_facts_are_cached_and_used_as_context(tmp_path, monkeypatch):
+    _deferred(monkeypatch)
+    facts = []
+
+    class FactClient(Client):
+        def get_session(self, sid):
+            return SimpleNamespace(id=sid, title='Pong', busy=False, provider='bifrost-local')
+
+        def prompt(self, sid, text, **kw):
+            facts.append(('asked', text[:30]))
+            return {'id': kw['message_id']}
+
+        def recent_text_messages(self, sid, limit):
+            from types import SimpleNamespace as NS
+            return [NS(role='assistant', created=(time.time() + 1) * 1000,
+                       text='Grow orb\nSmall ball\nFireball')]
+
+    seen = {}
+    def respond(text, title, history, context, *, voice='bm_fable'):
+        seen['context'] = context
+        return {'route': 'chat', 'speech': 'ok', 'request': ''}
+
+    backend = WebBackend(FactClient(), tmp_path / 'state.sqlite',
+                         conversation=SimpleNamespace(respond=respond))
+    backend.refresh_facts('A')
+    assert facts, 'the worker must be asked once'
+    backend._settle_facts()
+    assert 'Fireball' in backend.facts('A')
+    gen = backend.select('desktop', 'A')
+    backend.submit('desktop', 'A', gen, 'q', 'Any more ideas for our game?', 'chat')
+    backend._converse('desktop', 'A', gen, 'q', 'Any more ideas for our game?')
+    blob = ' '.join(item['text'] for item in seen['context'])
+    assert 'Already implemented' in blob and 'Fireball' in blob

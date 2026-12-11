@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
 import subprocess
 import threading
 import urllib.error
@@ -18,7 +19,12 @@ import wave
 
 from .voices import ACK_TEXT, DEFAULT_SPEED, LFM3_DEFAULT_VOICE, LUNA_VOICE
 
-BASE = "http://localhost:8791"
+def _base() -> str:
+    """The backend this branch talks to; V1 keeps :8791."""
+    return os.environ.get("LOKI_BACKEND_URL", "http://localhost:8791").rstrip("/")
+
+
+BASE = _base()
 
 
 class BackendError(RuntimeError):
@@ -26,10 +32,12 @@ class BackendError(RuntimeError):
 
 
 def _post(path: str, payload: dict) -> dict:
+    base = _base()
     data = json.dumps(payload).encode()
     request = urllib.request.Request(
-        BASE + path, data=data,
-        headers={"Content-Type": "application/json", "Origin": BASE, "Host": "localhost:8791"},
+        base + path, data=data,
+        headers={"Content-Type": "application/json", "Origin": base,
+                 "Host": base.split("//", 1)[1]},
         method="POST",
     )
     try:
@@ -46,9 +54,10 @@ def _post(path: str, payload: dict) -> dict:
 
 
 def _get(path: str) -> dict:
+    base = _base()
     request = urllib.request.Request(
-        BASE + path,
-        headers={"Origin": BASE, "Host": "localhost:8791"},
+        base + path,
+        headers={"Origin": base, "Host": base.split("//", 1)[1]},
     )
     try:
         with urllib.request.urlopen(request, timeout=30) as response:

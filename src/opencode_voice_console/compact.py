@@ -67,7 +67,9 @@ class ParticleSphere(QWidget):
         self.clock = QElapsedTimer()
         self.clock.start()
         self.timer = QTimer(self)
-        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
+        # Coarse timers let Qt coalesce repaints when the CPU is busy; the
+        # animation is time-based, so skipped frames do not slow the motion.
+        self.timer.setTimerType(Qt.TimerType.CoarseTimer)
         self.timer.timeout.connect(self.tick)
 
     # -- compatibility / control API -------------------------------
@@ -93,11 +95,11 @@ class ParticleSphere(QWidget):
             self.timer.stop()
             return
         interval = {
-            "ready": 80,
-            "connecting": 66,
-            "listening": 33,
-            "speaking": 20,
-            "thinking": 20,
+            "ready": 120,
+            "connecting": 80,
+            "listening": 50,
+            "speaking": 40,
+            "thinking": 40,
             "muted": 0,
             "error": 0,
         }.get(self.state, 80)
