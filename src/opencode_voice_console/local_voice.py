@@ -672,6 +672,8 @@ class LocalVoice:
                         saw_speech = False
                         continue
                     bound["speech_end"] = speech_end or time.monotonic()
+                    # Streaming turns need the same latency trail as the old loop.
+                    self._trace_submission((bound["turn_id"], bound["speech_end"]))
                     if not self._capturing():
                         bound = None
                         saw_speech = False
