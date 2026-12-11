@@ -7,10 +7,16 @@ the same requests the browser client makes; nothing about it is web-specific.
 from __future__ import annotations
 
 import base64
+import io
 import json
+import subprocess
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+import wave
+
+from .voices import ACK_TEXT, DEFAULT_SPEED, LFM3_DEFAULT_VOICE, LAURA_VOICE
 
 BASE = "http://localhost:8791"
 
@@ -83,6 +89,171 @@ class HttpAudio:
             _post("/api/audio/cancel", {})
         except BackendError:
             pass
+
+
+class QwenAudio(HttpAudio):
+    """Plan C: keep V1 recognition and use the local speech.cpp synthesizer."""
+
+    def __init__(self) -> None:
+        self._acks: dict[tuple[float, str, str], bytes] = {}
+
+    def speech(self, text: str, speed: float, voice: str) -> bytes:
+        request = urllib.request.Request(
+            "http://127.0.0.1:8081/v1/audio/speech",
+            data=json.dumps({
+                "model": "Qwen3-TTS-12Hz-0.6B-CustomVoice",
+                "input": text,
+                "voice": "serena" if voice == LAURA_VOICE else "ryan",
+                "language": "en",
+                "response_format": "pcm",
+            }).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                pcm = response.read()
+        except OSError as exc:
+            raise BackendError(f"Qwen speech unavailable: {exc}") from exc
+        if speed != DEFAULT_SPEED and pcm:
+            # Qwen has no native speed setting; preserve the app's rate
+            # control without changing the voice's pitch.
+            pcm = subprocess.run(
+                ["ffmpeg", "-v", "error", "-f", "s16le", "-ar", "24000", "-ac", "1",
+                 "-i", "pipe:0", "-af", f"atempo={speed}", "-f", "s16le", "pipe:1"],
+                input=pcm, capture_output=True, check=True, timeout=10,
+            ).stdout
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as wav:
+            wav.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+            wav.writeframes(pcm)
+        return buffer.getvalue()
+
+    def ack(self, speed: float, voice: str, *, kind: str = "action") -> bytes:
+        key = (speed, voice, kind)
+        if key not in self._acks:
+            self._acks[key] = self.speech(ACK_TEXT[kind], speed, voice)
+        return self._acks[key]
+
+    def cancel(self) -> None:
+        # LocalVoice stops playback by epoch. Don't cancel V1's Kokoro audio.
+        pass
+
+
+class Lfm3Audio(HttpAudio):
+    """Plan B: LFM3-Audio on llama.cpp, with its British English voices.
+
+    V1 recognition and OpenCode routing stay; only spoken output changes.
+    The server is warmed by scripts/lfm3-serve.sh so the first sentence is not
+    paying the model's load time.
+    """
+
+    URL = "http://127.0.0.1:8082/v1/audio/speech"
+    RATE = 24000
+
+    def __init__(self, voice: str = LFM3_DEFAULT_VOICE) -> None:
+        self.voice = voice
+        self._acks: dict[tuple[float, str, str], bytes] = {}
+
+    def _payload(self, text: str, *, stream: bool = False) -> bytes:
+        language, _, gender = self.voice.partition(":")
+        return json.dumps({
+            "input": text,
+            "voice": gender or "female",
+            "lang": language or "en-gb",
+            "response_format": "pcm",
+            "stream": stream,
+        }).encode()
+
+    def _open(self, text: str, stream: bool):
+        request = urllib.request.Request(
+            self.URL,
+            data=self._payload(text, stream=stream),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            return urllib.request.urlopen(request, timeout=120)
+        except OSError as exc:
+            raise BackendError(f"LFM3 speech unavailable: {exc}") from exc
+
+    def speech_chunks(self, text: str, speed: float = DEFAULT_SPEED):
+        """Yield 24 kHz PCM as the engine produces it (first frame ~0.7 s).
+
+        The rate control stays usable: at any speed but 1× the stream passes
+        through ffmpeg's atempo, which also preserves the voice's pitch.
+        """
+        response = self._open(text, stream=True)
+        block = self.RATE // 2 * 2  # 0.5 s of audio
+        if speed == DEFAULT_SPEED:
+            with response:
+                while True:
+                    chunk = response.read(block)
+                    if not chunk:
+                        return
+                    yield chunk
+            return
+        process = subprocess.Popen(
+            ["ffmpeg", "-v", "error", "-f", "s16le", "-ar", str(self.RATE), "-ac", "1",
+             "-i", "pipe:0", "-af", f"atempo={speed}", "-f", "s16le", "pipe:1"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+
+        def feed() -> None:
+            try:
+                with response:
+                    while True:
+                        chunk = response.read(block)
+                        if not chunk:
+                            break
+                        process.stdin.write(chunk)
+            except Exception:
+                pass
+            finally:
+                try:
+                    process.stdin.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=feed, daemon=True).start()
+        try:
+            while True:
+                chunk = process.stdout.read(block)
+                if not chunk:
+                    return
+                yield chunk
+        finally:
+            try:
+                process.terminate()
+            except OSError:
+                pass
+
+    def speech(self, text: str, speed: float, voice: str) -> bytes:
+        with self._open(text, stream=False) as response:
+            pcm = response.read()
+        rate = 24000
+        if speed != DEFAULT_SPEED and pcm:
+            pcm = subprocess.run(
+                ["ffmpeg", "-v", "error", "-f", "s16le", "-ar", str(rate), "-ac", "1",
+                 "-i", "pipe:0", "-af", f"atempo={speed}", "-f", "s16le", "pipe:1"],
+                input=pcm, capture_output=True, check=True, timeout=30,
+            ).stdout
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as wav:
+            wav.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+            wav.writeframes(pcm)
+        return buffer.getvalue()
+
+    def ack(self, speed: float, voice: str, *, kind: str = "action") -> bytes:
+        key = (speed, voice, kind)
+        if key not in self._acks:
+            self._acks[key] = self.speech(ACK_TEXT[kind], speed, voice)
+        return self._acks[key]
+
+    def cancel(self) -> None:
+        # Playback stops by epoch; V1's Kokoro audio is not cancelled here.
+        pass
 
 
 class HttpBackend:

@@ -273,3 +273,64 @@ def test_identity_uses_the_selected_voice_even_when_the_model_times_out(tmp_path
         turn = backend.submit('desktop', 'A', gen, turn_id, text, 'chat')
         assert turn['state'] == 'done'
         assert turn['result'] == "I couldn't get an answer from the local model in time."
+
+
+def _deferred(monkeypatch):
+    class DeferredThread:
+        calls = []
+
+        def __init__(self, target, args, **kwargs):
+            DeferredThread.calls.append((target, args))
+
+        def start(self):
+            pass  # Classification is deliberately late, as when the model queues.
+
+    monkeypatch.setattr('opencode_voice_console.web_backend.threading.Thread', DeferredThread)
+
+
+def test_slow_classification_survives_a_reselection_of_the_same_session(tmp_path, monkeypatch):
+    _deferred(monkeypatch)
+
+    class SlowClient(Client):
+        def get_session(self, sid):
+            return SimpleNamespace(id=sid, title='Pong', provider='bifrost-local', busy=False)
+
+        def recent_text_messages(self, sid, limit):
+            return []
+
+    conversation = SimpleNamespace(respond=lambda *a, **k: {
+        'route': 'action', 'speech': '', 'request': ''})
+    backend = WebBackend(SlowClient(), tmp_path / 'state.sqlite', conversation=conversation)
+    first = backend.select('desktop', 'A')
+    backend.submit('desktop', 'A', first, 'slow', 'Add a fireball power-up to the ball please.', 'chat')
+    backend.select('desktop', 'A')  # refresh mints a new generation for the same session
+    backend._converse('desktop', 'A', first, 'slow',
+                      'Add a fireball power-up to the ball please.')
+    row = backend.history('A')[-1]
+    assert row['state'] == 'accepted', row
+    assert backend.client.calls, 'the worker must still receive the request'
+
+
+def test_leaving_the_session_drops_late_work_without_an_error(tmp_path, monkeypatch):
+    _deferred(monkeypatch)
+
+    class SlowClient(Client):
+        def get_session(self, sid):
+            return SimpleNamespace(id=sid, title='Pong', provider='bifrost-local', busy=False)
+
+        def recent_text_messages(self, sid, limit):
+            return []
+
+    conversation = SimpleNamespace(respond=lambda *a, **k: {
+        'route': 'action', 'speech': '', 'request': ''})
+    backend = WebBackend(SlowClient(), tmp_path / 'state.sqlite', conversation=conversation)
+    generation = backend.select('desktop', 'A')
+    backend.submit('desktop', 'A', generation, 'gone',
+                   'Add a fireball power-up to the ball please.', 'chat')
+    backend.select('desktop', 'B')
+    backend._converse('desktop', 'A', generation, 'gone',
+                      'Add a fireball power-up to the ball please.')
+    row = next(r for r in backend.history('A') if r['id'] == 'gone')
+    assert row['state'] == 'cancelled'
+    assert row['result'] == 'Session left before this was sent.'
+    assert backend.client.calls == []

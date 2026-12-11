@@ -96,6 +96,17 @@ class WebBackend:
         if row is None or row['session'] != session or row['generation'] != generation:
             raise ValueError("Selection changed; this unsubmitted turn was discarded.")
 
+    def _still_selected(self, browser: str, session: str) -> bool:
+        """Late work may land after the person left and returned.
+
+        A re-selection mints a new generation for the same session, and
+        classification can take a minute while the shared model is busy. A turn
+        whose session is still selected must not be discarded only because the
+        window rebound it; only leaving the session drops it.
+        """
+        row = self.db.execute("SELECT * FROM bindings WHERE client=?", (browser,)).fetchone()
+        return row is not None and row['session'] == session
+
     def history(self, session: str) -> list[dict]:
         with self.lock:
             return [dict(row) for row in self.db.execute("SELECT * FROM turns WHERE session=? ORDER BY rowid DESC LIMIT 200", (session,))][::-1]
@@ -289,7 +300,11 @@ class WebBackend:
                 self.update(turn_id, 'done', str(result.get('speech') or 'Could you clarify that?'))
                 return
             with self.lock:
-                self._bound(browser, session, generation)
+                if not self._still_selected(browser, session):
+                    # They moved to another session before this was classified.
+                    # Keep the record, but do not speak an error for work they left.
+                    self.update(turn_id, 'cancelled', 'Session left before this was sent.')
+                    return
                 self._local_worker(session)
                 if self.client.pending_prompts(session):
                     raise ValueError('A pending question needs your attention before new work.')
@@ -317,7 +332,10 @@ class WebBackend:
                 minutes = max(0.0, (time.time() - float(current.get('created_at') or 0)) / 60)
             except (TypeError, ValueError):
                 minutes = 0.0
-            parts.append(f'The worker is still busy with "{current["text"][:80]}" '
+            # Spoken status: a short heading, not the whole dictated instruction.
+            words = current["text"].split()
+            heading = ' '.join(words[:12]) + ('…' if len(words) > 12 else '')
+            parts.append(f'The worker is still busy with "{heading}" '
                          f'({current["state"]}, {minutes:.0f} min).')
         elif info.busy:
             parts.append(f'The worker is active in {info.title}.')

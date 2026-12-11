@@ -497,3 +497,60 @@ def test_check_in_is_skipped_when_reply_is_already_available(monkeypatch):
     v._watch('A', 'turn', receipt_epoch=v._epoch)
     assert spoken == ['Here is the answer.']
     assert v._play.empty()
+
+
+def test_streaming_engine_audio_plays_chunk_by_chunk(monkeypatch):
+    import threading
+
+    class StreamingAudio(Audio):
+        def speech_chunks(self, text, speed=1.0):
+            assert speed in (1.0, 1.15)
+            yield b'\x10\x00' * 2400
+            yield b'\x10\x00' * 2400
+
+        def speech(self, *args):
+            raise AssertionError('streaming path must not request a whole WAV')
+
+    class Play:
+        def __init__(self):
+            self.jobs = queue.Queue()
+
+        def put(self, job):
+            self.jobs.put(job)
+
+        def get(self, timeout=None):
+            return self.jobs.get(timeout=timeout)
+
+        def get_nowait(self):
+            return self.jobs.get_nowait()
+
+        def join(self):
+            pass
+
+        def task_done(self):
+            pass
+
+    audio, backend = StreamingAudio(), Backend()
+    v, _, _ = voice(audio, backend)
+    v._play = Play()
+    said = threading.Thread(target=v._say, args=('First phrase. Second phrase.',), daemon=True)
+    said.start()
+    job = v._play.get(timeout=2)
+    assert job[0] == 'stream'
+    item = job[1].get(timeout=2)
+    assert isinstance(item, tuple), 'PCM must reach the player already decoded'
+    assert len(item[0]) == 4800
+    v.hush()
+    said.join(2)
+    assert not said.is_alive()
+
+
+def test_engine_voice_sets_accent_and_gender(tmp_path):
+    from opencode_voice_console.backend_link import Lfm3Audio
+
+    audio = Lfm3Audio('en-gb:male')
+    payload = __import__('json').loads(audio._payload('hello'))
+    assert payload['voice'] == 'male' and payload['lang'] == 'en-gb'
+    audio.voice = 'en-us:female'
+    payload = __import__('json').loads(audio._payload('hello'))
+    assert payload['voice'] == 'female' and payload['lang'] == 'en-us'

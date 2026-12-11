@@ -12,23 +12,18 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 from .opencode import OpenCodeClient, load_password
+from .voices import ACK_TEXT
 from .web_backend import WebBackend
 
 STATIC = Path(__file__).with_name('web_static')
 
 
 _ACKS: dict = {}
-_ACK_TEXT = {
-    'action': 'On it.',
-    'receipt': 'Check in.',
-    'repeat': "I didn't catch that. Please try again.",
-    'continue': 'I only caught part of that. Please continue.',
-}
 
 
 def ack_wav(audio, voice: str, speed: float, kind: str = 'action') -> bytes:
     """Pre-synthesized acknowledgement so dispatch is audible immediately."""
-    text = _ACK_TEXT[kind]
+    text = ACK_TEXT[kind]
     key = (voice, round(speed, 2), kind)
     cached = _ACKS.get(key)
     if cached is None:

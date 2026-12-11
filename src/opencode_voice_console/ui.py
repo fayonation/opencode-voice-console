@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import queue
 import shutil
 import socket
@@ -88,7 +89,10 @@ from .voices import (
     SPEED_OPTIONS,
     VOICE_BY_ID,
     VOICE_OPTIONS,
+    LFM3_DEFAULT_VOICE,
+    LFM3_VOICES,
     speed_label,
+    lfm3_persona,
     voice_option,
 )
 from .voice_stats import (
@@ -156,10 +160,17 @@ class MainWindow(QMainWindow):
         self._local_generation = ""
         self._local_browser = "desktop"
         self._local_backend = None
+        self._qwen_audio = None
         if config.voice_talker == "local":
-            from .backend_link import HttpBackend
+            from .backend_link import HttpBackend, Lfm3Audio, QwenAudio
 
             self._local_backend = HttpBackend()
+            if os.environ.get("LOKI_LFM3_TTS") == "1":
+                self._local_browser = "desktop-plan-b"
+                self._qwen_audio = Lfm3Audio()
+            elif os.environ.get("LOKI_QWEN_TTS") == "1":
+                self._local_browser = "desktop-plan-c"
+                self._qwen_audio = QwenAudio()
         # One Loki conversation per selected session, created lazily and
         # restored from persistent storage on selection.
         self.voice_histories: dict[str, list[dict[str, str]]] = {}
@@ -179,6 +190,11 @@ class MainWindow(QMainWindow):
         self.voice_name = (
             configured_voice if configured_voice in VOICE_BY_ID else DEFAULT_VOICE
         )
+        if self._engine_voices():
+            self._qwen_audio.voice = str(
+                self.settings.value("lfm3_voice", LFM3_DEFAULT_VOICE) or LFM3_DEFAULT_VOICE
+            )
+            self.voice_name = lfm3_persona(self._qwen_audio.voice)
         self.voice_lang = voice_option(self.voice_name).lang
         try:
             saved_speed = float(self.settings.value("voice_speed", DEFAULT_SPEED))
@@ -426,17 +442,23 @@ class MainWindow(QMainWindow):
             "Kokoro voice. Changing it restarts the voice service when Loki is awake."
         )
         self.voice_combo.setMinimumWidth(158)
-        for option in VOICE_OPTIONS:
-            self.voice_combo.addItem(option.label, option.id)
+        if self._engine_voices():
+            for voice_id, label in LFM3_VOICES:
+                self.voice_combo.addItem(label, voice_id)
+            self.voice_combo.setToolTip("Engine voice. Changes the accent now; no restart.")
+        else:
+            for option in VOICE_OPTIONS:
+                self.voice_combo.addItem(option.label, option.id)
         self.voice_combo.currentIndexChanged.connect(self._on_voice_combo)
         self.speed_combo = QComboBox()
-        self.speed_combo.setToolTip("Kokoro speaking speed")
+        synth = self._synth_name()
+        self.speed_combo.setToolTip(f"{synth} speaking speed")
         self.speed_combo.setMinimumWidth(72)
         for speed in SPEED_OPTIONS:
             self.speed_combo.addItem(speed_label(speed), speed)
         self.speed_combo.currentIndexChanged.connect(self._on_speed_combo)
         self.preview_btn = QPushButton("Preview")
-        self.preview_btn.setToolTip("Hear the selected Kokoro voice and speed")
+        self.preview_btn.setToolTip(f"Hear the selected {synth} voice and speed")
         self.preview_btn.clicked.connect(lambda: self._preview_voice(self.voice_name))
         self.compact_btn = QPushButton("Compact")
         self.compact_btn.clicked.connect(lambda: self.set_compact(True))
@@ -1503,8 +1525,15 @@ class MainWindow(QMainWindow):
 
     # -- voice selection -------------------------------------------
 
+    def _synth_name(self) -> str:
+        name = type(self._qwen_audio).__name__ if self._qwen_audio is not None else "Kokoro"
+        return {"Lfm3Audio": "LFM3-Audio", "QwenAudio": "Qwen3-TTS"}.get(name, name)
+
     def _sync_voice_widgets(self) -> None:
-        index = self.voice_combo.findData(self.voice_name)
+        if self._engine_voices():
+            index = self.voice_combo.findData(self._qwen_audio.voice)
+        else:
+            index = self.voice_combo.findData(self.voice_name)
         if index >= 0 and self.voice_combo.currentIndex() != index:
             self.voice_combo.blockSignals(True)
             self.voice_combo.setCurrentIndex(index)
@@ -1512,10 +1541,13 @@ class MainWindow(QMainWindow):
         option = voice_option(self.voice_name)
         if self.config.voice_talker == "local":
             self.compact_title.setText(option.label)
-            self.setWindowTitle(option.label if self._compact else f"{option.label} — OpenCode Voice Console")
+            suffix = f" (Plan B · {self._synth_name()})" if self._qwen_audio is not None else ""
+            self.setWindowTitle(option.label if self._compact else f"{option.label} — OpenCode Voice Console{suffix}")
             self.composer.setPlaceholderText(f"Talk to {option.label} or type here…")
             self.hush_btn.setToolTip(f"Silence {option.label} now without cancelling work")
-            self.voice_combo.setToolTip(f"{option.label}. Switches the voice and personality.")
+            label = dict(LFM3_VOICES).get(self._qwen_audio.voice, option.label) if self._engine_voices() else option.label
+            self.voice_combo.setToolTip(f"{label}. Engine voice; changes accent now, no restart." if self._engine_voices()
+                                        else f"{option.label}. Switches the voice and personality.")
         else:
             language = "Replies in French." if option.lang == "f" else "British English voice."
             self.voice_combo.setToolTip(
@@ -1529,11 +1561,36 @@ class MainWindow(QMainWindow):
             self.speed_combo.setCurrentIndex(speed_index)
             self.speed_combo.blockSignals(False)
 
+    def _engine_voices(self) -> bool:
+        """Plan B exposes the engine's own accents instead of Kokoro's voices."""
+        return type(self._qwen_audio).__name__ == "Lfm3Audio"
+
+    def _set_engine_voice(self, voice_id: str) -> None:
+        self._qwen_audio.voice = voice_id
+        self.voice_name = lfm3_persona(voice_id)
+        self.voice_lang = voice_option(self.voice_name).lang
+        self.settings.setValue("lfm3_voice", voice_id)
+        self.settings.setValue("voice_name", self.voice_name)
+        self.compact_title.setText(voice_option(self.voice_name).label)
+        self.setWindowTitle(f"{voice_option(self.voice_name).label} — OpenCode Voice Console"
+                            f" (Plan B · {self._synth_name()})")
+        if isinstance(self.voice, LocalVoice):
+            self.voice.set_voice(self.voice_name)
+            self.voice.hush()
+        label = dict(LFM3_VOICES).get(voice_id, voice_id)
+        self._status(f"Voice set to {label}.")
+
     def _on_voice_combo(self, index: int) -> None:
         if index < 0:
             return
         voice_id = str(self.voice_combo.itemData(index) or "")
-        if voice_id and voice_id != self.voice_name:
+        if not voice_id:
+            return
+        if self._engine_voices():
+            if voice_id != self._qwen_audio.voice:
+                self._set_engine_voice(voice_id)
+            return
+        if voice_id != self.voice_name:
             self._select_voice(voice_id)
 
     def _on_speed_combo(self, index: int) -> None:
@@ -1558,6 +1615,11 @@ class MainWindow(QMainWindow):
         self.voice_speed = speed
         self.settings.setValue("voice_speed", speed)
         self._sync_voice_widgets()
+        if self._qwen_audio is not None:
+            if isinstance(self.voice, LocalVoice):
+                self.voice.speed = speed
+                self.voice.hush()
+            return
         if was_running:
             self.stop_voice()
             self._voice_restart_after_switch = True
@@ -1664,7 +1726,8 @@ class MainWindow(QMainWindow):
         self._preview_process = None
 
     def _preview_local(self, voice_id: str) -> None:
-        if self._local_audio is None:
+        audio = self._local_audio or self._qwen_audio
+        if audio is None:
             if not self._ensure_voice_ready():
                 self._status("Preparing the local voice; choose Preview again in a moment.")
                 return
@@ -1679,7 +1742,7 @@ class MainWindow(QMainWindow):
 
         def work() -> None:
             try:
-                wav = self._local_audio.speech(text, self.voice_speed, voice_id)
+                wav = audio.speech(text, self.voice_speed, voice_id)
             except Exception as exc:
                 self.ui_events.put({"type": "local_error", "text": f"Preview failed: {exc}"})
                 return
@@ -1795,7 +1858,16 @@ class MainWindow(QMainWindow):
         voice_menu = menu.addMenu("Voice")
         group = QActionGroup(voice_menu)
         group.setExclusive(True)
-        for option in VOICE_OPTIONS:
+        if self._engine_voices():
+            for voice_id, label in LFM3_VOICES:
+                action = voice_menu.addAction(label)
+                action.setCheckable(True)
+                action.setChecked(voice_id == self._qwen_audio.voice)
+                action.triggered.connect(
+                    lambda _checked=False, chosen=voice_id: self._set_engine_voice(chosen)
+                )
+                group.addAction(action)
+        for option in () if self._engine_voices() else VOICE_OPTIONS:
             action = voice_menu.addAction(option.label)
             action.setCheckable(True)
             action.setChecked(option.id == self.voice_name)
@@ -2467,6 +2539,8 @@ class MainWindow(QMainWindow):
             from .backend_link import HttpAudio, healthy
 
             if not healthy():
+                if self._qwen_audio is not None:
+                    raise RuntimeError("The V1 backend at :8791 is unavailable.")
                 script = Path(__file__).resolve().parents[2] / "scripts" / "loki-web.sh"
                 log = Path.home() / ".local/state/opencode-voice-console/web-host.log"
                 log.parent.mkdir(parents=True, exist_ok=True)
@@ -2482,7 +2556,7 @@ class MainWindow(QMainWindow):
                     raise RuntimeError(
                         "Loki's local backend did not start; see web-host.log."
                     )
-            audio = HttpAudio()
+            audio = self._qwen_audio or HttpAudio()
         except Exception as exc:
             self._model_loading = False
             self._local_loading = False

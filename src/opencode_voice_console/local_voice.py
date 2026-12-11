@@ -310,6 +310,20 @@ class LocalVoice:
             for sentence in sentences:
                 if epoch != self._epoch or self._stop.is_set():
                     break
+                streamer = getattr(self.audio, "speech_chunks", None)
+                if streamer is not None:
+                    # Play each phrase as the engine produces it. A whole
+                    # sentence on this CPU costs seconds; the first 0.5 s of
+                    # audio arrives in well under one.
+                    try:
+                        for pcm in streamer(sentence, self.speed):
+                            if epoch != self._epoch or self._stop.is_set():
+                                break
+                            chunks.put((pcm,))
+                    except Exception as exc:
+                        self._emit("status", text=f"Speech unavailable: {exc}")
+                        break
+                    continue
                 try:
                     key = (sentence, voice, self.speed)
                     wav = self._speech_cache.get(key)
@@ -378,14 +392,18 @@ class LocalVoice:
                 with sd.RawOutputStream(samplerate=self._out_rate, channels=1,
                                         dtype="int16") as out:
                     while True:
-                        wav = chunks.get()
-                        if wav is None:
+                        item = chunks.get()
+                        if item is None:
                             break
                         if epoch != self._epoch or self._stop.is_set():
                             break
-                        with wave.open(io.BytesIO(wav), "rb") as handle:
-                            raw = handle.readframes(handle.getnframes())
-                            rate = handle.getframerate()
+                        if isinstance(item, tuple):
+                            # Already-decoded PCM from a streaming engine.
+                            raw, rate = item[0], 24000
+                        else:
+                            with wave.open(io.BytesIO(item), "rb") as handle:
+                                raw = handle.readframes(handle.getnframes())
+                                rate = handle.getframerate()
                         if kind in ('receipt', 'continue', 'repeat'):
                             raw = bytes(int(rate * .15) * 2) + raw
                         if rate != self._out_rate:
