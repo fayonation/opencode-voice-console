@@ -88,6 +88,12 @@ def make_handler(backend, audio=None):
                     return self.send({'voices': audio.voices() if audio else []})
                 if url.path == '/api/hex':
                     return self.send(dict(hex_state))
+                if url.path == '/api/thinker':
+                    from .local_conversation import LocalConversation
+                    try:
+                        return self.send({'ok': True, 'model': LocalConversation.model_id(force=True)})
+                    except Exception as exc:
+                        return self.send({'ok': False, 'error': str(exc)[:300]}, 503)
                 if url.path == '/api/health':
                     return self.send({'audio': audio is not None, 'microphone': 'browser opt-in only'})
                 if url.path == '/api/sessions':

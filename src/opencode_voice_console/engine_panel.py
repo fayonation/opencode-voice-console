@@ -27,7 +27,7 @@ class Engine:
     key: str
     label: str
     model: str
-    unit: str
+    unit: str      # empty for something the app can only check, not control
     health: str
     detail: str
 
@@ -39,6 +39,8 @@ ENGINES: tuple[Engine, ...] = (
            "http://127.0.0.1:8083/health", "Nemotron streaming ASR + Silero VAD"),
     Engine("backend", "Backend", "branch", "loki-plan-b-web.service",
            "http://127.0.0.1:8792/api/health", "Turns, routing, session binding"),
+    Engine("thinker", "Thinker", "Qwen4 resident", "",
+           "http://127.0.0.1:8792/api/thinker", "The local model that answers questions"),
 )
 
 
@@ -111,7 +113,12 @@ class EnginePanel(QDialog):
         start = QPushButton("Load")
         reload = QPushButton("Reload")
         stop = QPushButton("Stop")
-        for button, action in ((start, "start"), (reload, "restart"), (stop, "stop")):
+        if not engine.unit:
+            start.setText("Check")
+            reload.hide()
+            stop.hide()
+        for button, action in ((start, "check" if not engine.unit else "start"),
+                               (reload, "restart"), (stop, "stop")):
             button.setMaximumWidth(78)
             button.clicked.connect(
                 lambda _checked=False, e=engine, a=action: self._act(e, a))
@@ -125,6 +132,10 @@ class EnginePanel(QDialog):
 
     def _act(self, engine: Engine, action: str) -> None:
         _, state, start, reload, stop = self._rows[engine.key]
+        if action == "check":
+            state.setText("checking…")
+            QTimer.singleShot(0, self.refresh)
+            return
         state.setText(f"{action}…")
         for button in (start, reload, stop):
             button.setEnabled(False)
@@ -156,9 +167,14 @@ class EnginePanel(QDialog):
             else:
                 state.setText(f"○ stopped ({why})")
                 state.setStyleSheet("color: #f87171;")
-            start.setEnabled(not active)
-            reload.setEnabled(active)
-            stop.setEnabled(active)
+            if not engine.unit:
+                start.setEnabled(True)
+                reload.setEnabled(False)
+                stop.setEnabled(False)
+            else:
+                start.setEnabled(not active)
+                reload.setEnabled(active)
+                stop.setEnabled(active)
 
 
 class EngineChip(QFrame):
@@ -258,5 +274,9 @@ class EngineStrip(QFrame):
                 chip.dot.setText("○")
                 chip.dot.setStyleSheet("color: #f87171;")
                 chip.dot.setToolTip(f"{engine.label} is stopped: {why}")
-            chip.reload.setEnabled(active)
-            chip.stop.setEnabled(active)
+            if not engine.unit:
+                chip.reload.setEnabled(False)
+                chip.stop.setEnabled(False)
+            else:
+                chip.reload.setEnabled(active)
+                chip.stop.setEnabled(active)

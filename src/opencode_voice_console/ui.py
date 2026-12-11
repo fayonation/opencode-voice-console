@@ -2668,9 +2668,21 @@ class MainWindow(QMainWindow):
         try:
             from .backend_link import HttpAudio, healthy
 
+            if not healthy() and self._qwen_audio is not None:
+                # Recover before complaining: the backend is a systemd unit.
+                from .engine_panel import control
+                from .backend_link import _base
+
+                self._status("Backend is down; starting it…")
+                control("loki-plan-b-web.service", "start")
+                for _ in range(20):
+                    if healthy():
+                        break
+                    time.sleep(1)
+                if not healthy():
+                    self._backend_unavailable(_base())
+                    raise RuntimeError(f"The backend at {_base()} did not start.")
             if not healthy():
-                if self._qwen_audio is not None:
-                    raise RuntimeError("The V1 backend at :8791 is unavailable.")
                 script = Path(__file__).resolve().parents[2] / "scripts" / "loki-web.sh"
                 log = Path.home() / ".local/state/opencode-voice-console/web-host.log"
                 log.parent.mkdir(parents=True, exist_ok=True)
@@ -3569,6 +3581,8 @@ class MainWindow(QMainWindow):
                     self._status("Haru is out of memory. Load starts it again.")
                 self._refresh_haru_state()
             elif kind == "model_failed":
+                # A missing engine must be recoverable from the window itself.
+                self.show_engines()
                 self._model_loading = False
                 detail = str(event.get("detail") or "model did not start")
                 self._set_voice_status(detail, error=True)
@@ -3606,6 +3620,12 @@ class MainWindow(QMainWindow):
     # -- direct send ------------------------------------------------
 
     # -- helpers ----------------------------------------------------
+
+    def _backend_unavailable(self, base: str) -> None:
+        """A dead backend is recoverable in the window, not a dead end."""
+        self._status(f"Backend {base} is unavailable.", error=True)
+        self.show_engines()
+        self._engines.refresh()
 
     def _status(self, text: str, *, error: bool = False) -> None:
         self.statusBar().showMessage(text)

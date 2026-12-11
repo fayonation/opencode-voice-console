@@ -24,7 +24,7 @@ class LocalConversation:
     _model_id: str | None = None
 
     @classmethod
-    def model_id(cls) -> str:
+    def model_id(cls, *, force: bool = False) -> str:
         """Use the resident model the gateway actually serves.
 
         The worker is switched by the owner; a hardcoded ID goes stale and the
@@ -33,7 +33,7 @@ class LocalConversation:
         override = os.environ.get('LOKI_LOCAL_MODEL')
         if override:
             return override
-        if cls._model_id:
+        if cls._model_id and not force:
             return cls._model_id
         key = os.environ.get('LOKI_LOCAL_API_KEY', '') or (
             Path.home() / '.local/share/bifrost-local/app-keys/opencode-local-llama.key'
@@ -127,6 +127,20 @@ class LocalConversation:
                                      json=payload, timeout=(3, timeout + 5))
         except requests.exceptions.Timeout as exc:
             raise BusyError('The local conversation model timed out.') from exc
+        if not response.ok and response.status_code in (400, 404):
+            # The resident model may have been switched since the id was cached.
+            # Refresh once, then report honestly instead of wedging the app.
+            retry = dict(headers=headers, json=payload, timeout=(3, timeout + 5))
+            try:
+                fresh = self.model_id(force=True)
+            except Exception:
+                fresh = None
+            if fresh and fresh != payload['model']:
+                payload['model'] = fresh
+                try:
+                    response = requests.post('http://127.0.0.1:18081/v1/chat/completions', **retry)
+                except requests.exceptions.Timeout as exc:
+                    raise BusyError('The local conversation model timed out.') from exc
         if not response.ok:
             if response.status_code == 429:
                 try:

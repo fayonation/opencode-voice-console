@@ -21,7 +21,8 @@ from .voices import ACK_TEXT, DEFAULT_SPEED, LFM3_DEFAULT_VOICE, LUNA_VOICE
 
 def _base() -> str:
     """The backend this branch talks to; V1 keeps :8791."""
-    return os.environ.get("LOKI_BACKEND_URL", "http://localhost:8791").rstrip("/")
+    # This branch owns :8792; V1's :8791 is a different checkout.
+    return os.environ.get("LOKI_BACKEND_URL", "http://127.0.0.1:8792").rstrip("/")
 
 
 BASE = _base()
@@ -67,8 +68,14 @@ def _get(path: str) -> dict:
 
 
 def healthy() -> bool:
+    """Is the backend answering? Its audio models are a separate capability.
+
+    Plan B runs the backend without Kokoro (speech comes from LFM3), so the
+    old check on `audio` reported a healthy backend as down.
+    """
     try:
-        return bool(_get("/api/health").get("audio"))
+        _get("/api/health")
+        return True
     except BackendError:
         return False
 
