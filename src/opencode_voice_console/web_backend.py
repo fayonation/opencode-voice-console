@@ -112,13 +112,13 @@ def investigation_request(text: str) -> bool:
 
 def usable_session_title(title: str) -> bool:
     """Reject assistant-name and empty-chat titles from the voice model."""
-    clean = ' '.join(str(title or '').split()).strip(' "\'.!?')
+    clean = ' '.join(str(title or '').replace('’', "'").split()).strip(' "\'.!?')
     return bool(clean) and not GENERIC_TITLE.fullmatch(clean)
 
 
 def topic_text(text: str) -> str:
     """A session title may fall back to a substantive request, not a greeting."""
-    clean = ' '.join(str(text or '').split()).strip(' "\'.!?')
+    clean = ' '.join(str(text or '').replace('’', "'").split()).strip(' "\'.!?')
     if len(clean.split()) < 4 or META_TOPIC.match(clean):
         return ''
     return clean
