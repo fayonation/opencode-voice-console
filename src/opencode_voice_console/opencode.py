@@ -11,6 +11,14 @@ import requests
 from requests.auth import HTTPBasicAuth
 
 
+LOCAL_WORKER_MODEL = ("bifrost-local", "qwen4-35b-a3b-heretic-v2-ud-q4-k-xl")
+NEW_VOICE_SESSION = "New session"
+
+
+def is_new_voice_title(title: str) -> bool:
+    return title in (NEW_VOICE_SESSION, "Loki conversation")
+
+
 class OpenCodeError(RuntimeError):
     """A readable OpenCode HTTP error."""
 
@@ -41,7 +49,7 @@ class Session:
             model=str(model.get("id") or "unknown"),
             provider=str(model.get("providerID") or "unknown"),
             busy=busy_at > 0 and busy_at > idle_at,
-            updated=int(times.get("updated") or 0),
+            updated=int(times.get("updated") or times.get("created") or 0),
             raw=data,
             viewed=int(times.get("viewed") or 0),
         )
@@ -155,14 +163,13 @@ class OpenCodeClient:
     # -- sessions ---------------------------------------------------
 
     def list_sessions(self, limit: int = 100) -> list[Session]:
-        payload = self._json("GET", "/api/session", params={"limit": max(1, limit)})
+        payload = self._json("GET", "/api/session", params={
+            "limit": max(1, limit), "order": "desc", "archived": "false",
+        })
         rows = payload.get("data") or []
         sessions = [Session.from_api(row) for row in rows if isinstance(row, dict)]
         sessions = [s for s in sessions if not (s.raw.get("time") or {}).get("archived")]
-        # Most recently opened first. Sessions created by background agents
-        # have no viewed timestamp, so they fall below the ones actually used;
-        # their last activity breaks ties.
-        sessions.sort(key=lambda s: (s.viewed, s.updated), reverse=True)
+        sessions.sort(key=lambda s: s.updated, reverse=True)
         return sessions
 
     def get_session(self, session_id: str) -> Session:
@@ -172,12 +179,19 @@ class OpenCodeClient:
             raise OpenCodeError(f"Session {session_id} was not returned by OpenCode")
         return Session.from_api(row)
 
-    def create_session(self, title: str) -> Session:
-        payload = self._json("POST", "/api/session", json={"title": title})
+    def create_session(self, title: str = NEW_VOICE_SESSION, *, model: tuple[str, str] | None = None) -> Session:
+        body: dict[str, Any] = {"title": title}
+        if model is not None:
+            provider, model_id = model
+            body["model"] = {"providerID": provider, "id": model_id}
+        payload = self._json("POST", "/api/session", json=body)
         row = payload.get("data")
         if not isinstance(row, dict):
             raise OpenCodeError("OpenCode did not return a session object")
         return Session.from_api(row)
+
+    def rename_session(self, session_id: str, title: str) -> None:
+        self._request("PATCH", f"/api/session/{session_id}", json={"title": title})
 
     def messages(
         self,
@@ -309,20 +323,50 @@ class OpenCodeClient:
         ambiguous = False
         result = ""
         result_id = ""
+        pending_children: set[str] = set()
+        waiting_for_child = False
         for row in rows[start + 1:]:
             kind = row.get("type")
+            if waiting_for_child:
+                if kind == "user":
+                    return {"state": "ambiguous", "text":
+                            "Another request arrived before I could confirm the background result."}
+                metadata = row.get("metadata") or {}
+                child = metadata.get("childID")
+                if kind == "synthetic" and metadata.get("source") == "subagent" and child in pending_children:
+                    pending_children.remove(child)
+                    result = result_id = ""
+                    waiting_for_child = False
+                continue
             if kind == "idle":
                 if ambiguous and result:
                     # Several inputs shared one execution. Never pretend this
                     # was our own isolated reply, but do not discard the work.
                     return {"state": "ambiguous", "text": result, "message_id": result_id}
+                if pending_children:
+                    waiting_for_child = True
+                    continue
                 return {"state": "done", "text": result, "message_id": result_id}
             if kind == "user":
                 ambiguous = True  # a second real request joined this execution
                 continue
             if kind in ("synthetic", "compaction"):
-                continue  # the worker's own continuation, not another request
+                metadata = row.get("metadata") or {}
+                if metadata.get("source") == "subagent":
+                    child = metadata.get("childID")
+                    if child in pending_children:
+                        pending_children.remove(child)
+                    else:
+                        ambiguous = True
+                continue
             if kind == "assistant":
+                for part in row.get("content") or []:
+                    if not isinstance(part, dict) or part.get("type") != "tool" or part.get("name") != "subagent":
+                        continue
+                    metadata = (part.get("state") or {}).get("metadata") or {}
+                    child = metadata.get("sessionID")
+                    if metadata.get("status") == "running" and isinstance(child, str):
+                        pending_children.add(child)
                 error = row.get("error")
                 if isinstance(error, dict) and error.get("type") == "aborted":
                     return {"state": "cancelled", "text": "Stopped at your request."}

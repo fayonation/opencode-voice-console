@@ -1,9 +1,9 @@
 # OpenCode Voice Console — agent guide
 
 A PySide6 desktop window ("Loki") that lets the owner talk to an OpenCode
-session. Read this first, then `BRANCH.md` for the state of the current
-branch and `docs/AUDIT.md` for known defects. `README.md` covers setup for
-the ConvFill/Kokoro path on `main`.
+session. Read `docs/ARCHITECTURE.md` for the shared Plan B/C/D runtime and
+current audit. `BRANCH.md` keeps the experiment notes, `docs/AUDIT.md`
+describes the older Haru path, and `README.md` starts with the current UI.
 
 ## Navigate with graphify first
 
@@ -17,17 +17,22 @@ and checkout). Before reading source:
 Read only the lines those point to. After editing code run `graphify update .`.
 `ui.py` is ~2900 lines; never read it whole.
 
-## Talker modes (`VOICE_TALKER`, `config.py`)
+## Managed plans and historical talker modes
+
+Plans B/C/D all use `VOICE_TALKER=local` and launch via `scripts/loki-plan.sh`.
+Put shared behavior in the common checkout. Use the launcher and engine
+adapters for differences; don't patch the old B/C experiment checkouts to
+deliver a shared UI or backend change.
 
 | Mode | Voice path | Who sends words to OpenCode |
 |---|---|---|
+| `local` | `LocalVoice` → Nemotron/LFM3-Audio (B) or Parakeet/Kokoro (C/D) | Shared backend on `8792`, `8793`, or `8794` |
 | `legacy` | `VoiceClient` → s2s-agent `:8766` (Parakeet + Kokoro + LFM3 `:18088`) | LFM tool calls via `ToolExecutor` |
 | `convfill` (main default) | same socket, plus `TalkerClient` → sidecar `:18090` | `TurnCoordinator` |
-| `haru` (this branch) | `HaruVoiceClient` → speech.cpp `:8080` `/v1/dialogue` + `/v1/realtime` | `TurnCoordinator` with `SilentTalker` |
+| `haru` | `HaruVoiceClient` → speech.cpp `:8080` `/v1/dialogue` + `/v1/realtime` | `TurnCoordinator` with `SilentTalker` |
 
-The target shape is talker + thinker (as in ChatGPT voice): Haru only talks
-and acknowledges; the OpenCode main session interprets and does the work.
-See "Direction" in `docs/AUDIT.md`.
+The managed plans keep voice conversation separate from the OpenCode worker:
+the worker owns the actual work and its permission model.
 
 ## Files that matter
 
@@ -80,12 +85,11 @@ There is no type checker configured. Say so when reporting "done".
   (main's unit) or point it at Haru. This branch uses
   `opencode-voice-console-haru.service`.
 - Do not re-enable `s2s-agent`, `convfill-talker`, `voice-web`, `local-lfm3`.
-- After making changes to the app, restart `loki-web.service` if the backend
-  changed, then restart the native desktop service
-  `opencode-voice-console-haru.service` and bring the window forward with
-  `scripts/show.sh`. The owner has authorized these restarts without a
-  separate confirmation. Keep mic autostart off and leave the resident model
-  and OpenCode sessions alone.
+- For Plans B/C/D, restart the active plan's web unit if orchestration changed,
+  the shared `loki-web.service` if its audio or HTTP code changed, then the
+  active plan's desktop unit. Bring the window forward with `scripts/show.sh`.
+  The owner has authorized these restarts without a separate confirmation.
+  Keep mic autostart off and leave the resident model and OpenCode sessions alone.
 - Do not commit unless asked. `*.wav` is gitignored, including the wake clip.
 - A passing pytest run is not proof the live window hears the mic. Use the
   `voice-console-debug` skill to verify the real loop.

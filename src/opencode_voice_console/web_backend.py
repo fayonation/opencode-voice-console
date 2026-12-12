@@ -13,19 +13,12 @@ from typing import Any
 
 from .housekeeping import STATE
 from .local_conversation import BusyError, InvalidConversationResponse
+from .opencode import LOCAL_WORKER_MODEL, is_new_voice_title
 from .pending_prompts import answer_for, spoken_prompt
 from .prompts import spoken_gist
 from .voices import DEFAULT_VOICE, voice_option
 
 STALE_QUEUE_S = 600
-FACTS_TTL_S = 1800
-FACTS_PROMPT = (
-    'For the voice assistant only: list the features currently implemented in this '
-    'project, one per line, at most 15 lines, newest first. No code, no file paths, '
-    'no commentary.'
-)
-
-
 STATUS_PHRASES = (
     'status', 'what is happening', "what's happening", 'what are you doing',
     'what is the worker doing', "what's the worker doing", 'any update',
@@ -65,6 +58,9 @@ CONSULT_PHRASES = (
     'check with the main agent', 'you can talk to the worker',
 )
 
+LOCAL_HOST = re.compile(r'\b(?:this|my|our) (?:machine|computer|workstation|host)\b')
+LOCAL_FACT = re.compile(r'\b(?:installed|running|available|what is|what\'s|which apps?)\b')
+
 
 def repeat_question(text: str) -> bool:
     clean = ' '.join(text.lower().strip(' ?.!').split())
@@ -80,6 +76,11 @@ def consult_request(text: str) -> bool:
     """The speaker wants the worker's own answer, not a new task."""
     clean = ' '.join(text.lower().replace('’', "'").strip(' ?.!').split())
     return any(phrase in clean for phrase in CONSULT_PHRASES)
+
+
+def workstation_question(text: str) -> bool:
+    clean = text.lower().replace("’", "'")
+    return bool(LOCAL_HOST.search(clean) and LOCAL_FACT.search(clean))
 
 
 def status_question(text: str) -> bool:
@@ -113,12 +114,6 @@ class WebBackend:
                 self.db.execute(f"ALTER TABLE turns ADD COLUMN {name} TEXT NOT NULL DEFAULT {default}")
         if 'voice' not in columns:
             self.db.execute("ALTER TABLE turns ADD COLUMN voice TEXT NOT NULL DEFAULT 'bm_fable'")
-        self.db.execute("""
-            CREATE TABLE IF NOT EXISTS facts (
-                session TEXT PRIMARY KEY, text TEXT NOT NULL DEFAULT '',
-                updated_at TEXT NOT NULL DEFAULT '',
-                pending_message TEXT NOT NULL DEFAULT '',
-                pending_at TEXT NOT NULL DEFAULT '')""")
         # No conversational inference survives a host restart. Never replay it:
         # a later user turn must explicitly decide what to do next.
         self.db.execute("UPDATE turns SET state='error', result='Conversation interrupted by host restart; not retried.' WHERE state='conversing'")
@@ -126,7 +121,6 @@ class WebBackend:
 
     def select(self, browser: str, session: str) -> str:
         self.client.get_session(session)
-        threading.Thread(target=self.refresh_facts, args=(session,), daemon=True).start()
         generation = uuid.uuid4().hex
         with self.lock, self.db:
             self.db.execute("INSERT OR REPLACE INTO bindings VALUES (?,?,?)", (browser, session, generation))
@@ -137,69 +131,20 @@ class WebBackend:
         if row is None or row['session'] != session or row['generation'] != generation:
             raise ValueError("Selection changed; this unsubmitted turn was discarded.")
 
-    # -- what already exists, asked once and cached -------------------
-    def facts(self, session: str) -> str:
-        with self.lock:
-            row = self.db.execute("SELECT text, updated_at FROM facts WHERE session=?",
-                                  (session,)).fetchone()
-        if row is None:
-            return ''
+    def _name_session(self, session: str, candidate: str) -> None:
+        title = ' '.join(candidate.split()).strip(' "\'.!?')
+        if not title or is_new_voice_title(title):
+            return
+        if len(title) > 64:
+            title = title[:65].rsplit(' ', 1)[0][:64] + '…'
         try:
-            if time.time() - float(row['updated_at'] or 0) > FACTS_TTL_S:
-                return ''
-        except (TypeError, ValueError):
-            return ''
-        return str(row['text'] or '')
-
-    def refresh_facts(self, session: str) -> None:
-        """Ask the worker what exists, once, without creating a voice turn."""
-        with self.lock, self.db:
-            row = self.db.execute("SELECT * FROM facts WHERE session=?", (session,)).fetchone()
-            if row is not None and row['pending_message']:
-                return
-            try:
-                fresh = self.facts(session)
-            except Exception:
-                fresh = ''
-            if fresh:
-                return
-            message = 'msg_' + uuid.uuid4().hex
-            self.db.execute(
-                "INSERT INTO facts (session, text, updated_at, pending_message, pending_at) "
-                "VALUES (?, '', '', ?, ?) ON CONFLICT(session) DO UPDATE SET "
-                "pending_message=excluded.pending_message, pending_at=excluded.pending_at",
-                (session, message, f'{time.time():.3f}'))
-        try:
-            if self.client.get_session(session).busy:
-                with self.lock, self.db:
-                    self.db.execute("UPDATE facts SET pending_message='' WHERE session=?", (session,))
-                return
-            sent = self.client.prompt(session, FACTS_PROMPT, delivery='queue', message_id=message)
-            if sent.get('id') != message:
-                raise ValueError('facts request not confirmed')
+            info = self.client.get_session(session)
+            if (getattr(info, 'provider', '') == LOCAL_WORKER_MODEL[0]
+                    and is_new_voice_title(info.title)):
+                self.client.rename_session(session, title)
         except Exception:
-            with self.lock, self.db:
-                self.db.execute("UPDATE facts SET pending_message='' WHERE session=?", (session,))
-
-    def _settle_facts(self) -> None:
-        with self.lock:
-            rows = [dict(r) for r in self.db.execute(
-                "SELECT * FROM facts WHERE pending_message != ''")]
-        for row in rows:
-            try:
-                if self.client.get_session(row['session']).busy:
-                    continue
-                sent_at = float(row['pending_at'] or 0)
-                texts = [m for m in self.client.recent_text_messages(row['session'], limit=4)
-                         if m.role == 'assistant' and m.created / 1000 > sent_at]
-            except Exception:
-                continue
-            if not texts:
-                continue
-            with self.lock, self.db:
-                self.db.execute(
-                    "UPDATE facts SET text=?, updated_at=?, pending_message='' WHERE session=?",
-                    (texts[-1].text[:2000], f'{time.time():.3f}', row['session']))
+            # A title update must not change the delivery result of the turn.
+            pass
 
     def _still_selected(self, browser: str, session: str) -> bool:
         """Late work may land after the person left and returned.
@@ -294,6 +239,7 @@ class WebBackend:
                     if sent.get('id') != message:
                         raise ValueError('Server did not confirm the exact request ID.')
                     self.update(turn_id, 'accepted', 'Accepted by the selected session.')
+                    self._name_session(session, text)
             except Exception as exc:
                 self.update(turn_id, 'uncertain', f'{type(exc).__name__}: {exc}. Not retried.')
             return dict(self.db.execute('SELECT * FROM turns WHERE id=?', (turn_id,)).fetchone())
@@ -324,7 +270,14 @@ class WebBackend:
             recent.append(entry)
             budget -= size
         consult = ''
-        if consult_request(text):
+        if workstation_question(text):
+            consult = (
+                '\n\nThis voice question asks about the actual workstation. Inspect it with read-only tools '
+                'and answer directly in the current session. For a simple local check, do the check yourself. '
+                'Start with one short sentence answering every part of the question, before any headings '
+                'or details. Do not delegate or just announce that you started.'
+            )
+        elif consult_request(text):
             # "Ask the worker about that" means answer the earlier question; it
             # is not itself an instruction to change anything.
             asked = ''
@@ -336,8 +289,7 @@ class WebBackend:
                     break
             consult = (
                 '\n\nThis turn is a request to answer a voice question from the session record, '
-                'not to change code. Answer it in your reply and do not modify files unless the '
-                'answer requires it.'
+                'not to change code. Give the actual answer in your reply, not only a progress update.'
                 + (f' The question being referred to is: {asked[:300]}' if asked else '')
             )
         if not recent:
@@ -397,47 +349,51 @@ class WebBackend:
             if status_question(text):
                 self.update(turn_id, 'done', self._status_report(session, info))
                 return
-            if self.conversation is None:
-                raise RuntimeError('Local conversation adapter is disabled.')
-            # The voice brain pays for every prompt token on CPU: keep only the
-            # most recent worker context instead of the last twenty messages.
-            context = [{'role': m.role, 'text': m.text[:300]}
-                       for m in self.client.recent_text_messages(session, limit=3)]
-            known = self.facts(session)
-            if known:
-                context.append({'role': 'assistant',
-                                'text': 'Already implemented, do not propose these again: ' + known[:500]})
-            history = self.history(session)
-            prior = next((i for i, row in enumerate(history) if row['id'] == turn_id), len(history))
-            last_finished = next(
-                (r for r in reversed(history[:prior])
-                 if r['route'] == 'action' and r['state'] == 'done' and r.get('result')),
-                None,
-            )
-            if last_finished:
-                context.append({'role': 'assistant',
-                                'text': 'Last completed worker result: ' + last_finished['result'][:500]})
-            args = (text, info.title, history[:prior], context)
-            try:
-                result = (self.conversation.respond(*args) if voice == DEFAULT_VOICE
-                          else self.conversation.respond(*args, voice=voice))
-            except BusyError:
-                self.update(turn_id, 'done', "I couldn't get an answer from the local model in time.")
-                return
-            except InvalidConversationResponse:
-                self.update(turn_id, 'done', "I heard you, but I couldn't get a usable reply. Could you try again?")
-                return
+            inspect_workstation = workstation_question(text)
+            if inspect_workstation:
+                # The voice model cannot inspect the workstation.
+                result = {'route': 'action'}
+            else:
+                if self.conversation is None:
+                    raise RuntimeError('Local conversation adapter is disabled.')
+                context = [{'role': m.role, 'text': m.text[:300]}
+                           for m in self.client.recent_text_messages(session, limit=3)]
+                history = self.history(session)
+                prior = next((i for i, row in enumerate(history) if row['id'] == turn_id), len(history))
+                last_finished = next(
+                    (r for r in reversed(history[:prior])
+                     if r['route'] == 'action' and r['state'] == 'done' and r.get('result')),
+                    None,
+                )
+                if last_finished:
+                    context.append({'role': 'assistant',
+                                    'text': 'Last completed worker result: ' + last_finished['result'][:500]})
+                args = (text, info.title, history[:prior], context)
+                try:
+                    result = (self.conversation.respond(*args) if voice == DEFAULT_VOICE
+                              else self.conversation.respond(*args, voice=voice))
+                except BusyError:
+                    self.update(turn_id, 'done', "I couldn't get an answer from the local model in time.")
+                    return
+                except InvalidConversationResponse:
+                    self.update(turn_id, 'done', "I heard you, but I couldn't get a usable reply. Could you try again?")
+                    return
             if result['route'] == 'action':
                 from .local_voice import looks_unfinished
 
                 # A fragment is not a work order. Ask for the whole idea
                 # instead of sending half a sentence to the session.
-                if len(text.split()) < 5 or looks_unfinished(text, allow_unpunctuated_reference=True):
+                if ((len(text.split()) < 5 and not inspect_workstation)
+                        or looks_unfinished(text, allow_unpunctuated_reference=True)):
                     self.update(turn_id, 'done',
                                 'I only caught part of that. Say the whole idea once more '
                                 'and I will start it.')
                     return
             if result['route'] != 'action':
+                if result['route'] == 'chat' and is_new_voice_title(info.title):
+                    with self.lock:
+                        self._name_session(session, result.get('title') or
+                                           (text if len(text.split()) >= 4 else ''))
                 self.update(turn_id, 'done', str(result.get('speech') or 'Could you clarify that?'))
                 return
             with self.lock:
@@ -469,6 +425,8 @@ class WebBackend:
                 if sent.get('id') != row['message']:
                     raise ValueError('Exact request receipt missing; not retried.')
                 self.update(turn_id, 'accepted', 'Accepted by the selected session.')
+                if is_new_voice_title(info.title):
+                    self._name_session(session, result.get('title') or text)
         except Exception as exc:
             self.update(turn_id, 'uncertain' if dispatch_started else 'error', str(exc))
 
@@ -508,12 +466,7 @@ class WebBackend:
             parts.append(f'The worker is still busy with "{heading}" '
                          f'({current["state"]}, {minutes:.0f} min).')
         elif info.busy:
-            with self.lock:
-                refreshing = self.db.execute(
-                    "SELECT 1 FROM facts WHERE session=? AND pending_message != ''", (session,)
-                ).fetchone()
-            parts.append('Loki is refreshing its session notes.' if refreshing
-                         else f'The worker is active in {info.title}.')
+            parts.append(f'The worker is active in {info.title}.')
         else:
             parts.append(f'The worker is idle in {info.title}.')
             if inflight:
@@ -569,7 +522,6 @@ class WebBackend:
                 pass
 
     def reconcile(self) -> None:
-        self._settle_facts()
         with self.lock:
             rows = [dict(r) for r in self.db.execute("SELECT * FROM turns WHERE route='action' AND state IN ('accepted','queued','running','submitting','uncertain','awaiting_user')")]
         for row in rows:

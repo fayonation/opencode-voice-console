@@ -4,7 +4,7 @@ import queue
 import threading
 from pathlib import Path
 
-from opencode_voice_console.hex_mic import capture_is_active
+from opencode_voice_console.mic_handoff import capture_is_active
 from opencode_voice_console.opencode import Message, OpenCodeClient, Session
 from opencode_voice_console.prompts import (
     build_instructions,
@@ -96,23 +96,39 @@ def test_playback_buffer_primes_and_finishes() -> None:
     buffer.clear()
 
 
-def test_sessions_are_sorted_by_most_recently_opened() -> None:
+def test_sessions_are_sorted_by_most_recent_activity() -> None:
     client = OpenCodeClient.__new__(OpenCodeClient)
     rows = [
-        {"id": "agent", "title": "Agent churn", "time": {"updated": 9000}},
+        {"id": "agent", "title": "Recent activity", "time": {"updated": 9000}},
         {"id": "old", "title": "Opened yesterday", "time": {"viewed": 2000, "updated": 100}},
         {"id": "new", "title": "Opened just now", "time": {"viewed": 8000, "updated": 50}},
+        {"id": "fresh", "title": "New session", "time": {"created": 9500}},
         {"id": "archived", "title": "Archived", "time": {"viewed": 9999, "archived": True}},
     ]
     client._json = lambda method, path, **kwargs: {"data": rows}  # type: ignore[method-assign]
     sessions = client.list_sessions(limit=10)
     assert [s.title for s in sessions] == [
-        "Opened just now",
+        "New session",
+        "Recent activity",
         "Opened yesterday",
-        "Agent churn",
+        "Opened just now",
     ]
-    assert sessions[0].viewed == 8000
+    assert sessions[-1].viewed == 8000
     assert MainWindow._last_opened_label(0) == "never opened here"
+
+
+def test_create_session_can_pin_a_worker_model() -> None:
+    client = OpenCodeClient.__new__(OpenCodeClient)
+    model = {"providerID": "bifrost-local", "id": "local-worker"}
+
+    def create(method, path, *, json):
+        assert (method, path) == ("POST", "/api/session")
+        assert json == {"title": "New session", "model": model}
+        return {"data": {"id": "ses_local", **json}}
+
+    client._json = create  # type: ignore[method-assign]
+    session = client.create_session("New session", model=("bifrost-local", "local-worker"))
+    assert session.model_label == "bifrost-local/local-worker"
 
 
 def test_concierge_tools_include_search_and_ask() -> None:
@@ -144,14 +160,14 @@ def test_prompt_bans_narrated_reasoning_and_dead_ends() -> None:
     assert "the tool result shows" in text.lower()  # named as forbidden phrasing
 
 
-def test_hex_watcher_debounces_flapping_status() -> None:
-    from opencode_voice_console.hex_mic import HexMicWatcher
+def test_hex_watcher_blocks_immediately_and_waits_for_stable_release() -> None:
+    from opencode_voice_console.mic_handoff import MicrophoneWatcher
 
     events: "queue.Queue[dict[str, object]]" = queue.Queue()
     stop = threading.Event()
 
-    class FlappyWatcher(HexMicWatcher):
-        values = [True, False, True, True, True, False, False]
+    class FlappyWatcher(MicrophoneWatcher):
+        values = [False, False, True, False, True, True, False, False]
 
         def probe(self) -> bool:  # type: ignore[override]
             if not FlappyWatcher.values:
@@ -164,7 +180,23 @@ def test_hex_watcher_debounces_flapping_status() -> None:
     drained = []
     while not events.empty():
         drained.append(events.get_nowait())
-    assert [e["busy"] for e in drained] == [True, False]
+    assert [e["busy"] for e in drained] == [False, True, False]
+
+
+def test_pipewire_capture_finds_microphone_clients_without_counting_monitor_audio() -> None:
+    from opencode_voice_console.mic_handoff import microphone_clients
+
+    graph = [
+        {"id": 1, "type": ":Node", "info": {"props": {"media.class": "Audio/Source"}}},
+        {"id": 2, "type": ":Node", "info": {"props": {"media.class": "Audio/Sink"}}},
+        {"id": 3, "type": ":Node", "info": {"props": {"media.class": "Stream/Input/Audio", "client.id": 5}}},
+        {"id": 4, "type": ":Node", "info": {"props": {"media.class": "Stream/Input/Audio", "client.id": 6}}},
+        {"id": 5, "type": ":Client", "info": {"props": {"pipewire.sec.pid": 101}}},
+        {"id": 6, "type": ":Client", "info": {"props": {"pipewire.sec.pid": 102}}},
+        {"id": 7, "type": ":Link", "info": {"output-node-id": 1, "input-node-id": 3, "state": "active"}},
+        {"id": 8, "type": ":Link", "info": {"output-node-id": 2, "input-node-id": 4, "state": "active"}},
+    ]
+    assert microphone_clients(graph) == {101}
 
 
 def test_leak_detector_and_captions() -> None:

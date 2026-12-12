@@ -45,8 +45,8 @@ from .assets import BODY_FONT, DISPLAY_FONT, MONO_FONT, chevron_path, icon
 from .compact import CARD_HEIGHT, CARD_WIDTH, LokiCard, ParticleSphere, SessionCombo, StatusPill
 from .local_voice import LocalVoice
 from .config import Config
-from .hex_mic import HexMicWatcher
-from .opencode import Message, OpenCodeClient, OpenCodeError, Session
+from .mic_handoff import MicrophoneWatcher
+from .opencode import LOCAL_WORKER_MODEL, Message, OpenCodeClient, OpenCodeError, Session
 from .prompts import (
     HARU_SEED,
     HARU_VOICES,
@@ -365,8 +365,8 @@ class MainWindow(QMainWindow):
         self.hex_mic_busy = False
         self.manual_muted = False
         self._hex_stop = threading.Event()
-        self._hex_watcher = HexMicWatcher(
-            self.ui_events, self._hex_stop, interval=3.0
+        self._hex_watcher = MicrophoneWatcher(
+            self.ui_events, self._hex_stop, other_apps=True
         )
         self.stats_events: "queue.Queue[dict[str, Any]]" = queue.Queue()
         self._stats_stop = threading.Event()
@@ -479,11 +479,13 @@ class MainWindow(QMainWindow):
 
         self.session_combo = QComboBox()
         self.session_combo.setToolTip("Selected session")
+        self.session_combo.setPlaceholderText("Select session")
         self.session_combo.setMinimumWidth(0)
         self.session_combo.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.session_combo.setMinimumContentsLength(6)
-        self.session_combo.currentIndexChanged.connect(self._on_session_combo)
+        self.session_combo.activated.connect(
+            lambda index: self._activate_session_item(self.session_combo, index))
         left_layout.addWidget(self.session_combo)
 
         self.list = QListWidget()
@@ -1354,10 +1356,12 @@ class MainWindow(QMainWindow):
         self.compact_combo = SessionCombo(card)
         self.compact_combo.setObjectName("compactCombo")
         self.compact_combo.setAccessibleName("Active session")
+        self.compact_combo.setPlaceholderText("Select session")
         self.compact_combo.setGeometry(30, 334, 144, 34)
         self.compact_combo.setIconSize(QSize(16, 16))
         self.compact_combo.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.compact_combo.currentIndexChanged.connect(self._on_compact_combo)
+        self.compact_combo.activated.connect(
+            lambda index: self._activate_session_item(self.compact_combo, index))
 
         self.compact_mic = QPushButton(card)
         self.compact_mic.setObjectName("compactMic")
@@ -1914,8 +1918,8 @@ class MainWindow(QMainWindow):
             self._status("Start voice first.", error=True)
             return
         if self.hex_mic_busy:
-            self._set_voice_status("Hex has the microphone")
-            self._status("Hex is using the microphone. Loki will resume automatically.")
+            self._set_voice_status("Microphone in use")
+            self._status("Another app is using the microphone. Loki will resume automatically.")
             return
         self.manual_muted = not self.manual_muted
         self._apply_mute_state()
@@ -1935,7 +1939,7 @@ class MainWindow(QMainWindow):
             return
         if self.hex_mic_busy:
             self.orb.set_state("muted")
-            self._set_voice_status("Hex has the microphone")
+            self._set_voice_status("Microphone in use")
         elif self.manual_muted:
             self.orb.set_state("muted")
             self._set_voice_status("Microphone muted")
@@ -1953,6 +1957,11 @@ class MainWindow(QMainWindow):
         self.hex_mic_busy = busy
         if busy:
             self._stop_preview_process()
+            self._ptt_pending = False
+            self._end_talking_guard()
+            for button in self._ptt_buttons():
+                if button is not None:
+                    button.end_talking()
         running = self.voice is not None and self.voice.running
         if self.voice is not None and hasattr(self.voice, "set_hex_busy"):
             # The capture loop checks this flag; without it Loki keeps listening
@@ -1962,22 +1971,24 @@ class MainWindow(QMainWindow):
             self.voice.cancel_response()
             already = any(
                 entry.get("role") == "system"
-                and entry.get("text") == "Hex has the microphone; Loki paused."
+                and entry.get("text") == "Microphone in use; Loki paused."
                 for entry in self._current_history()[-4:]
             )
             if not already:
                 self._append_voice(
-                    "system", "Hex has the microphone; Loki paused."
+                    "system", "Microphone in use; Loki paused."
                 )
         self._apply_mute_state()
         if busy:
             self.wave.set_mode("idle")
-            self._mirror_status("Hex has the microphone")
-            self._status("Hex has the microphone; Loki paused.")
+            self._mirror_status("Microphone in use")
+            self._status("Microphone in use; Loki paused.")
         elif not self.manual_muted:
-            self.wave.set_mode("listening" if running else "idle")
-            self._mirror_status("Listening" if running else "Voice off")
-            self._status("Hex released the microphone; Loki listening.")
+            waiting = running and self._voice_mode == "ptt"
+            self.wave.set_mode("listening" if running and not waiting else "idle")
+            self._mirror_status("Push to talk · hold Super+Space" if waiting else
+                                "Listening" if running else "Voice off")
+            self._status("Microphone available.")
 
     def _update_mute_buttons(self) -> None:
         running = self.voice is not None and self.voice.running
@@ -1988,8 +1999,8 @@ class MainWindow(QMainWindow):
             self.compact_status.setToolTip("Wake up")
         elif self.hex_mic_busy:
             self.compact_mic.setIcon(icon("mic-off", self._ink, 18))
-            self.compact_mic.setToolTip("Hex has the mic")
-            self.compact_status.setToolTip("Hex has the mic")
+            self.compact_mic.setToolTip("Microphone in use")
+            self.compact_status.setToolTip("Microphone in use")
         elif self.muted:
             self.compact_mic.setIcon(icon("mic-off", self._ink, 18))
             self.compact_mic.setToolTip("Unmute")
@@ -2058,11 +2069,12 @@ class MainWindow(QMainWindow):
             ),
         )
         if signature == self._compact_combo_signature and combo.count():
-            self._sync_compact_selection()
+            self._sync_session_selection(combo)
             return
         self._compact_combo_signature = signature
         combo.blockSignals(True)
         combo.clear()
+        combo.addItem("New session")
         for session in self.sessions:
             combo.addItem(
                 icon("layers", self._ink, 16),
@@ -2075,10 +2087,7 @@ class MainWindow(QMainWindow):
                 f"{session.title}\n{self._last_opened_label(session.viewed)}",
                 Qt.ItemDataRole.ToolTipRole,
             )
-        index = combo.findData(self.active_id)
-        if index < 0 and combo.count():
-            index = 0
-        combo.setCurrentIndex(index)
+        combo.setCurrentIndex(combo.findData(self.active_id) if self.active_id else -1)
         combo.blockSignals(False)
 
     # -- voice selection -------------------------------------------
@@ -2400,7 +2409,7 @@ class MainWindow(QMainWindow):
             menu.addSeparator()
             running = self.voice is not None and self.voice.running
             if self.hex_mic_busy:
-                paused = menu.addAction("Hex is using the mic")
+                paused = menu.addAction("Microphone in use")
                 paused.setEnabled(False)
             elif running:
                 menu.addAction(
@@ -2460,7 +2469,7 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         running = self.voice is not None and self.voice.running
         if self.hex_mic_busy:
-            paused = menu.addAction("Hex is using the mic")
+            paused = menu.addAction("Microphone in use")
             paused.setEnabled(False)
         elif running:
             menu.addAction("Unmute" if self.manual_muted else "Mute", self.toggle_mute)
@@ -2473,19 +2482,17 @@ class MainWindow(QMainWindow):
         menu.addAction("Switch theme", self.toggle_theme)
         menu.exec(self.compact_card.mapToGlobal(position))
 
-    def _sync_compact_selection(self) -> None:
-        combo = self.compact_combo
-        index = combo.findData(self.active_id)
-        if index >= 0 and combo.currentIndex() != index:
-            combo.blockSignals(True)
-            combo.setCurrentIndex(index)
-            combo.blockSignals(False)
+    def _sync_session_selection(self, combo: QComboBox) -> None:
+        combo.setCurrentIndex(combo.findData(self.active_id) if self.active_id else -1)
 
-    def _on_compact_combo(self, index: int) -> None:
+    def _activate_session_item(self, combo: QComboBox, index: int) -> None:
         if index < 0:
             return
-        session_id = self.compact_combo.itemData(index)
-        session = self._find_session(str(session_id)) if session_id else None
+        if index == 0:
+            self._sync_session_selection(combo)
+            self._create_new_session()
+            return
+        session = self._find_session(combo.itemData(index))
         if session is not None and session.id != self.active_id:
             self.select_session(session)
 
@@ -2520,7 +2527,7 @@ class MainWindow(QMainWindow):
 
         threading.Thread(target=fetch, name="loki-session-poll", daemon=True).start()
 
-    def _apply_sessions(self, sessions: list[Session]) -> None:
+    def _apply_sessions(self, sessions: list[Session], *, select: Session | None = None) -> None:
         self.sessions = sessions
         signature = tuple((s.id, s.title, s.busy, s.updated) for s in sessions)
         if signature != self._list_signature:
@@ -2528,25 +2535,27 @@ class MainWindow(QMainWindow):
             self._rebuild_list()
 
         active = self._find_session(self.active_id)
-        if active is None and sessions:
+        if select is not None:
+            self.select_session(select)
+        elif active is None and sessions:
             saved = str(self.settings.value("active_session_id", "") or "")
             saved_session = self._find_session(saved) if saved else None
             self.select_session(saved_session or sessions[0])
         elif active is not None:
             self._update_header(active)
-            self._sync_compact_selection()
 
         self._rebuild_compact_sessions()
         self._status(f"OpenCode connected · {len(sessions)} sessions")
 
     def _create_new_session(self) -> None:
         try:
-            session = self.client.create_session("New session")
-        except (OpenCodeError, Exception) as exc:
+            model = LOCAL_WORKER_MODEL if self.config.voice_talker == "local" else None
+            session = self.client.create_session(model=model)
+        except OpenCodeError as exc:
             self._status(f"OpenCode: {exc}", error=True)
             return
-        self.refresh_sessions()
-        self.select_session(session)
+        self._session_poll_generation += 1
+        self._apply_sessions([session, *self.sessions], select=session)
         self._status(f"Created session: {session.title}")
 
     def _find_session(self, session_id: str | None) -> Session | None:
@@ -2601,22 +2610,11 @@ class MainWindow(QMainWindow):
             return
         combo.blockSignals(True)
         combo.clear()
+        combo.addItem("New session")
         for session in self.sessions:
             combo.addItem(session.title, session.id)
-        index = combo.findData(self.active_id) if self.active_id else -1
-        if index >= 0:
-            combo.setCurrentIndex(index)
+        self._sync_session_selection(combo)
         combo.blockSignals(False)
-
-    def _on_session_combo(self, index: int) -> None:
-        if index < 0:
-            return
-        session_id = self.session_combo.itemData(index)
-        if not session_id or session_id == self.active_id:
-            return
-        session = self._find_session(session_id)
-        if session is not None:
-            self.select_session(session)
 
     def _on_selection(self) -> None:
         item = self.list.currentItem()
@@ -2789,7 +2787,7 @@ class MainWindow(QMainWindow):
             # the next visit starts clean (no stale history bleed-over).
             self.coordinator.reset_session(previous_id)
         self._update_header(session)
-        self._sync_session_combo()
+        self._sync_session_selection(self.session_combo)
         self._force_thread_bottom()
         if self.config.voice_talker == "local":
             # New binding invalidates queued speech; accepted work keeps
@@ -2797,7 +2795,7 @@ class MainWindow(QMainWindow):
             self._bind_local_session()
             if self.voice is not None:
                 self.voice.hush()
-        self._sync_compact_selection()
+        self._sync_session_selection(self.compact_combo)
         self._status(f"Active session: {session.title}")
 
     def _update_header(self, session: Session) -> None:
@@ -3001,6 +2999,7 @@ class MainWindow(QMainWindow):
                 self._local_binding,
                 voice=self.voice_name,
                 speed=self.voice_speed,
+                microphone_state=lambda: self._hex_watcher.state,
             )
             if hasattr(self.voice, "set_hex_busy"):
                 self.voice.set_hex_busy(self.hex_mic_busy)
@@ -3043,11 +3042,10 @@ class MainWindow(QMainWindow):
         self._voice_retry_pending = False
         self._set_voice_state(True)
         self._set_voice_status(
-            "Hex has the microphone" if self.hex_mic_busy else "Connecting…"
+            "Microphone in use" if self.hex_mic_busy else "Connecting…"
         )
         if hasattr(self.voice, "set_mode"):
             self.voice.set_mode(getattr(self, "_voice_mode", "live"))
-        self._hex_watcher.interval = 0.8
         self.voice.start()
         self._resume_pending_ptt()
         self._status("Voice starting…")
@@ -3066,7 +3064,6 @@ class MainWindow(QMainWindow):
             if button is not None:
                 button.end_talking()
                 button.set_selected(False)
-        self._hex_watcher.interval = 3.0
         self._voice_retry_pending = False
         self._set_voice_state(False)
         self._set_voice_status("Voice off")
@@ -3475,7 +3472,6 @@ class MainWindow(QMainWindow):
                 elif text == "Voice stopped" or failed:
                     self._set_voice_state(False)
                     self.voice = None
-                    self._hex_watcher.interval = 1.0
                     if self._voice_retry_pending and self._voice_retries < 5:
                         self._voice_retries += 1
                         self._voice_retry_pending = False
@@ -3530,7 +3526,7 @@ class MainWindow(QMainWindow):
                     if self.voice is not None:
                         self.voice.cancel_response()
                     self._assistant_live = False
-                    self._set_voice_status("Hex has the microphone")
+                    self._set_voice_status("Microphone in use")
                 else:
                     self._assistant_live = True
                     self._append_voice("assistant", "")
@@ -3555,7 +3551,7 @@ class MainWindow(QMainWindow):
                     self._status("Loki cut off mid-thought; asking again.")
                     continue
                 if self.hex_mic_busy:
-                    self._set_voice_status("Hex has the microphone")
+                    self._set_voice_status("Microphone in use")
                 else:
                     self._update_last_assistant(text)
                     self._set_voice_status("Speaking…")
@@ -3576,7 +3572,7 @@ class MainWindow(QMainWindow):
                 if self.hex_mic_busy:
                     if self.voice is not None:
                         self.voice.cancel_response()
-                    self._set_voice_status("Hex has the microphone")
+                    self._set_voice_status("Microphone in use")
                 else:
                     self._set_voice_status("Hearing you…")
             elif kind == "done":
@@ -3808,8 +3804,8 @@ class MainWindow(QMainWindow):
                 and not getattr(self.voice, "_push", False)
                 and text in ("Listening", "Voice connected")):
             display = "Push to talk · hold Super+Space"
-        if self.hex_mic_busy and text in ("Listening", "Voice connected"):
-            display = "Hex has the microphone"
+        if self.hex_mic_busy and text.startswith(("Listening", "Voice connected", "Push to talk")):
+            display = "Microphone in use"
         elif self.manual_muted and text in ("Listening", "Voice connected"):
             display = "Microphone muted"
         self.voice_status.setText(display)
@@ -3834,7 +3830,7 @@ class MainWindow(QMainWindow):
         if error:
             return "error"
         lowered = text.lower()
-        if "hex has the microphone" in lowered:
+        if "microphone in use" in lowered:
             return "muted"
         if "error" in lowered or "failed" in lowered or "closed" in lowered:
             return "error"
@@ -3877,8 +3873,8 @@ class MainWindow(QMainWindow):
             return "○ Haru unloaded"
         if "waking haru" in lowered:
             return "○ Waking Haru…"
-        if "hex has the microphone" in lowered:
-            return "○ Hex has mic"
+        if "microphone in use" in lowered:
+            return "○ Mic in use"
         if lowered.startswith("push to talk"):
             return "○ Hold Super+Space"
         if "transcribing" in lowered:
@@ -4146,10 +4142,10 @@ class MainWindow(QMainWindow):
                 if action == "muted" and self.voice is not None and self.voice.running:
                     desired = bool(event.get("value"))
                     if self.hex_mic_busy:
-                        self._set_voice_status("Hex has the microphone")
+                        self._set_voice_status("Microphone in use")
                         self._append_voice(
                             "system",
-                            "Hex has the microphone; Loki is already paused.",
+                            "Microphone in use; Loki is already paused.",
                         )
                     else:
                         self.manual_muted = desired
@@ -4158,7 +4154,7 @@ class MainWindow(QMainWindow):
                             "system",
                             "Microphone muted." if desired else "Microphone live.",
                         )
-            elif kind == "hex_mic":
+            elif kind == "mic_handoff":
                 self._on_hex_mic(bool(event.get("busy")))
             elif kind == "voice_profile":
                 self._voice_switching = False

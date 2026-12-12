@@ -128,6 +128,34 @@ def test_exact_transcript_interval_not_timestamp():
     assert client.request_result('A','msg_missing')['state'] == 'queued'
 
 
+def test_worker_result_waits_for_matching_background_findings():
+    client = OpenCodeClient('http://unused', '')
+    rows = [
+        {'id': 'request', 'type': 'user'},
+        {'type': 'assistant', 'time': {'completed': 1}, 'content': [
+            {'type': 'tool', 'name': 'subagent', 'state': {
+                'metadata': {'sessionID': 'child', 'status': 'running'}}},
+            {'type': 'text', 'text': 'I started the investigation.'},
+        ]},
+        {'type': 'idle'},
+        {'type': 'synthetic', 'metadata': {'source': 'subagent', 'childID': 'unrelated'}},
+        {'type': 'assistant', 'time': {'completed': 1}, 'text': 'An unrelated answer.'},
+        {'type': 'idle'},
+    ]
+    client._json = lambda *a, **k: {'data': list(reversed(rows))}
+    assert client.request_result('A', 'request')['state'] == 'running'
+    rows.extend([
+        {'type': 'synthetic', 'metadata': {'source': 'subagent', 'childID': 'child'}},
+        {'id': 'answer', 'type': 'assistant', 'time': {'completed': 1},
+         'text': 'Bifrost is installed and running as a local inference gateway.'},
+        {'type': 'idle'},
+    ])
+    assert client.request_result('A', 'request') == {
+        'state': 'done', 'message_id': 'answer',
+        'text': 'Bifrost is installed and running as a local inference gateway.',
+    }
+
+
 @pytest.mark.parametrize(("text", "accepted"), [
     ("we were ta", False),
     ("Yes I want you to implement that", True),
@@ -205,6 +233,25 @@ def test_consult_request_tells_the_worker_to_answer_not_change_code(tmp_path):
     backend = WebBackend(Client(), tmp_path / 'state.sqlite')
     instruction = backend._worker_instruction('A', 'turn', 'Yes, so you should ask the main agent.')
     assert 'not to change code' in instruction
+
+
+def test_local_installation_question_dispatches_on_the_first_turn(tmp_path, monkeypatch):
+    _deferred(monkeypatch)
+
+    class LocalClient(Client):
+        def get_session(self, sid):
+            return SimpleNamespace(id=sid, title='New session', provider='bifrost-local')
+
+    client = LocalClient()
+    backend = WebBackend(client, tmp_path / 'state.sqlite')
+    generation = backend.select('desktop', 'A')
+    question = 'What is Bifrost on this machine, and is it installed here?'
+    backend.submit('desktop', 'A', generation, 'turn', question, 'chat')
+    backend._converse('desktop', 'A', generation, 'turn', question)
+    assert len(client.calls) == 1
+    _, instruction, _ = client.calls[0]
+    assert question in instruction and 'read-only' in instruction and 'Do not delegate' in instruction
+    assert backend.history('A')[0]['state'] == 'accepted'
 
 
 def test_second_action_is_refused_while_one_is_in_flight(tmp_path):
@@ -415,39 +462,38 @@ def test_stale_queued_request_stops_looking_pending(tmp_path, monkeypatch):
     assert 'cannot confirm' in row['result']
 
 
-def test_worker_facts_are_cached_and_used_as_context(tmp_path, monkeypatch):
+def test_first_voice_topic_names_the_session_without_opening_a_worker_turn(tmp_path, monkeypatch):
     _deferred(monkeypatch)
-    facts = []
 
-    class FactClient(Client):
+    class NewClient(Client):
+        title = 'New session'
+
         def get_session(self, sid):
-            return SimpleNamespace(id=sid, title='Pong', busy=False, provider='bifrost-local')
+            return SimpleNamespace(id=sid, title=self.title, busy=False, provider='bifrost-local')
 
         def prompt(self, sid, text, **kw):
-            facts.append(('asked', text[:30]))
-            return {'id': kw['message_id']}
+            pytest.fail('A conversational turn must not prompt the worker.')
 
         def recent_text_messages(self, sid, limit):
-            from types import SimpleNamespace as NS
-            return [NS(role='assistant', created=(time.time() + 1) * 1000,
-                       text='Grow orb\nSmall ball\nFireball')]
+            return []
 
-    seen = {}
+        def rename_session(self, sid, title):
+            self.title = title
+
     def respond(text, title, history, context, *, voice='bm_fable'):
-        seen['context'] = context
-        return {'route': 'chat', 'speech': 'ok', 'request': ''}
+        return {'route': 'chat', 'speech': 'ok', 'request': '', 'title': 'Pong power-up ideas'}
 
-    backend = WebBackend(FactClient(), tmp_path / 'state.sqlite',
+    client = NewClient()
+    backend = WebBackend(client, tmp_path / 'state.sqlite',
                          conversation=SimpleNamespace(respond=respond))
-    backend.refresh_facts('A')
-    assert facts, 'the worker must be asked once'
-    backend._settle_facts()
-    assert 'Fireball' in backend.facts('A')
     gen = backend.select('desktop', 'A')
     backend.submit('desktop', 'A', gen, 'q', 'Any more ideas for our game?', 'chat')
     backend._converse('desktop', 'A', gen, 'q', 'Any more ideas for our game?')
-    blob = ' '.join(item['text'] for item in seen['context'])
-    assert 'Already implemented' in blob and 'Fireball' in blob
+    assert client.title == 'Pong power-up ideas'
+    client.title = 'My manually edited title'
+    backend.submit('desktop', 'A', gen, 'r', 'What about a timer?', 'chat')
+    backend._converse('desktop', 'A', gen, 'r', 'What about a timer?')
+    assert client.title == 'My manually edited title'
 
 
 def test_second_work_request_is_not_sent_while_one_is_running(tmp_path, monkeypatch):

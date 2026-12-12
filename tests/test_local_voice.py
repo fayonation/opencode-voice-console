@@ -621,6 +621,27 @@ def test_check_in_is_skipped_when_reply_is_already_available(monkeypatch):
     assert v._play.empty()
 
 
+def test_worker_readback_waits_until_hex_releases_the_microphone():
+    backend = Backend()
+    v, _, _ = voice(Audio(), backend)
+    spoken = []
+    v._say = spoken.append
+    v.set_hex_busy(True)
+    reads = 0
+
+    def history(session):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            assert not spoken
+            v.set_hex_busy(False)
+        return [{'id': 'turn', 'state': 'done', 'route': 'action', 'result': 'The actual answer.'}]
+
+    backend.history = history
+    v._watch('A', 'turn')
+    assert spoken == ['The actual answer.']
+
+
 def test_streaming_engine_buffers_before_playback():
     first_chunk = threading.Event()
     finish_synthesis = threading.Event()
@@ -747,6 +768,10 @@ def test_fast_readback_uses_worker_result_without_model_round_trip(monkeypatch):
     monkeypatch.setattr("opencode_voice_console.backend_link._post", unexpected_post)
     result = "**Done.** Both paddles can collect orbs. " + "The full details stay in the card. " * 20
     assert HttpBackend(fast_readback=True).gist("A", "turn", result) == "Done. Both paddles can collect orbs."
+    answer = ("Yes — Bifrost is the local LLM gateway running on this machine, and it is both "
+              "installed and currently up as a user service.")
+    result = answer + " The rest of the response describes the installer, process, configuration and exact routing."
+    assert HttpBackend(fast_readback=True).gist("A", "turn", result) == answer
 
 
 def test_streaming_client_resamples_16k_to_the_engine_rate():
@@ -833,54 +858,71 @@ def test_a_fragment_is_logged_as_a_fragment_not_a_lost_utterance():
     assert decisions == ['fragment'], decisions
 
 
-def test_push_to_talk_does_not_send_early_on_a_pause_and_sends_everything_on_release():
-    """A 22 s hold was cut at the first pause and the rest was lost."""
+@pytest.mark.parametrize("streaming", [False, True])
+def test_push_to_talk_does_not_send_early_on_a_pause_and_sends_everything_on_release(streaming):
     import time as _time
 
-    class LongAudio(Audio):
-        def __init__(self):
-            super().__init__()
-            self.texts = ['Okay, okay. So let', 'Okay, okay. So let us change the paddle speed.']
+    blocks = [loud()] * 12 + [quiet()] * 70 + [loud()] * 12 + [quiet()] * 20
+    transcribed = []
 
+    class LongAudio(Audio):
         def transcribe(self, pcm, final):
-            # Only the forced (release) pass sees the whole thought.
-            if final:
-                return {'complete': True, 'text': self.texts[1]}
-            return {'complete': True, 'text': self.texts[0]}
+            transcribed.append((len(pcm), final))
+            return {'complete': True, 'text': 'Let us change the paddle speed.'}
 
     audio, backend = LongAudio(), Backend()
     v, _, _ = voice(audio, backend)
     v._trace = lambda message: None
+    v.streaming_asr_url = "ws://localhost:8083/v1/realtime" if streaming else ""
     v.set_mode('ptt')
     v.push_start()
 
     class HeldFrames:
-        """Speech, a long pause (2 s), more speech, then release."""
-        blocks = iter([loud()] * 12 + [quiet()] * 70 + [loud()] * 12 + [quiet()] * 20)
-        frame_time = _time.monotonic() - 30
-
-        released = False
-        tail = 0
+        index = 0
 
         def get(self, timeout):
-            block = next(self.blocks, None)
-            if block is None:
-                if not self.released:
-                    # In the app the key release arrives on another thread.
-                    self.released = True
-                    threading.Thread(target=v.push_stop, daemon=True).start()
-                self.tail += 1
-                if self.tail > 12:
-                    v._stop.set()
-                    raise queue.Empty
-                block = quiet()
-            self.frame_time += .03
-            return block, self.frame_time
+            self.index += 1
+            if self.index == 50:
+                v.finish_now()
+            if self.index <= len(blocks):
+                assert not transcribed and not backend.submitted
+                block = blocks[self.index - 1]
+                captured_at = _time.monotonic()
+                if self.index == len(blocks):
+                    # The last in-hold frame may still be queued at release.
+                    v.push_stop()
+                return block, captured_at
+            if self.index == len(blocks) + 1:
+                return loud(), v._released_at + .04  # after release: exclude it
+            v._stop.set()
+            raise queue.Empty
 
-    v._loop(HeldFrames())
+    v._listen(HeldFrames())
+    assert transcribed == [(2 * sum(map(len, blocks)), True)]
     assert [turn['text'] for turn in backend.submitted] == [
-        'Okay, okay. So let us change the paddle speed.'
+        'Let us change the paddle speed.'
     ], 'one turn, sent on release, with the complete text'
+
+
+def test_recognition_result_is_discarded_after_a_microphone_handoff():
+    state = (False, 1)
+
+    class InterruptedAudio(Audio):
+        def transcribe(self, pcm, final):
+            nonlocal state
+            # The other app acquired and released the mic while ASR was in flight.
+            state = (False, 3)
+            return {'complete': True, 'text': 'This is from the old microphone stream.'}
+
+    audio, backend = InterruptedAudio(), Backend()
+    v, _, _ = voice(audio, backend)
+    v._microphone_state = lambda: state
+    v._stream_epoch = 1
+    bound = {'session': 'A', 'generation': 'G'}
+    assert not v._examine(bound, [loud()], force=True)
+    assert not v._capturing()
+    v._dispatch(bound, 'A stale recogniser event')
+    assert not backend.submitted
 
 
 def test_nothing_is_spoken_while_the_key_is_held():

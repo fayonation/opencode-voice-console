@@ -302,8 +302,10 @@ def spoken_gist(text: str, sentences: int = 2, limit: int = 200) -> str:
     `limit` keeps a wordy reply to ~10 s of speech; two long sentences ran 18 s.
     """
     parts = SENTENCE_SPLIT_RE.split(sanitize_for_speech(text, limit=600))
-    gist = " ".join(p for p in parts[:sentences] if p.strip())
-    if len(gist) > limit:
-        gist = gist[:limit].rsplit(" ", 1)[0].rstrip(",;:") + "…"
+    gist = ""
+    for sentence in parts[:sentences]:
+        candidate = f"{gist} {sentence}".strip()
+        if len(candidate) > limit:
+            return gist or candidate[:limit].rsplit(" ", 1)[0].rstrip(",;:") + "…"
+        gist = candidate
     return gist
-

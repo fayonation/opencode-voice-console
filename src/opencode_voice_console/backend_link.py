@@ -6,6 +6,7 @@ the same requests the browser client makes; nothing about it is web-specific.
 """
 from __future__ import annotations
 
+import array
 import base64
 import io
 import json
@@ -16,6 +17,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import wave
+
+import requests
 
 from .voices import ACK_TEXT, DEFAULT_SPEED, LFM3_DEFAULT_VOICE, LUNA_VOICE
 
@@ -174,9 +177,8 @@ class QwenAudio(HttpAudio):
 class Lfm3Audio(HttpAudio):
     """Plan B: LFM3-Audio on llama.cpp, with its British English voices.
 
-    V1 recognition and OpenCode routing stay; only spoken output changes.
-    The server is warmed by scripts/lfm3-serve.sh so the first sentence is not
-    paying the model's load time.
+    Live uses Nemotron's streaming recogniser; a held recording uses the
+    same engine's batch transcription endpoint after release.
     """
 
     URL = "http://127.0.0.1:8082/v1/audio/speech"
@@ -185,6 +187,23 @@ class Lfm3Audio(HttpAudio):
     def __init__(self, voice: str = LFM3_DEFAULT_VOICE) -> None:
         self.voice = voice
         self._acks: dict[tuple[float, str, str], bytes] = {}
+
+    def transcribe(self, pcm: bytes, final: bool) -> dict:
+        samples = array.array("f")
+        samples.frombytes(pcm)
+        wav = io.BytesIO()
+        with wave.open(wav, "wb") as handle:
+            handle.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            handle.writeframes(array.array("h", (
+                max(-32768, min(32767, round(sample * 32768))) for sample in samples
+            )).tobytes())
+        stream_url = os.environ.get("LOKI_STREAMING_ASR_URL", "ws://127.0.0.1:8083/v1/realtime")
+        origin = stream_url.replace("ws", "http", 1).split("/v1/")[0]
+        response = requests.post(f"{origin}/v1/audio/transcriptions",
+                                 files={"file": ("hold.wav", wav.getvalue(), "audio/wav")},
+                                 timeout=120)
+        response.raise_for_status()
+        return {"complete": True, "text": str(response.json().get("text") or "")}
 
     def _payload(self, text: str, *, stream: bool = False) -> bytes:
         language, _, gender = self.voice.partition(":")
@@ -326,7 +345,7 @@ class HttpBackend:
         if self.fast_readback:
             from .prompts import spoken_gist
 
-            return spoken_gist(result, limit=140)
+            return spoken_gist(result, limit=180)
         try:
             return str(_post("/api/gist", {"session": session, "turn_id": turn_id})["text"])
         except BackendError:

@@ -1,22 +1,26 @@
 #!/bin/sh
-# This branch's desktop launcher. Raises this checkout's window, or starts
-# its own service. It does not start opencode-voice-console.service: that
-# unit stays the main-branch configuration.
+# Open the current Loki plan from the desktop shortcut, defaulting to Plan D.
 set -e
 REPO=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-set -a
-# shellcheck disable=SC1091
-. "$REPO/scripts/haru-voice.env"
-set +a
 
-systemctl --user start opencode-voice-console-haru.service >/dev/null 2>&1 || true
+plan=d
+for candidate in b c d; do
+  if systemctl --user is-active --quiet "loki-plan-$candidate-desktop.service" ||
+     systemctl --user is-active --quiet "loki-plan-$candidate-web.service"; then
+    plan=$candidate
+    break
+  fi
+done
+
+systemctl --user start "loki-plan-$plan-desktop.service"
 i=0
 while [ "$i" -lt 40 ]; do
-  if "$REPO/scripts/run.sh" --show >/dev/null 2>&1; then
+  if bash "$REPO/scripts/loki-desktop.sh" "$plan" --show; then
     exit 0
   fi
   i=$((i + 1))
   sleep 0.2
 done
 
-exec "$REPO/scripts/run.sh"
+echo "Loki Plan $plan desktop did not open. Check loki-plan-$plan-desktop.service." >&2
+exit 1

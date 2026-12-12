@@ -8,83 +8,30 @@ Everything on the voice path runs on this machine. OpenCode sessions keep
 their own models, tools and permission model; the voice layer only binds an
 utterance to one session, forwards it verbatim, and narrates what happened.
 
-## Plan D — this branch (`feat/plan-d-shared-qwen`)
+## Loki Plans B, C and D
 
-Loki speaks with Kokoro, hears with Parakeet, and uses the resident Qwen4
-through local admission for short voice turns with thinking off. The intended
-two-slot trial shares that same instance with the coding worker. The desktop
-doesn't start or reconfigure Qwen4; see [BRANCH.md](BRANCH.md) for the slot
-preflight and distinction between the running smoke test and the two-slot trial.
+The desktop shortcut opens the active plan, defaulting to D. Open **Plan · X**
+in either layout and choose **Load plan** to switch engines and reopen the same
+interface. **Stop plan** stops that plan. The dialog keeps a copyable switch log.
 
-```bash
-systemctl --user start loki-plan-d-desktop.service
-bash scripts/loki-plan-d.sh desktop --show
-```
+| Plan | Recognition | Speech | Voice conversation | Backend |
+|---|---|---|---|---|
+| B | Nemotron + Silero | LFM3-Audio | Private CPU LFM3-1.7B | `8792` |
+| C | Parakeet | Kokoro | Same private CPU LFM3-1.7B | `8793` |
+| D | Parakeet | Kokoro | Resident Qwen4 through local admission | `8794` |
 
-Click **Start voice** to open the mic. Plan D has its own backend on `8794`.
+Both layouts share **Off**, **Live** and **Push to talk**. Live detects speech
+pauses. Hold **Super+Space** or the on-screen PTT button to keep a single turn
+open; release sends it. The desktop yields the mic to Hex or another known
+PipeWire microphone client and discards any interrupted turn.
 
-Every plan also lists in the window's **Plan · X** button: switch the whole
-stack to another plan in one go, load one plan's services without closing the
-current one, or stop a plan. Each step's output is kept in a log with a
-**Copy log** button for pasting errors back to an agent.
+Both session pickers put **New session** first and order conversations by last
+activity. New sessions use the local coding worker and acquire a title from
+the first substantive request. Selecting a session does not dispatch work.
 
-## Plan C — separate trial (`feat/plan-c-hybrid-voice`)
-
-The desktop uses warm **Kokoro-82M** for continuous playback, **Parakeet TDT**
-with Silero/Smart Turn for recognition, and Plan B's private **LFM3-1.7B** voice
-brain. It has its own backend on port `8793`, turn history and desktop instance.
-The existing audio service on `8791` and voice brain on `8084` are reused.
-
-Start or raise the installed desktop with:
-
-```bash
-systemctl --user start loki-plan-c-desktop.service
-bash scripts/loki-plan-c.sh desktop --show
-```
-
-Click **Start voice** to open the mic. See [BRANCH.md](BRANCH.md) for the service
-layout and benchmark results.
-
-## Plan B — separate trial (`feat/plan-b-duplex-voice`)
-
-`main` remains **V1**: Kokoro speech, Parakeet recognition, gateway intent. This
-branch keeps V1's session binding, routing, worker watch and UI, and replaces
-the voice path with local engines that fit this machine:
-
-| Role | Service | Port | Model |
-|---|---|---|---|
-| Speaks | `loki-plan-b-tts.service` | 8082 | LFM3-Audio-2B Q8 (llama.cpp, CPU), streaming PCM |
-| Hears | `loki-plan-b-asr.service` | 8083 | Nemotron 3.5 streaming ASR + Silero VAD (speech.cpp) |
-| Thinks | `loki-plan-b-chat.service` | 8084 | LFM3-1.7B-heretic Q4, JSON-schema output, one slot |
-| Orchestrates | `loki-plan-b-web.service` | 8792 | this branch's backend, its own SQLite state |
-
-The coding worker stays on the shared 35B model; the 1.7B exists so worker
-generation cannot starve conversation.
-
-```bash
-export VOICE_TALKER=local LOKI_LFM3_TTS=1 LOKI_STREAMING_ASR=1 \
-       LOKI_BACKEND_URL=http://127.0.0.1:8792 LOKI_CHAT_URL=http://127.0.0.1:8084 \
-       VOICE_INSTANCE=opencode-voice-console-plan-b
-.venv/bin/python -m opencode_voice_console --full
-```
-
-Key behaviours: turn-taking follows the recogniser (not a timer); a trailing-off
-utterance is held, judged by the voice brain, and combined with what follows;
-filler-only speech is never sent; one worker action at a time; late receipts
-settle truthfully; status/repeat/identity never call a model; Hex keeps the mic
-when it dictates.
-
-The header exposes every engine with Reload/Stop (`All` opens the full panel
-with Load/Reload/Stop, debug-data size and cleanup). A wave and an utterance
-strip above the conversation show what was heard and what happened to it, and
-the speed badge reports the thinking model's tokens/s.
-
-Debug trail (local only, pruned automatically): utterance WAVs in
-`~/.local/state/opencode-voice-console/audio/YYYYMMDD/` kept **2 days**,
-`transcripts.log` and `voice-debug.log` trimmed to **2 MB**, turn records
-**30 days**.
-
-Full configuration, measurements and known limits: **`BRANCH.md`**.
+See [Architecture and audit](docs/ARCHITECTURE.md) for the shared code,
+deployment, and development workflow, and [branch notes](BRANCH.md) for
+experiment history and performance measurements.
 
 > The sections below describe **V1 on `main`** (ConvFill/Kokoro, Haru
 > experiments). They are kept for reference and are not the running setup on
@@ -242,7 +189,7 @@ the original unit is preserved as `s2s-agent.service.voice-backup`.
 `VOICE_TALKER=legacy` restores the LFM3 concierge path unchanged. Wiring it
 into the unit and restarting is enough — no code changes.
 
-## Architecture
+## Legacy V1 architecture
 
 ```text
 ┌───────────────────────────────────────────────┐

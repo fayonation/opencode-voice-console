@@ -11,7 +11,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
-from .opencode import OpenCodeClient, load_password
+from .mic_handoff import MicrophoneWatcher
+from .opencode import LOCAL_WORKER_MODEL, OpenCodeClient, load_password
 from .voices import ACK_TEXT
 from .web_backend import WebBackend
 
@@ -37,27 +38,11 @@ def ack_wav(audio, voice: str, speed: float, kind: str = 'action') -> bytes:
 
 
 def make_handler(backend, audio=None):
-    import queue
-    from .hex_mic import HexMicWatcher
-    probe = HexMicWatcher(queue.Queue(), threading.Event())
-    hex_state = {'busy': True, 'epoch': 0}
-    def watch_hex():
-        while True:
-            # Treat a failed status probe as unavailable, not permission to listen.
-            import subprocess
-            from .hex_mic import capture_is_active
-            try:
-                result = subprocess.run([probe.hex_path, 'status', '--json'], capture_output=True, text=True, timeout=1)
-                if result.returncode:
-                    raise RuntimeError('Hex status unavailable')
-                busy = capture_is_active(json.loads(result.stdout))
-            except Exception:
-                busy = True
-            if busy:
-                hex_state['epoch'] += 1
-            hex_state['busy'] = busy
-            time.sleep(.15)
-    threading.Thread(target=watch_hex, daemon=True).start()
+    # Browser capture lives outside this process; only the explicit Hex signal
+    # applies here. Otherwise the browser's own stream would count as a conflict.
+    mic = MicrophoneWatcher(None, threading.Event())
+    if audio is not None:
+        mic.start()
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass  # No utterances, session IDs or credentials in access logs.
@@ -87,7 +72,8 @@ def make_handler(backend, audio=None):
                 if url.path == '/api/voices':
                     return self.send({'voices': audio.voices() if audio else []})
                 if url.path == '/api/hex':
-                    return self.send(dict(hex_state))
+                    busy, epoch = mic.state
+                    return self.send({'busy': busy, 'epoch': epoch})
                 if url.path == '/api/thinker':
                     from .local_conversation import LocalConversation
                     try:
@@ -160,21 +146,20 @@ def make_handler(backend, audio=None):
                         raise ValueError('Conversation adapter disabled.')
                     return self.send({'text': backend.conversation.gist(row['result'], backend.client.get_session(data['session']).title)})
                 if self.path == '/api/new-session':
-                    from .local_conversation import LocalConversation
-                    info = backend.client._json('POST', '/api/session', json={'title': 'Loki conversation', 'model': {'providerID': 'bifrost-local', 'id': LocalConversation.model_id().split('/', 1)[-1]}})['data']
-                    return self.send({'id': info['id']})
+                    session = backend.client.create_session(model=LOCAL_WORKER_MODEL)
+                    return self.send({'id': session.id})
                 if self.path == '/api/vad':
-                    if audio is None or hex_state['busy']:
+                    if audio is None or mic.state[0]:
                         return self.send({'speech': False})
                     return self.send({'speech': audio.has_speech(base64.b64decode(data['pcm'], validate=True))})
                 if self.path == '/api/transcribe':
-                    if hex_state['busy']:
+                    busy, capture_epoch = mic.state
+                    if busy:
                         raise ValueError('Hex has the microphone; utterance discarded.')
-                    capture_epoch = hex_state['epoch']
                     if audio is None:
                         raise ValueError('CPU audio adapter is not loaded.')
                     result = audio.transcribe(base64.b64decode(data['pcm'], validate=True), bool(data.get('final')))
-                    if hex_state['busy'] or hex_state['epoch'] != capture_epoch:
+                    if mic.state != (False, capture_epoch):
                         raise ValueError('Hex used the microphone during recognition; utterance discarded.')
                     return self.send(result)
                 if self.path == '/api/ack':

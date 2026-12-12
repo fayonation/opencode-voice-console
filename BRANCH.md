@@ -1,5 +1,9 @@
 # Loki — voice experience recovery and experiment plan
 
+The current shared desktop and backend contract lives in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The sections below retain the
+experiment history and measurements.
+
 ## Plan D — one Qwen4 (`feat/plan-d-shared-qwen`)
 
 Plan D keeps Plan C's Kokoro and Parakeet audio service on `8791`. The desktop
@@ -58,9 +62,9 @@ window listing Plans B, C and D with their state, and two actions per plan:
   start this plan's units, then open its window.
 - **Stop plan** — stop this plan's services and its window.
 
-All three desktop units run `scripts/loki-desktop.sh` with their plan letter
-via a `shared-desktop.conf` drop-in. They share the desktop code and preferences
-while keeping separate backends and conversation databases. Plans B and C
+All three desktop and backend units run the same checkout via
+`scripts/loki-plan.sh`. They share code and desktop preferences while
+keeping separate backend processes and conversation databases. Plans B and C
 share the private chat engine on `8084`, so switching between them keeps it
 warm. Systemd conflicts stop the previous plan's exclusive units.
 

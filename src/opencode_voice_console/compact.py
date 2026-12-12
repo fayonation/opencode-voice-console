@@ -340,6 +340,7 @@ class SessionCombo(QComboBox):
         height = min(260, max(140, row * 7 + frame + 10))
         popup.setFixedSize(width, height)
         view.setFixedSize(width - frame, height - frame)
+        view.scrollToTop()
         screen = self.screen()
         if screen is not None:
             area = screen.availableGeometry()

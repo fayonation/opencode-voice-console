@@ -1,7 +1,6 @@
 #!/bin/sh
 set -e
 REPO=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-"$REPO/scripts/install-service.sh"
 if [ -x "$REPO/.venv/bin/python" ]; then
   "$REPO/.venv/bin/python" "$REPO/scripts/install-icon.py" || true
 else

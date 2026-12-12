@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 import wave
+from collections import deque
 from pathlib import Path
 
 from .housekeeping import STATE
@@ -25,6 +26,8 @@ from .housekeeping import STATE
 SAMPLE_RATE = 16000
 FRAME = 480  # 30 ms
 OUTPUT_RATE = 24000
+# Keep the handoff probe ahead of any frames delivered to a recogniser.
+MIC_HANDOFF_DELAY = .36
 HEARD_PAUSE_BYTES = int(SAMPLE_RATE * 2 * .35)
 # The first endpoint check must not fire on a breath inside a sentence. A
 # 0.35 s pause is common mid-thought, and every check costs recognition time on
@@ -244,7 +247,7 @@ PUSH_STOP_CUE = _tone(1040, .10) + _tone(700, .12)
 
 class LocalVoice:
     def __init__(self, audio, backend, browser: str, events, session_getter,
-                 voice: str = "bm_fable", speed: float = 1.0):
+                 voice: str = "bm_fable", speed: float = 1.0, microphone_state=None):
         self.audio = audio
         self.backend = backend
         self.browser = browser
@@ -259,6 +262,8 @@ class LocalVoice:
         self._epoch = 0
         self._muted = False
         self._hex_busy = False
+        self._microphone_state = microphone_state or (lambda: (self._hex_busy, 0))
+        self._stream_epoch = None
         self._stream = None
         self._inflight = 0.0
         self._speech_cache: dict[tuple[str, str, float], bytes] = {}
@@ -330,16 +335,21 @@ class LocalVoice:
         # Hex owns the microphone; stop speaking and stop capturing.
         self._hex_busy = bool(busy)
         if busy:
+            self._push = self._ptt_flush = self._finish_now = False
             self.hush()
 
     def finish_now(self) -> None:
         """User says the thought is complete: stop waiting and act on it."""
-        self._finish_now = True
+        if self._mode != "ptt":
+            self._finish_now = True
 
     # -- push to talk ---------------------------------------------
     def push_start(self) -> None:
         """Super is held: say so audibly and start a fresh utterance."""
+        if not self._mic_available():
+            return
         self._push = True
+        self._ptt_flush = False
         self._finish_now = False
         self._hold = None
         self._trace("push to talk: start")
@@ -348,12 +358,13 @@ class LocalVoice:
 
     def push_stop(self) -> None:
         """Super released: end the turn now instead of waiting for silence."""
+        if self._mode == "ptt" and not self._push:
+            return
         self._released_at = time.monotonic()
-        self._push = False
-        if getattr(self, "_mode", "live") == "ptt":
-            self._ptt_flush = True
-        self._trace("push to talk: stop")
         self._finish_now = True
+        self._ptt_flush = self._mode == "ptt"
+        self._push = False
+        self._trace("push to talk: stop")
         self._emit("status", text="Transcribing…" if self._ptt_flush else "Hearing you…")
         self._play.put(("heard", _single((PUSH_STOP_CUE, OUTPUT_RATE)), self._epoch, None))
 
@@ -462,13 +473,21 @@ class LocalVoice:
 
     def set_mode(self, mode: str) -> None:
         """'live' listens continuously; 'ptt' listens only while the key is held."""
-        self._mode = "ptt" if str(mode).lower() == "ptt" else "live"
-        if self._mode == "ptt":
+        mode = "ptt" if str(mode).lower() == "ptt" else "live"
+        if mode != self._mode:
             self._push = False
+            self._ptt_flush = False
+            self._finish_now = False
+            self._hold = None
+            self._mode = mode
+
+    def _mic_available(self) -> bool:
+        busy, epoch = self._microphone_state()
+        return not busy and (self._stream_epoch is None or self._stream_epoch == epoch)
 
     def _capturing(self) -> bool:
         """Whether the microphone is open. Independent of whether Loki may speak."""
-        if self._muted or self._hex_busy:
+        if self._muted or not self._mic_available():
             return False
         if getattr(self, "_mode", "live") == "ptt":
             # Only while the key is held, and until the turn it started is sent.
@@ -481,7 +500,7 @@ class LocalVoice:
         In push-to-talk the microphone is shut after release, but the answer
         still has to be spoken; only mute (or Hex owning the mic) should stop it.
         """
-        return not self._muted and not self._hex_busy
+        return not self._muted and self._mic_available()
 
     def _idle_status(self) -> str:
         if getattr(self, "_mode", "live") == "ptt":
@@ -682,31 +701,45 @@ class LocalVoice:
     def _run(self) -> None:
         import sounddevice as sd
         threading.Thread(target=self._play_loop, daemon=True).start()
-        frames: queue.Queue = queue.Queue()
         started = False
         try:
-            def callback(indata, count, time_info, status):
-                # Translate PortAudio's ADC clock to monotonic time. The
-                # consumer can be behind while it waits on recognition.
-                age = (time_info.currentTime - time_info.inputBufferAdcTime
-                       if time_info.inputBufferAdcTime else count / SAMPLE_RATE)
-                frame_end = time.monotonic() - max(0.0, age - count / SAMPLE_RATE)
-                frames.put((bytes(indata), frame_end))
-            self._stream = sd.RawInputStream(samplerate=SAMPLE_RATE, channels=1,
-                                             dtype="int16", blocksize=FRAME,
-                                             callback=callback)
-            with self._stream:
-                started = True
-                if self._stop.is_set():
-                    return
-                self._emit("status", text="Listening")
-                if self.streaming_asr_url and not self._streaming_ready():
-                    self._emit("status", text="Streaming recogniser is offline; using the local one.")
-                    self.streaming_asr_url = ""
-                if self.streaming_asr_url:
-                    self._loop_streaming(frames)
-                else:
-                    self._loop(frames)
+            while not self._stop.is_set():
+                busy, self._stream_epoch = self._microphone_state()
+                if busy:
+                    self._stop.wait(.05)
+                    continue
+                frames: queue.Queue = queue.Queue()
+                buffered = deque()
+
+                def callback(indata, count, time_info, status):
+                    if not self._mic_available():
+                        buffered.clear()
+                        raise sd.CallbackAbort
+                    if not self._capturing():
+                        buffered.clear()
+                        return
+                    now = time.monotonic()
+                    # Preserve the ADC clock while each frame waits for the handoff probe.
+                    age = (time_info.currentTime - time_info.inputBufferAdcTime
+                           if time_info.inputBufferAdcTime else count / SAMPLE_RATE)
+                    frame_end = now - max(0.0, age - count / SAMPLE_RATE)
+                    buffered.append((bytes(indata), frame_end))
+                    while buffered and now - buffered[0][1] >= MIC_HANDOFF_DELAY:
+                        frames.put(buffered.popleft())
+
+                self._stream = sd.RawInputStream(samplerate=SAMPLE_RATE, channels=1,
+                                                 dtype="int16", blocksize=FRAME,
+                                                 callback=callback)
+                with self._stream:
+                    started = True
+                    if not self._stop.is_set():
+                        self._emit("status", text=self._idle_status())
+                        self._listen(frames)
+                self._stream = None
+                self._recent.clear()
+                self._recent_bytes = 0
+                if not self._mic_available():
+                    self._push = self._ptt_flush = self._finish_now = False
         except Exception as exc:
             logging.getLogger(__name__).exception("Voice capture stopped")
             message = "Voice capture stopped" if started else "Microphone unavailable"
@@ -718,7 +751,26 @@ class LocalVoice:
                     self.streaming.stop()
             self._stream = None
 
-    def _loop(self, frames: queue.Queue) -> None:
+    def _listen(self, frames: queue.Queue) -> None:
+        while not self._stop.is_set() and self._mic_available():
+            if not self.streaming_asr_url:
+                self._loop(frames)
+            elif self._mode == "ptt":
+                # Only Live feeds the recogniser frame by frame. A hold is
+                # recorded locally and recognised as a single clip on release.
+                self._loop(frames, ptt_only=True)
+            elif not self._streaming_ready():
+                self._emit("status", text="Streaming recogniser is offline; using the local one.")
+                self.streaming_asr_url = ""
+            elif self._mode == "live":
+                try:
+                    self._loop_streaming(frames)
+                finally:
+                    if self.streaming is not None:
+                        self.streaming.stop()
+                        self.streaming = None
+
+    def _loop(self, frames: queue.Queue, *, ptt_only: bool = False) -> None:
         preroll: list[bytes] = []
         preroll_bytes = 0
         clip: list[bytes] = []
@@ -727,16 +779,22 @@ class LocalVoice:
         needs_final_check = False
         final_check_done = False
         bound = None
-        while not self._stop.is_set():
+        while (not self._stop.is_set() and self._mic_available()
+               and (not ptt_only or self._mode == "ptt")):
             try:
                 block, frame_end = frames.get(timeout=.2)
             except queue.Empty:
                 if self._finish_now:
+                    if (self._ptt_flush and self._stream_epoch is not None
+                            and time.monotonic() - self._released_at < MIC_HANDOFF_DELAY):
+                        continue
                     # The release must still close the turn if the microphone
                     # has gone quiet (device hiccup, sleep, unplugged).
                     block, frame_end = bytes(FRAME * 2), time.monotonic()
                 else:
                     continue
+            if ptt_only and self._mode != "ptt":
+                return
             if not self._capturing():
                 preroll.clear(); preroll_bytes = 0
                 clip.clear(); clip_bytes = 0
@@ -746,7 +804,28 @@ class LocalVoice:
             # Push to talk does not need a speech detector to know that a turn
             # is happening: the key says so. Collect every frame while it is
             # held, so a quiet VAD decision can never swallow the turn.
-            if getattr(self, "_mode", "live") == "ptt" and self._push:
+            if self._mode == "ptt":
+                if self._ptt_flush and not self._push and frame_end >= self._released_at:
+                    self._finish_now = False
+                    # The last PortAudio frame can straddle the key release.
+                    # Keep its in-hold samples without recording after release.
+                    held_bytes = len(block) - 2 * math.ceil((frame_end - self._released_at) * SAMPLE_RATE)
+                    if held_bytes > 0 and bound is not None:
+                        clip.append(block[:held_bytes])
+                        clip_bytes += held_bytes
+                    if bound is not None and clip_bytes >= 8000:
+                        bound["released_at"] = self._released_at
+                        text = self._examine(bound, clip, force=True, trust_release=True)
+                        if text:
+                            self._dispatch(bound, text)
+                        else:
+                            self._report_unsubmitted(bound, keep_listening=False)
+                    else:
+                        self._emit("status", text="Didn't hear anything")
+                        self._trace('push to talk: no speech in the held turn')
+                    self._ptt_flush = False
+                    clip.clear(); clip_bytes = 0; bound = None
+                    continue
                 level = _rms(block)
                 # The live loop feeds the level meter and the rolling buffer;
                 # push to talk should look and behave the same while held.
@@ -785,15 +864,11 @@ class LocalVoice:
                                 f'peak={self._ptt_peak:.3f} bytes={clip_bytes}')
                 continue
 
-            # A hold that never produced a turn still has to close: otherwise
-            # push to talk stays listening and the next hold is ignored.
             if self._finish_now and bound is None:
                 self._finish_now = False
-                self._ptt_flush = False
                 self._hold = None
                 preroll.clear(); preroll_bytes = 0
                 self._emit("status", text="Didn't hear anything")
-                self._trace('push to talk: no speech in the held turn')
                 continue
             self._recent.append(block)
             self._recent_bytes += len(block)
@@ -874,31 +949,19 @@ class LocalVoice:
                 self._finish_now = False
                 self._hold = None
                 if clip_bytes >= 8000 and bound is not None:
-                    if self._ptt_flush:
-                        bound["released_at"] = self._released_at
-                    # The key release is the finished signal: send what was
-                    # heard rather than second-guessing its ending.
                     text = self._examine(bound, clip, force=True, trust_release=True)
                     if text:
                         self._dispatch(bound, text)
                     else:
                         self._report_unsubmitted(bound, keep_listening=False)
                 else:
-                    # The key went down and up with nothing usable in between.
-                    # Say so, and close the microphone: a held turn must never
-                    # leave push to talk listening.
                     self._emit("status", text="Didn't hear anything")
-                    self._trace('push to talk: no speech in the held turn')
                 clip.clear(); clip_bytes = 0; bound = None
                 silence = 0
-                self._ptt_flush = False
                 continue
             endpoint_pause = FINAL_PAUSE_BYTES if needs_final_check else FIRST_CHECK_PAUSE_BYTES
-            # Held-to-talk: silence is a pause, not the end. Only the release
-            # (or the hard 55 s cap) closes the turn, so nothing is sent early
-            # and no reply can talk over the speaker.
-            if (getattr(self, "_mode", "live") != "ptt"
-                    and self._hold is None and not final_check_done
+            # Only Live reaches this endpoint check. A hold closes on release.
+            if (self._hold is None and not final_check_done
                     and silence >= endpoint_pause and clip_bytes >= 8000):
                 outcome = self._examine(bound, clip, force=needs_final_check)
                 if bound["endpoint_issue"] == "error":
@@ -999,12 +1062,14 @@ class LocalVoice:
         segment: list[bytes] | None = None
         pending_audio: list[str] = []
         self._prune_audio()
-        while not self._stop.is_set():
+        while not self._stop.is_set() and self._mic_available() and self._mode == "live":
             # Microphone first: the engine hears every frame, silence included.
             try:
                 block, frame_end = frames.get(timeout=.05)
             except queue.Empty:
                 block = None
+            if self._mode != "live" or not self._mic_available():
+                return
             if block is not None:
                 level = _rms(block)
                 rolling.append(block)
@@ -1070,7 +1135,7 @@ class LocalVoice:
                     self._dispatch(held["bound"], held["text"])
                 bound, held = None, None
             # Then whatever the engine reported since the last frame.
-            while True:
+            while self._mic_available():
                 try:
                     event = asr_events.get_nowait()
                 except queue.Empty:
@@ -1243,6 +1308,8 @@ class LocalVoice:
             self._emit("status", text=f"Recognition failed: {exc}")
             self._emit("done")
             return ""
+        if not self._mic_available():
+            return ""
         text = str(result.get("text") or "").strip()
         complete = bool(result.get("complete"))
         unfinished = looks_unfinished(text, allow_unpunctuated_reference=True)
@@ -1293,7 +1360,7 @@ class LocalVoice:
         self._play.put(("heard", _single(HEARD_CUE), self._epoch, timing))
 
     def _dispatch(self, bound, text: str) -> None:
-        if not self._capturing():
+        if not self._capturing() or (self._mode == "ptt" and not bound.get("released_at")):
             return
         if getattr(self, "_mode", "live") == "ptt":
             # The held turn is a barge-in: drop whatever answer was paused while
@@ -1372,6 +1439,7 @@ class LocalVoice:
 
     def _dispatch_action(self, payload: dict, timing: tuple[str, float] | None = None,
                          released_at: float | None = None) -> None:
+        _, mic_epoch = self._microphone_state()
         try:
             deadline = time.monotonic() + 180
             while not self._stop.is_set() and time.monotonic() < deadline:
@@ -1382,6 +1450,8 @@ class LocalVoice:
                     break
                 self._emit("status", text="Waiting for the worker to finish…")
                 time.sleep(2)
+            if self._stop.is_set() or self._microphone_state() != (False, mic_epoch):
+                return
             self._emit("user", text=payload["text"])
             if timing is not None:
                 self._trace_submission(timing, released_at)
@@ -1424,6 +1494,11 @@ class LocalVoice:
                     self._emit("status", text=row.get("result") or state)
                     return
                 if state in ("done", "answered", "ambiguous") and row.get("result") and not spoken:
+                    binding = self.session_getter()
+                    if binding is None or binding[0] != session:
+                        return  # The result remains in its own session's history.
+                    if not self._audible():
+                        continue  # Play when the mic handoff or mute ends.
                     if row.get("route") == "chat" and row.get("voice", self.voice) != self.voice:
                         return  # Keep the prior character's reply in history, without reading it in the new voice.
                     text = row["result"]
