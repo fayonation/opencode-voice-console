@@ -185,6 +185,11 @@ launcher is the supported entry point.
 - Legacy `convfill`, `legacy` and `haru` talker modes remain in the code for
   history and are outside the managed B/C/D path.
 
+## Planned UX improvements
+
+The [optimization worklist](optimizations/tasks.md) links to the proposed
+requirements and design for voice timing, worker feedback and controls.
+
 ## History
 
 See [BRANCH.md](BRANCH.md) for experiment history, decisions and measurements,
