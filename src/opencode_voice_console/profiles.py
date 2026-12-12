@@ -26,6 +26,7 @@ class Profile:
     units: tuple[str, ...]
     desktop: str
     needs_model: bool = False
+    needs_audio: bool = False
     note: str = ""
 
 
@@ -37,10 +38,11 @@ PROFILES: tuple[Profile, ...] = (
             note="Streams LFM3-Audio on CPU; its own 1.7B voice brain."),
     Profile("c", "Plan C — Kokoro speech + private 1.7B",
              (PRIVATE_CHAT_UNIT, "loki-plan-c-web.service"), "loki-plan-c-desktop.service",
+            needs_audio=True,
             note="Reuses the warm Kokoro/Parakeet audio service on 8791."),
     Profile("d", "Plan D — Kokoro speech + shared Qwen4",
             ("loki-plan-d-web.service",), "loki-plan-d-desktop.service",
-            needs_model=True,
+            needs_model=True, needs_audio=True,
             note="Voice turns go to the resident Qwen4 through local admission."),
 )
 
@@ -117,8 +119,8 @@ def plan_steps(target: Profile, *, active=unit_active,
     for unit in target.units:
         if not active(unit):
             steps.append(Step(f"Start {unit}", unit, "start"))
-    if not active(AUDIO_UNIT):
-        steps.append(Step("Start shared audio service", AUDIO_UNIT, "start", optional=True))
+    if not active(AUDIO_UNIT) and target.needs_audio:
+        steps.append(Step("Start shared audio service", AUDIO_UNIT, "start"))
     if not active(target.desktop):
         steps.append(Step(f"Open {target.label.split(' —')[0]} window", target.desktop, "start"))
     return steps

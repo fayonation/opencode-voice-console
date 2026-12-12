@@ -50,7 +50,7 @@ ENGINES: tuple[Engine, ...] = (
 
 if kokoro_url := os.environ.get("LOKI_KOKORO_URL", "").rstrip("/"):
     voice, recognition, backend, thinker = ENGINES
-    backend_url = os.environ.get("LOKI_BACKEND_URL", "http://127.0.0.1:8793").rstrip("/")
+    backend_url = os.environ.get("LOKI_BACKEND_URL", "http://127.0.0.1:8794").rstrip("/")
     if os.environ.get("LOKI_SHARED_QWEN") == "1":
         thinker = replace(thinker, model="Qwen4", health=f"{backend_url}/api/thinker",
                           detail="Voice and coding share the resident Qwen4 through local admission")
@@ -62,7 +62,7 @@ if kokoro_url := os.environ.get("LOKI_KOKORO_URL", "").rstrip("/"):
                 detail="Kokoro-82M from the shared local CPU audio service"),
         replace(recognition, unit=""),
         replace(backend, model=f"port {backend_url.rsplit(':', 1)[-1]}",
-                unit=os.environ.get("LOKI_BACKEND_UNIT", "loki-plan-c-web.service"),
+                unit=os.environ.get("LOKI_BACKEND_UNIT", "loki-plan-d-web.service"),
                 health=f"{backend_url}/api/health"),
         replace(thinker, unit=""),
     )

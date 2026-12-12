@@ -1,3 +1,4 @@
+import threading
 import time
 from types import SimpleNamespace
 
@@ -25,6 +26,9 @@ class Client:
 
     def reply_prompt(self, prompt, body):
         self.calls.append((prompt, body))
+
+    def interrupt(self, sid):
+        pass
 
 
 def test_reload_duplicate_and_session_binding(tmp_path):
@@ -168,7 +172,7 @@ def test_action_guard_distinguishes_fragments_from_complete_requests(tmp_path, m
         def start(self):
             pass
 
-    monkeypatch.setattr('opencode_voice_console.web_backend.threading.Thread', InlineThread)
+    monkeypatch.setattr('opencode_voice_console.web_backend.Thread', InlineThread)
 
     class Client2(Client):
         def get_session(self, sid):
@@ -199,7 +203,7 @@ def test_last_task_answers_from_the_record_without_the_model(tmp_path, monkeypat
         def start(self):
             pass
 
-    monkeypatch.setattr('opencode_voice_console.web_backend.threading.Thread', InlineThread)
+    monkeypatch.setattr('opencode_voice_console.web_backend.Thread', InlineThread)
 
     class Client2(Client):
         def get_session(self, sid):
@@ -272,7 +276,7 @@ def test_status_question_uses_real_state_not_the_model(tmp_path, monkeypatch):
         def start(self):
             pass
 
-    monkeypatch.setattr('opencode_voice_console.web_backend.threading.Thread', InlineThread)
+    monkeypatch.setattr('opencode_voice_console.web_backend.Thread', InlineThread)
 
     class Client2(Client):
         busy = True
@@ -318,7 +322,7 @@ def test_repeat_question_returns_the_previous_answer(tmp_path, monkeypatch):
         def start(self):
             pass
 
-    monkeypatch.setattr('opencode_voice_console.web_backend.threading.Thread', InlineThread)
+    monkeypatch.setattr('opencode_voice_console.web_backend.Thread', InlineThread)
     client = Client()
     backend = WebBackend(client, tmp_path / 'state.sqlite')
     gen = backend.select('browser', 'A')
@@ -352,7 +356,7 @@ def test_identity_uses_the_selected_voice_even_when_the_model_times_out(tmp_path
         assert text in ('Tell me a joke.', 'Who are you? Tell me a joke.')
         raise BusyError()
 
-    monkeypatch.setattr('opencode_voice_console.web_backend.threading.Thread', InlineThread)
+    monkeypatch.setattr('opencode_voice_console.web_backend.Thread', InlineThread)
     backend = WebBackend(ConversationClient(), tmp_path / 'state.sqlite',
                          conversation=SimpleNamespace(respond=time_out))
     gen = backend.select('desktop', 'A')
@@ -387,7 +391,7 @@ def _deferred(monkeypatch):
         def start(self):
             pass  # Classification is deliberately late, as when the model queues.
 
-    monkeypatch.setattr('opencode_voice_console.web_backend.threading.Thread', DeferredThread)
+    monkeypatch.setattr('opencode_voice_console.web_backend.Thread', DeferredThread)
 
 
 def test_slow_classification_survives_a_reselection_of_the_same_session(tmp_path, monkeypatch):
@@ -519,3 +523,96 @@ def test_second_work_request_is_not_sent_while_one_is_running(tmp_path, monkeypa
     assert row['state'] == 'done'
     assert 'already on' in row['result']
     assert len(backend.client.calls) == 1, 'only the first task may reach the worker'
+
+
+def test_late_reconcile_does_not_overwrite_cancelled(tmp_path):
+    class SlowClient(Client):
+        def __init__(self):
+            super().__init__()
+            self.started = threading.Event()
+            self.release = threading.Event()
+
+        def request_result(self, sid, mid):
+            self.started.set()
+            self.release.wait(5)
+            return {'state': 'done', 'text': 'Late answer.', 'message_id': 'm2'}
+
+    client = SlowClient()
+    backend = WebBackend(client, tmp_path / 'state.sqlite')
+    gen = backend.select('browser', 'A')
+    backend.submit('browser', 'A', gen, 'turn', 'add a jump sound to the game.')
+    worker = threading.Thread(target=backend.reconcile)
+    worker.start()
+    assert client.started.wait(5)
+    backend.interrupt('A')
+    client.release.set()
+    worker.join(5)
+    assert not worker.is_alive()
+    row = backend.history('A')[0]
+    assert row['state'] == 'cancelled'
+    assert 'Cancelled' in row['result']
+
+
+def test_investigation_request_goes_to_the_worker_with_read_only_intent(tmp_path, monkeypatch):
+    _deferred(monkeypatch)
+
+    class LocalClient(Client):
+        def get_session(self, sid):
+            return SimpleNamespace(id=sid, title='Voice', provider='bifrost-local')
+
+        def recent_text_messages(self, sid, limit):
+            return []
+
+    client = LocalClient()
+    backend = WebBackend(client, tmp_path / 'state.sqlite',
+                         conversation=SimpleNamespace(respond=lambda *a, **k: {
+                             'route': 'chat', 'speech': 'Old summary.', 'request': ''}))
+    generation = backend.select('desktop', 'A')
+    question = ("Okay, that's good insights, but I want to investigate the first calls, "
+                'like the first twenty requests. Where did they come from?')
+    backend.submit('desktop', 'A', generation, 'turn', question, 'chat')
+    backend._converse('desktop', 'A', generation, 'turn', question)
+    assert len(client.calls) == 1
+    _, instruction, _ = client.calls[0]
+    assert question in instruction
+    assert 'fresh evidence' in instruction and 'read-only' in instruction
+    assert backend.history('A')[0]['state'] == 'accepted'
+
+
+def test_investigation_negation_stays_conversational(tmp_path, monkeypatch):
+    _deferred(monkeypatch)
+    seen = []
+
+    class LocalClient(Client):
+        def get_session(self, sid):
+            return SimpleNamespace(id=sid, title='Voice', provider='bifrost-local')
+
+        def recent_text_messages(self, sid, limit):
+            return []
+
+    def respond(*args, **kwargs):
+        seen.append(args[0])
+        return {'route': 'chat', 'speech': 'Understood.', 'request': ''}
+
+    client = LocalClient()
+    backend = WebBackend(client, tmp_path / 'state.sqlite',
+                         conversation=SimpleNamespace(respond=respond))
+    generation = backend.select('desktop', 'A')
+    text = "I don't want to investigate that again, just summarize it."
+    backend.submit('desktop', 'A', generation, 'turn', text, 'chat')
+    backend._converse('desktop', 'A', generation, 'turn', text)
+    assert seen == [text]
+    assert client.calls == []
+
+
+def test_consult_instruction_never_reads_later_turns(tmp_path):
+    client = Client()
+    backend = WebBackend(client, tmp_path / 'state.sqlite')
+    gen = backend.select('browser', 'A')
+    backend.submit('browser', 'A', gen, 'first', 'Build Pong with arrow keys.')
+    backend.update('first', 'done', 'Built Pong.')
+    backend.submit('browser', 'A', gen, 'ask', 'Ask the worker about the controls.', 'chat')
+    backend.submit('browser', 'A', gen, 'future', 'FUTURE SECRET', 'chat')
+    payload = backend._worker_instruction('A', 'ask', 'Ask the worker about the controls.')
+    assert 'fresh evidence' in payload or 'session record' in payload
+    assert 'FUTURE SECRET' not in payload

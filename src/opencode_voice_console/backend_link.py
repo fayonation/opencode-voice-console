@@ -23,9 +23,8 @@ import requests
 from .voices import ACK_TEXT, DEFAULT_SPEED, LFM3_DEFAULT_VOICE, LUNA_VOICE
 
 def _base() -> str:
-    """The backend this branch talks to; V1 keeps :8791."""
-    # This branch owns :8792; V1's :8791 is a different checkout.
-    return os.environ.get("LOKI_BACKEND_URL", "http://127.0.0.1:8792").rstrip("/")
+    """Plan D's backend unless `loki-plan.sh` selected another plan."""
+    return os.environ.get("LOKI_BACKEND_URL", "http://127.0.0.1:8794").rstrip("/")
 
 
 BASE = _base()

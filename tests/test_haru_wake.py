@@ -4,6 +4,9 @@ import json
 import queue
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
 
 from opencode_voice_console.haru_voice import (
     HaruVoiceClient,
@@ -109,6 +112,10 @@ def test_resample_keeps_duration() -> None:
     assert resample_i16(pcm, 24000, 24000) == pcm
 
 
+@pytest.mark.skipif(
+    not (Path(__file__).resolve().parents[1] / "src/opencode_voice_console/assets/loki-ready.wav").exists(),
+    reason="wake clip is a local asset; *.wav is not committed",
+)
 def test_ready_clip_is_a_short_line() -> None:
     pcm = loki_ready_pcm()
     assert pcm

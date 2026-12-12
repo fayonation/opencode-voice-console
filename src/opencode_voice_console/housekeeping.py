@@ -5,10 +5,10 @@ What this branch writes to disk:
   audio/YYYYMMDD/*.wav       microphone audio behind each utterance (debug)
   transcripts.log            one line per utterance, with its audio path
   voice-debug.log            timing trace (onset, submit, playback gaps)
-  web-plan-b.sqlite3         conversation turns (the actual record)
+  web-plan-{b,c,d}.sqlite3   per-plan turn journals (web.sqlite3 for V1)
 
-Policy: audio 2 days, logs trimmed to ~2 MB, turn records 30 days. Anything
-older is deleted; nothing is ever uploaded.
+Policy: audio 2 days, logs trimmed to ~2 MB, settled turns 30 days. Unresolved
+work and rows with no usable timestamp are never pruned. Nothing is uploaded.
 """
 from __future__ import annotations
 
@@ -69,10 +69,17 @@ def _prune_audio(days: int = AUDIO_DAYS) -> None:
 
 def _prune_turns(days: int = TURN_DAYS) -> None:
     cutoff = time.time() - days * 86400
-    for path in STATE.glob('*.sqlite3'):
+    for path in list(STATE.glob('web.sqlite3')) + list(STATE.glob('web-plan-*.sqlite3')):
         try:
             with sqlite3.connect(path) as db:
-                db.execute('DELETE FROM turns WHERE CAST(created_at AS REAL) < ?', (cutoff,))
+                # Only settled history may age out. Unresolved work, unknown
+                # timestamps and permission receipts must survive cleanup.
+                db.execute(
+                    "DELETE FROM turns WHERE CAST(created_at AS REAL) > 0 "
+                    "AND CAST(created_at AS REAL) < ? "
+                    "AND state IN ('done','answered','error','cancelled','ambiguous')",
+                    (cutoff,),
+                )
                 db.commit()
         except sqlite3.Error:
             pass

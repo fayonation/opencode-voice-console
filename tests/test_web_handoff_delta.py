@@ -8,6 +8,7 @@ def test_only_unsent_discussion_after_confirmed_handoff_survives_reload(tmp_path
     backend = WebBackend(client, path)
     gen = backend.select('browser', 'A')
     backend.submit('browser', 'A', gen, 'first', 'Build Pong with arrow keys.')
+    backend.update('first', 'done', 'Built Pong.')
     # Seed local-only discussion without launching a model thread.
     with backend.db:
         backend.db.execute(
@@ -19,6 +20,7 @@ def test_only_unsent_discussion_after_confirmed_handoff_survives_reload(tmp_path
     payload = client.calls[-1][1]
     assert 'mouse controls' in payload
     assert 'Build Pong with arrow keys.' not in payload
+    reopened.update('second', 'done', 'Mouse controls added.')
     reopened.submit('browser', 'A', gen, 'third', 'Make it red.')
     assert client.calls[-1][1] == 'Make it red.'
 

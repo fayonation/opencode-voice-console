@@ -346,6 +346,9 @@ class OpenCodeClient:
                 if pending_children:
                     waiting_for_child = True
                     continue
+                if not result:
+                    return {"state": "ambiguous",
+                            "text": "The worker finished without a text result. Check the session itself."}
                 return {"state": "done", "text": result, "message_id": result_id}
             if kind == "user":
                 ambiguous = True  # a second real request joined this execution

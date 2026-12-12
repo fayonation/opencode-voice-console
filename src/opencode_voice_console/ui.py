@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+import hashlib
 import json
 import os
 import queue
@@ -774,7 +775,8 @@ class MainWindow(QMainWindow):
         self.worker_status.setText("Worker active" if busy else "Worker idle")
         self._render_local_history(rows)
         messages = data.get("messages") or []
-        signature = json.dumps([[m.get("role"), m.get("text")] for m in messages])[:4000]
+        signature = hashlib.sha256(json.dumps(
+            [[m.get("role"), m.get("text")] for m in messages]).encode()).hexdigest()
         if signature != getattr(self, "_worker_sig", None):
             self._worker_sig = signature
             self.session_view.setHtml("".join(

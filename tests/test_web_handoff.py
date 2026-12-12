@@ -29,7 +29,7 @@ def test_conversational_approval_hands_off_same_session_context_once(tmp_path, m
         def start(self):
             self.target(*self.args)
 
-    monkeypatch.setattr('opencode_voice_console.web_backend.threading.Thread', InlineThread)
+    monkeypatch.setattr('opencode_voice_console.web_backend.Thread', InlineThread)
     client = Client()
     conversation = SimpleNamespace(respond=lambda text, *args: {
         'route': 'action' if text == "Yes, let's kick it off." else 'chat',
@@ -60,7 +60,7 @@ def test_auto_action_timeout_keeps_uncertain_receipt(tmp_path, monkeypatch):
             pass
         def start(self):
             pass
-    monkeypatch.setattr('opencode_voice_console.web_backend.threading.Thread', DeferredThread)
+    monkeypatch.setattr('opencode_voice_console.web_backend.Thread', DeferredThread)
     client = Client()
     def timeout(*args, **kwargs):
         client.calls.append(kwargs)
@@ -69,23 +69,29 @@ def test_auto_action_timeout_keeps_uncertain_receipt(tmp_path, monkeypatch):
     conversation = SimpleNamespace(respond=lambda *args: {'route': 'action'})
     backend = WebBackend(client, tmp_path / 'state.sqlite', conversation=conversation)
     gen = backend.select('browser', 'A')
-    backend.submit('browser', 'A', gen, 'turn', 'make fixture', 'chat')
+    backend.submit('browser', 'A', gen, 'turn', 'make a test fixture file', 'chat')
     backend.update('turn', 'conversing', '')
-    backend._converse('browser', 'A', gen, 'turn', 'make fixture')
+    backend._converse('browser', 'A', gen, 'turn', 'make a test fixture file')
     assert backend.history('A')[0]['state'] == 'uncertain'
-    backend.submit('browser', 'A', gen, 'turn', 'make fixture', 'chat')
+    backend.submit('browser', 'A', gen, 'turn', 'make a test fixture file', 'chat')
     assert len(client.calls) == 1
 
 
-def test_delayed_conversation_excludes_future_turns(tmp_path):
+def test_delayed_conversation_excludes_future_turns(tmp_path, monkeypatch):
+    class DeferredThread:
+        def __init__(self, **kwargs):
+            pass
+        def start(self):
+            pass
+    monkeypatch.setattr('opencode_voice_console.web_backend.Thread', DeferredThread)
     client = Client()
     seen = []
     conversation = SimpleNamespace(respond=lambda text, title, history, context: (
         seen.append(history) or {'route': 'chat', 'speech': 'hello'}))
     backend = WebBackend(client, tmp_path / 'state.sqlite', conversation=conversation)
     gen = backend.select('browser', 'A')
-    backend.submit('browser', 'A', gen, 'first', 'earlier')
-    backend.submit('browser', 'A', gen, 'second', 'FUTURE')
+    backend.submit('browser', 'A', gen, 'first', 'earlier', 'chat')
+    backend.submit('browser', 'A', gen, 'second', 'FUTURE', 'chat')
     backend._converse('browser', 'A', gen, 'first', 'earlier')
     assert seen == [[]]
 
@@ -96,6 +102,7 @@ def test_explicit_action_uses_context_but_first_action_stays_verbatim(tmp_path):
     gen = backend.select('browser', 'A')
     backend.submit('browser', 'A', gen, 'first', 'Make a simple Pong game.')
     assert client.calls[0][1] == 'Make a simple Pong game.'
+    backend.update('first', 'done', 'Built.')
     backend.submit('browser', 'A', gen, 'second', 'Use arrow keys too.')
     assert client.calls[1][1] == 'Use arrow keys too.'
     assert 'Make a simple Pong game.' not in client.calls[1][1]

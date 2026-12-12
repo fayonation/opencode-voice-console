@@ -152,3 +152,47 @@ def test_shared_qwen_voice_sends_a_short_no_thinking_request(monkeypatch):
 
     monkeypatch.setattr(conversation.requests, "post", post)
     assert conversation.LocalConversation().respond("Can you hear this?", "Test", [], [])["speech"] == "Yes."
+
+
+def test_private_chat_never_receives_the_gateway_key(monkeypatch):
+    from types import SimpleNamespace
+
+    import opencode_voice_console.local_conversation as conversation
+
+    monkeypatch.setattr(conversation, 'CHAT_URL', 'http://127.0.0.1:8084')
+    monkeypatch.setenv('LOKI_LOCAL_API_KEY', 'gateway-secret')
+    seen = {}
+
+    def post(url, *, headers, json, timeout):
+        seen.update(headers)
+        return SimpleNamespace(ok=True, json=lambda: {'choices': [{
+            'message': {'content': '{"route":"chat","speech":"Yes.","request":""}'},
+            'finish_reason': 'stop'}]})
+
+    monkeypatch.setattr(conversation.requests, 'post', post)
+    conversation.LocalConversation().respond('Hi', 'Test', [], [])
+    assert 'Authorization' not in seen
+    assert seen['x-local-client'] == 'loki'
+
+
+def test_shared_qwen_does_not_retry_a_truncated_reply(monkeypatch):
+    import pytest
+    from types import SimpleNamespace
+
+    import opencode_voice_console.local_conversation as conversation
+
+    monkeypatch.setattr(conversation, 'CHAT_URL', 'http://127.0.0.1:18081')
+    monkeypatch.setenv('LOKI_SHARED_QWEN', '1')
+    monkeypatch.setenv('LOKI_LOCAL_MODEL', 'local-llama/test-qwen')
+    monkeypatch.setenv('LOKI_LOCAL_API_KEY', 'test-only')
+    budgets = []
+
+    def post(*args, **kwargs):
+        budgets.append(kwargs['json']['max_tokens'])
+        return SimpleNamespace(ok=True, json=lambda: {'choices': [{
+            'message': {'content': '{"route":"chat","speech":"cut'}, 'finish_reason': 'length'}]})
+
+    monkeypatch.setattr(conversation.requests, 'post', post)
+    with pytest.raises(conversation.InvalidConversationResponse):
+        conversation.LocalConversation().respond('Where did the calls come from?', 'Test', [], [])
+    assert budgets == [160]

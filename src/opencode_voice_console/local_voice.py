@@ -277,7 +277,6 @@ class LocalVoice:
         except ValueError:
             self.hold_seconds = 3.0
         self._speech_seconds = 0.0
-        self._dispatching = False
         self._finish_now = False
         self._playing = False
         self._recent: list[bytes] = []
@@ -315,7 +314,7 @@ class LocalVoice:
             if row['state'] not in ('submitting', 'accepted', 'queued', 'running', 'awaiting_user'):
                 continue
             self._trace(f'adopting in-flight turn {row["id"]}')
-            threading.Thread(target=self._watch, args=(current[0], row['id'], False),
+            threading.Thread(target=self._watch, args=(current[0], row['id']),
                              daemon=True).start()
 
     def stop(self) -> None:
@@ -561,26 +560,6 @@ class LocalVoice:
         self._play.put(("stream", chunks, epoch, timing))
         self._play.join()
         # A newer turn or Hex already owns the status after a cancellation.
-        if epoch == self._epoch:
-            self._emit("done")
-            if self.running:
-                self._emit("status", text=self._idle_status())
-
-    def _ack(self, timing: tuple[str, float] | None = None) -> None:
-        if not self._audible():
-            return
-        epoch = self._epoch
-        try:
-            wav = self.audio.ack(self.speed, self.voice)
-        except Exception:
-            wav = b""
-        if not wav or epoch != self._epoch:
-            return
-        self._emit("assistant_start")
-        self._emit("assistant", text="On it.")
-        self._emit("status", text="Speaking…")
-        self._play.put(("ack", _single(wav), epoch, timing))
-        self._play.join()
         if epoch == self._epoch:
             self._emit("done")
             if self.running:
@@ -1386,10 +1365,6 @@ class LocalVoice:
             except Exception as exc:
                 self._emit("status", text=f"Could not stop the worker: {exc}")
             return
-        words = text.split()
-        if route == "action" and (len(words) < 5 or looks_unfinished(text)):
-            # Half-finished fragments must not become worker instructions.
-            route = "chat"
         payload = {"browser": self.browser, "session": bound["session"],
                    "generation": bound["generation"],
                    "turn_id": turn_id, "text": text, "route": route,
@@ -1397,16 +1372,6 @@ class LocalVoice:
         if prompt:
             payload["prompt_id"] = prompt["id"]
             payload["fingerprint"] = prompt["fingerprint"]
-        if route == "action":
-            # Never block the capture loop on a busy worker: the person keeps
-            # talking while this waits, submits, and reports.
-            if getattr(self, "_dispatching", False):
-                self._emit("status", text="Still finishing the last task.")
-                return
-            self._dispatching = True
-            threading.Thread(target=self._dispatch_action, args=(payload, timing, released_at),
-                             daemon=True).start()
-            return
         self._emit("user", text=text)
         try:
             if timing is not None:
@@ -1423,7 +1388,7 @@ class LocalVoice:
         if receipt_epoch is not None:
             self._emit("status", text="Waiting for a reply…")
         threading.Thread(target=self._watch,
-                         args=(bound["session"], turn["id"], True, timing, receipt_epoch),
+                         args=(bound["session"], turn["id"], timing, receipt_epoch),
                          daemon=True).start()
 
     def _trace_submission(self, timing: tuple[str, float], released_at: float | None = None) -> None:
@@ -1437,39 +1402,9 @@ class LocalVoice:
         self._trace(f'turn={turn_id} last_voiced_frame={wall_label}.{milliseconds:03d} '
                     f'speech_end_to_submit={delay:.3f}s{release_delay}')
 
-    def _dispatch_action(self, payload: dict, timing: tuple[str, float] | None = None,
-                         released_at: float | None = None) -> None:
-        _, mic_epoch = self._microphone_state()
-        try:
-            deadline = time.monotonic() + 180
-            while not self._stop.is_set() and time.monotonic() < deadline:
-                try:
-                    if not self.backend.state(payload["session"]).get("busy"):
-                        break
-                except Exception:
-                    break
-                self._emit("status", text="Waiting for the worker to finish…")
-                time.sleep(2)
-            if self._stop.is_set() or self._microphone_state() != (False, mic_epoch):
-                return
-            self._emit("user", text=payload["text"])
-            if timing is not None:
-                self._trace_submission(timing, released_at)
-            turn = self.backend.submit(**payload)
-            threading.Thread(target=self._ack, args=(timing,), daemon=True).start()
-            threading.Thread(target=self._watch, args=(payload["session"], turn["id"], True, timing),
-                             daemon=True).start()
-        except Exception as exc:
-            self._emit("system", text=str(exc))
-            self._emit("status", text=str(exc))
-            self._emit("done")
-        finally:
-            self._dispatching = False
-
-    def _watch(self, session: str, turn_id: str, ack: bool = True,
+    def _watch(self, session: str, turn_id: str,
                timing: tuple[str, float] | None = None, receipt_epoch: int | None = None) -> None:
         spoken = False
-        self._acked_turn = False
         deadline = time.monotonic() + 900
         check_in_at = time.monotonic() + CHECK_IN_DELAY
         self._inflight = deadline

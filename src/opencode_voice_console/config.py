@@ -25,8 +25,8 @@ class Config:
     voice_main_session: str = ""
     # Talker role: "legacy" = the LFM responses-API concierge, "convfill" =
     # the Qwen-0.6B-ConvFill sidecar (ack/filler/knowledge Talker).
-    # Default flipped to convfill in Wave 4 once the REQ-7 gates passed
-    # (see specs/baseline.md §6); `VOICE_TALKER=legacy` rolls back.
+    # Managed Loki plans set VOICE_TALKER=local in scripts/loki-plan.sh; the
+    # historical modes stay for rollback and are documented in BRANCH.md.
     voice_talker: str = "convfill"
     # Base URL of the convfill-talker sidecar (HTTP, JSON + NDJSON).
     convfill_url: str = ""

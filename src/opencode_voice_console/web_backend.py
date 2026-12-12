@@ -18,6 +18,10 @@ from .pending_prompts import answer_for, spoken_prompt
 from .prompts import spoken_gist
 from .voices import DEFAULT_VOICE, voice_option
 
+# Bound by name so tests can substitute a deterministic worker without
+# replacing the process-wide `threading` module.
+Thread = threading.Thread
+
 STALE_QUEUE_S = 600
 STATUS_PHRASES = (
     'status', 'what is happening', "what's happening", 'what are you doing',
@@ -60,6 +64,10 @@ CONSULT_PHRASES = (
 
 LOCAL_HOST = re.compile(r'\b(?:this|my|our) (?:machine|computer|workstation|host)\b')
 LOCAL_FACT = re.compile(r'\b(?:installed|running|available|what is|what\'s|which apps?)\b')
+INVESTIGATE = re.compile(
+    r'\b(?:investigate|find out|figure out|look into|dig into|'
+    r'check (?:the|what|which|who|where|when|why|how|whether|if|logs?|requests?|calls?))\b')
+NEGATED = re.compile(r"\b(?:don't|do not|dont|not|never|no need to)\s+(?:\w+\s+){0,2}$")
 
 
 def repeat_question(text: str) -> bool:
@@ -81,6 +89,19 @@ def consult_request(text: str) -> bool:
 def workstation_question(text: str) -> bool:
     clean = text.lower().replace("’", "'")
     return bool(LOCAL_HOST.search(clean) and LOCAL_FACT.search(clean))
+
+
+def investigation_request(text: str) -> bool:
+    """An explicit request for fresh evidence from the selected worker.
+
+    The voice model only sees old turns, so "investigate the first calls" must
+    not be answered from stale context. Negated mentions stay conversational.
+    """
+    clean = ' '.join(text.lower().replace("’", "'").split())
+    match = INVESTIGATE.search(clean)
+    if match is None or NEGATED.search(clean[:match.start()]):
+        return False
+    return len(clean.split()) >= 4
 
 
 def status_question(text: str) -> bool:
@@ -231,7 +252,7 @@ class WebBackend:
                     self.update(turn_id, 'answered', 'Answer accepted. The original task continues.')
                 elif route == 'chat':
                     self.update(turn_id, 'conversing', '')
-                    threading.Thread(target=self._converse,
+                    Thread(target=self._converse,
                                      args=(browser, session, generation, turn_id, text, voice),
                                      daemon=True).start()
                 else:
@@ -245,10 +266,10 @@ class WebBackend:
             return dict(self.db.execute('SELECT * FROM turns WHERE id=?', (turn_id,)).fetchone())
 
     def _worker_instruction(self, session: str, turn_id: str, text: str) -> str:
+        history = self.history(session)
+        prior = history[:next((i for i, row in enumerate(history) if row['id'] == turn_id), len(history))]
         previous = []
-        for row in self.history(session):
-            if row['id'] == turn_id:
-                break
+        for row in prior:
             if row['route'] == 'action' and row['state'] in {
                 'accepted', 'queued', 'running', 'done', 'awaiting_user', 'ambiguous'
             }:
@@ -277,16 +298,20 @@ class WebBackend:
                 'Start with one short sentence answering every part of the question, before any headings '
                 'or details. Do not delegate or just announce that you started.'
             )
+        elif investigation_request(text):
+            consult = (
+                '\n\nThis voice request asks for fresh evidence, not a summary from memory. '
+                'Investigate the actual workstation or session with read-only tools, answer directly '
+                'in this session, and put verified findings first. Do not delegate or only announce '
+                'that you started, and do not change files unless the answer requires it.'
+            )
         elif consult_request(text):
             # "Ask the worker about that" means answer the earlier question; it
             # is not itself an instruction to change anything.
-            asked = ''
-            for row in reversed(self.history(session)):
-                if row.get('id') == turn_id:
-                    continue
-                if row.get('input_route') == 'chat' and row.get('text'):
-                    asked = str(row['text'])
-                    break
+            asked = next(
+                (str(row['text']) for row in reversed(prior)
+                 if row.get('input_route') == 'chat' and row.get('text')), '',
+            )
             consult = (
                 '\n\nThis turn is a request to answer a voice question from the session record, '
                 'not to change code. Give the actual answer in your reply, not only a progress update.'
@@ -350,8 +375,10 @@ class WebBackend:
                 self.update(turn_id, 'done', self._status_report(session, info))
                 return
             inspect_workstation = workstation_question(text)
-            if inspect_workstation:
-                # The voice model cannot inspect the workstation.
+            investigate = not inspect_workstation and investigation_request(text)
+            if inspect_workstation or investigate:
+                # The voice model cannot inspect the workstation or obtain
+                # fresh evidence; send the request to the selected worker.
                 result = {'route': 'action'}
             else:
                 if self.conversation is None:
@@ -383,7 +410,7 @@ class WebBackend:
 
                 # A fragment is not a work order. Ask for the whole idea
                 # instead of sending half a sentence to the session.
-                if ((len(text.split()) < 5 and not inspect_workstation)
+                if ((len(text.split()) < 5 and not (inspect_workstation or investigate))
                         or looks_unfinished(text, allow_unpunctuated_reference=True)):
                     self.update(turn_id, 'done',
                                 'I only caught part of that. Say the whole idea once more '
@@ -399,7 +426,7 @@ class WebBackend:
             with self.lock:
                 busy = self.db.execute(
                     "SELECT id,text FROM turns WHERE session=? AND route='action' AND id!=? "
-                    "AND state IN ('submitting','accepted','queued','running','awaiting_user') "
+                    "AND state IN ('submitting','accepted','queued','running','awaiting_user','uncertain') "
                     "ORDER BY rowid DESC LIMIT 1", (session, turn_id)).fetchone()
                 if busy is not None:
                     # Two utterances can both be classified as work while the
@@ -513,13 +540,31 @@ class WebBackend:
                 return  # Polling must not churn timestamps or look like progress.
             self.db.execute('UPDATE turns SET state=?,result=?,result_id=?,updated_at=? WHERE id=?',
                             (state, result, result_id, f'{time.time():.3f}', turn_id))
-            try:
-                path = STATE / 'turns.log'
-                path.parent.mkdir(parents=True, exist_ok=True)
-                with path.open('a') as log:
-                    log.write(f'{time.strftime("%H:%M:%S")} {turn_id[:18]} {state} {result[:80]!r}\n')
-            except OSError:
-                pass
+            self._journal(turn_id, state, result)
+
+    def _update_active(self, turn_id: str, state: str, result: str, result_id: str = '') -> None:
+        """Apply a poll only while the turn is still in flight.
+
+        An interrupt or a newer submission may settle the turn while a worker
+        poll is in flight; a late reply must never overwrite that terminal state.
+        """
+        with self.lock, self.db:
+            changed = self.db.execute(
+                "UPDATE turns SET state=?,result=?,result_id=?,updated_at=? WHERE id=? AND state IN "
+                "('submitting','accepted','queued','running','awaiting_user','uncertain')",
+                (state, result, result_id, f'{time.time():.3f}', turn_id)).rowcount
+            if changed:
+                self._journal(turn_id, state, result)
+
+    @staticmethod
+    def _journal(turn_id: str, state: str, result: str) -> None:
+        try:
+            path = STATE / 'turns.log'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open('a') as log:
+                log.write(f'{time.strftime("%H:%M:%S")} {turn_id[:18]} {state} {result[:80]!r}\n')
+        except OSError:
+            pass
 
     def reconcile(self) -> None:
         with self.lock:
@@ -544,7 +589,12 @@ class WebBackend:
                         continue
                 if self.client.pending_prompts(row['session']) and outcome['state'] in {'running', 'queued'}:
                     outcome['state'] = 'awaiting_user'
-                self.update(row['id'], outcome['state'], outcome.get('text', ''), outcome.get('message_id', ''))
+                if outcome['state'] == 'unresolved':
+                    outcome['state'] = 'ambiguous'
+                    outcome['text'] = ('The worker reply is outside the correlation window; '
+                                       'check the session itself.')
+                self._update_active(row['id'], outcome['state'], outcome.get('text', ''),
+                                    outcome.get('message_id', ''))
             except Exception:
                 # Preserve accepted/uncertain state; surface connectivity at the
                 # HTTP boundary, never mark work complete because polling failed.

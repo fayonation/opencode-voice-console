@@ -5,6 +5,8 @@ import json
 import math
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
+
 import requests
 
 from .opencode import is_new_voice_title
@@ -32,15 +34,21 @@ def _finish_reason(response) -> str:
         return ''
 
 
+def _gateway() -> bool:
+    """True only for the loopback inference gateway that owns the local key."""
+    parts = urlsplit(CHAT_URL)
+    return parts.port == 18081 and parts.hostname in {'127.0.0.1', 'localhost', '::1'}
+
+
 def _auth_headers() -> dict:
-    """The shared gateway needs a key; a private llama-server does not."""
-    if CHAT_URL.endswith(":18081"):
-        key = os.environ.get('LOKI_LOCAL_API_KEY', '') or (
-            Path.home() / '.local/share/bifrost-local/app-keys/opencode-local-llama.key'
-        ).read_text().strip()
-        return {'Authorization': 'Bearer ' + key, 'x-bf-passthrough-extra-params': 'true',
-                'x-local-priority': 'lead', 'x-local-client': 'loki'}
-    return {}
+    """The loopback gateway needs a key; a private llama-server does not."""
+    if not _gateway():
+        return {}
+    key = os.environ.get('LOKI_LOCAL_API_KEY', '') or (
+        Path.home() / '.local/share/bifrost-local/app-keys/opencode-local-llama.key'
+    ).read_text().strip()
+    return {'Authorization': 'Bearer ' + key, 'x-bf-passthrough-extra-params': 'true',
+            'x-local-priority': 'lead', 'x-local-client': 'loki'}
 
 
 class LocalConversation:
@@ -131,7 +139,7 @@ class LocalConversation:
             'Your personality is a clever, warm trickster: confident, lightly mischievous, with occasional dry wit. '
             'Be playful when it fits the topic, never a nonstop comedian or a theatrical monologue. '
         )
-        private = not CHAT_URL.endswith(':18081')
+        private = not _gateway()
         shared_qwen = os.environ.get('LOKI_SHARED_QWEN') == '1'
         short_prompt = private or shared_qwen
         if short_prompt:
@@ -208,27 +216,27 @@ class LocalConversation:
             # Assistant examples must use the same wire format as the next reply.
             # Plain speech here teaches the model to emit prose, which Strata's
             # post-generation schema validator rejects upstream as an HTTP error.
+            example = 400 if private else 1500
             if row.get('result') and row.get('state') in {'done', 'answered'}:
                 previous_voice = row.get('voice', DEFAULT_VOICE)
                 if previous_voice == voice:
                     messages.append({'role':'assistant','content':json.dumps({
-                        'route': 'chat', 'speech': row['result'][:1500], 'request': ''})})
+                        'route': 'chat', 'speech': row['result'][:example], 'request': ''})})
                 else:
                     messages.append({'role': 'user', 'content': (
                         f'Earlier reply from {voice_option(previous_voice).label} (history only): '
-                        + row['result'][:1500])})
+                        + row['result'][:example])})
         messages.append({'role':'user','content':text})
-        key = os.environ.get('LOKI_LOCAL_API_KEY', '')
-        if not key:
-            key = (Path.home() / '.local/share/bifrost-local/app-keys/opencode-local-llama.key').read_text().strip()
         try:
             timeout = float(os.environ.get('LOKI_CHAT_TIMEOUT', DEFAULT_CHAT_TIMEOUT))
         except ValueError:
             timeout = DEFAULT_CHAT_TIMEOUT
         if not math.isfinite(timeout) or timeout <= 0:
             timeout = DEFAULT_CHAT_TIMEOUT
-        headers = {'Authorization': 'Bearer ' + key, 'x-bf-passthrough-extra-params': 'true',
+        headers = {'x-bf-passthrough-extra-params': 'true',
                    'x-local-client': 'loki', 'x-local-deadline-s': str(timeout)}
+        if not private:
+            headers.update(_auth_headers())
         payload = {'model': self.model_id(),
                    'messages': messages, 'max_tokens': 160 if short_prompt else 384,
                    'stream': False,
@@ -280,10 +288,10 @@ class LocalConversation:
             # Keep raw backend details local/on screen, never put them into the
             # next conversational model history or an audible response.
             raise RuntimeError(f'Local conversation service unavailable (HTTP {response.status_code}). No work was sent.')
-        if _finish_reason(response) == 'length':
-            # A small CPU model sometimes overruns the short spoken budget and
-            # cuts its own JSON in half. Retry once with room instead of
-            # discarding a turn that was heard correctly.
+        if private and _finish_reason(response) == 'length':
+            # The private CPU model sometimes overruns the short spoken budget
+            # and cuts its own JSON in half. Retry once with room. The shared
+            # Qwen keeps its 160-token, 12-second contract instead.
             payload['max_tokens'] *= 3
             try:
                 response = requests.post(CHAT_URL + '/v1/chat/completions', headers=headers,

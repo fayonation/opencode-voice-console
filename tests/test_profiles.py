@@ -78,7 +78,7 @@ def test_steps_can_be_run_one_at_a_time():
     assert steps == [
         Step("Start loki-plan-b-chat.service", profiles.PRIVATE_CHAT_UNIT, "start"),
         Step("Start loki-plan-c-web.service", "loki-plan-c-web.service", "start"),
-        Step("Start shared audio service", "loki-web.service", "start", optional=True),
+        Step("Start shared audio service", "loki-web.service", "start"),
         Step("Open Plan C window", "loki-plan-c-desktop.service", "start"),
     ]
     for step in steps[:1]:
@@ -103,3 +103,11 @@ def test_systemctl_error_text_is_kept_verbatim(monkeypatch):
         a[0], 1, "", "Failed to start loki-plan-d-web.service: Unit not found."))
     detail = profiles.run_systemctl("start", "loki-plan-d-web.service")
     assert "Unit not found." in detail
+
+
+def test_shared_audio_starts_only_for_plans_that_use_it():
+    steps = profiles.plan_steps(profiles.BY_ID["b"], active=lambda unit: False)
+    assert not any(step.unit == profiles.AUDIO_UNIT for step in steps)
+    steps = profiles.plan_steps(profiles.BY_ID["c"], active=lambda unit: False)
+    audio = next(step for step in steps if step.unit == profiles.AUDIO_UNIT)
+    assert audio.action == "start" and not audio.optional

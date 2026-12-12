@@ -104,7 +104,11 @@ def make_handler(backend, audio=None):
                     except Exception:
                         thinker = False
                     engines = {
-                        'audio service': reachable('http://127.0.0.1:8791/api/health'),
+                        'audio service': reachable(
+                            (os.environ.get('LOKI_KOKORO_URL')
+                             or 'http://127.0.0.1:8791').rstrip('/') + '/api/health'
+                            if os.environ.get('LOKI_LFM3_TTS') != '1'
+                            else 'http://127.0.0.1:8082/health'),
                         'voice model': thinker,
                     }
                     return self.send(snapshot(STATE, rows[::-1], engines))
