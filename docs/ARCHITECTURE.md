@@ -47,8 +47,8 @@ layout. The installed `loki-plan-{b,c,d}-desktop.service` units use
 `scripts/loki-desktop.sh <plan>`, a wrapper around `loki-plan.sh <plan> desktop`.
 Their web units use `loki-plan.sh <plan> backend`. The shared audio unit uses
 `scripts/loki-web.sh --audio`. All resolve to this checkout. The old B and C
-checkouts are experiment history and may contain local work; managed services
-do not import them.
+checkout worktrees were reconciled and removed after the release backup; their
+uncommitted work is preserved there, and the tracked history is in Git.
 
 The host's systemd drop-ins set `WorkingDirectory` to this checkout and replace
 `ExecStart` with `/bin/bash` and the corresponding launcher. Unit dependencies
@@ -59,30 +59,32 @@ the previous plan's exclusive units stop and the selected backend answers.
 ## Audit and next development boundaries
 
 - **Fixed: runtime drift.** B and C previously launched older orchestration
-  modules. The desktop and backend now both use the same source, and plan
-  launch variables have one definition. New engine differences belong in
-  adapters or launch configuration, not in forks of the UI or turn journal.
-- **Fixed: mic ownership and stale ASR.** The desktop used debounced status
-  notices as its capture gate, and Plan B could keep queued streaming results
-  after a handoff. Use the shared watcher for both notification and capture
-  invalidation. Verify Live and PTT across pause, handoff and resume.
-- **Fixed: session opening side effects.** Selection used to send a hidden
-  project-summary request. Current context comes from recent session messages
-  and real turn results. Session titles come from the user's topic.
-- **Next: UI extraction.** `ui.py` still owns both widget construction and
-  session/voice coordination. Split along those boundaries when touching them;
-  keep one selection and voice-mode implementation for both layouts. Move
-  display-only choices out of the capture and dispatch path.
-- **Next: configuration and checks.** `profiles.py` owns systemd dependencies
-  while the launcher owns process environment. Keep these responsibilities
-  distinct and add parity checks when changing ports, model labels or units.
-  Add a repeatable, isolated mic/ASR replay across all three installed plans.
-- **Next: plan-aware monitoring.** The current Plan D automation checks its
-  port even when the owner has switched to Plan B or C. Monitor the selected
-  plan and deduplicate alerts by problem rather than by the whole snapshot.
-- **Keep legacy history labelled.** ConvFill and Haru have separate clients and
-  old audit material. They are outside the managed B/C/D path. Before removing
-  a legacy caller, verify which installations still run it.
+  modules. The desktop and backend now use one checkout, `scripts/loki-plan.sh`
+  defines every plan environment, and the installed units and shortcut point at
+  the consolidated checkout. New engine differences belong in adapters or
+  launch configuration, not in forks of the UI or turn journal.
+- **Fixed: mic ownership and stale ASR.** One watcher drives capture, playback
+  and status. On handoff the desktop closes capture, discards buffered audio
+  and recognizer state, and reopens when the microphone is free. A finished
+  reply waits instead of being lost.
+- **Fixed: session opening side effects.** Selecting a session is a read and a
+  binding. Context comes from recent session messages and real turn results;
+  titles come from the user's topic.
+- **Fixed: receipt and cleanup safety.** The action guard treats `uncertain` as
+  in flight, late reconciliation cannot overwrite a cancelled turn, pruning
+  keeps unresolved and unparseable-age rows, and tests no longer write to live
+  state.
+- **Next: UI extraction.** `ui.py` still owns widget construction and
+  session/voice coordination. Split along those boundaries only when touching
+  them; keep one selection and voice-mode implementation for both layouts.
+- **Next: repeatable live replay.** Add an isolated mic/ASR replay across all
+  three plans; the current checks are manual or shell-scripted.
+- **Next: plan-aware monitoring.** The paused Plan D automation checks its port
+  even when another plan is selected. Monitor the active plan and deduplicate
+  alerts by problem, not by snapshot, if monitoring is resumed.
+- **Keep legacy history labelled.** ConvFill, Haru and the original
+  requirements are historical and outside the managed path. Before removing a
+  legacy caller, verify which installations still run it.
 
 ## Graphify and verification
 

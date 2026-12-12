@@ -1,348 +1,182 @@
 # OpenCode Voice Console
 
-A local, low-latency voice front end for [OpenCode](https://opencode.ai)
-sessions. Speak an instruction, hear it accepted within a few hundred
-milliseconds, and hear the result read back when the session finishes.
+Loki is a local, low-latency voice front end for [OpenCode](https://opencode.ai)
+sessions. Speak a request, see it heard, and hear the result read back when the
+selected worker finishes. The voice layer binds one utterance to one session,
+forwards the instruction verbatim, and narrates what happened. OpenCode owns the
+work, tools and permissions.
 
-Everything on the voice path runs on this machine. OpenCode sessions keep
-their own models, tools and permission model; the voice layer only binds an
-utterance to one session, forwards it verbatim, and narrates what happened.
+Everything runs on this machine over loopback endpoints. No audio leaves it.
 
-## Loki Plans B, C and D
+## Plans
 
-The desktop shortcut opens the active plan, defaulting to D. Open **Plan · X**
-in either layout and choose **Load plan** to switch engines and reopen the same
-interface. **Stop plan** stops that plan. The dialog keeps a copyable switch log.
+Three runtime profiles share the same window, session pickers, capture rules
+and turn journal. They differ only in recognition, speech synthesis and the
+voice-conversation model.
 
 | Plan | Recognition | Speech | Voice conversation | Backend |
 |---|---|---|---|---|
-| B | Nemotron + Silero | LFM3-Audio | Private CPU LFM3-1.7B | `8792` |
-| C | Parakeet | Kokoro | Same private CPU LFM3-1.7B | `8793` |
-| D | Parakeet | Kokoro | Resident Qwen4 through local admission | `8794` |
+| B | Nemotron + Silero | LFM3-Audio on CPU | Private CPU LFM3-1.7B (`8084`) | `8792` |
+| C | Parakeet | Kokoro on CPU | Private CPU LFM3-1.7B (`8084`) | `8793` |
+| D | Parakeet | Kokoro on CPU | Resident Qwen4 through local admission (`18081`) | `8794` |
 
-Both layouts share **Off**, **Live** and **Push to talk**. Live detects speech
-pauses. Hold **Super+Space** or the on-screen PTT button to keep a single turn
-open; release sends it. The desktop yields the mic to Hex or another known
-PipeWire microphone client and discards any interrupted turn.
+The desktop shortcut opens the active plan, defaulting to **D**. Use **Plan · X**
+in either layout and choose **Load plan** to switch, or **Stop plan** to stop
+it. The switch stops the previous plan before starting the next, and keeps a
+copyable log.
 
-Both session pickers put **New session** first and order conversations by last
-activity. New sessions use the local coding worker and acquire a title from
-the first substantive request. Selecting a session does not dispatch work.
+B and C share the private CPU voice brain, so switching between them keeps it
+warm. D uses the coding model instead and stops the private brain.
 
-See [Architecture and audit](docs/ARCHITECTURE.md) for the shared code,
-deployment, and development workflow, and [branch notes](BRANCH.md) for
-experiment history and performance measurements.
+## Using Loki
 
-> The sections below describe **V1 on `main`** (ConvFill/Kokoro, Haru
-> experiments). They are kept for reference and are not the running setup on
-> this branch.
+- **Off / Live / Push to talk.** Choose one. Live captures continuously and
+  submits after a detected pause. Hold **Super+Space** or the on-screen PTT
+  button to keep one turn open; release submits everything spoken, including
+  speech across pauses. Releasing an empty turn sends nothing.
+- **Microphone ownership.** Loki yields while Hex or another PipeWire client
+  holds the microphone. Interrupted audio and recognizer state are discarded;
+  capture reopens when the microphone is free. A finished reply is kept and
+  spoken when playback is allowed again.
+- **Sessions.** Both pickers put **New session** first and sort by recent
+  activity. New sessions use the local coding worker. Selecting a session is a
+  read and a binding; it does not send a prompt. A new session is titled from
+  the first substantive topic.
+- **Stop talking** silences playback; it does not cancel OpenCode work.
+  **Stop the worker** (voice command) interrupts the current run. **Mute** and
+  **End voice** control capture.
+- **Questions and permissions.** When the worker asks a form or permission
+  question, Loki reads it aloud and accepts an unambiguous spoken answer. A
+  request that is not clearly yes/no is asked again, never guessed.
+- **Readback.** Worker results are read as a short complete-sentence summary;
+  the full result stays in the conversation card. Chat replies are spoken in
+  the selected character's voice. If the small model's reply is cut off by its
+  token budget, it is retried once with more room (private plans only).
 
-## What it is
+Status cues: a short chime means a pause was detected and Loki is still
+listening; **Waiting for a reply** means the turn is pending. A check-in is
+spoken only if a reply is still pending after the delay. Output timing in the
+log stops when audio is submitted to the device, not when it reaches the
+headphones.
 
-- **A concierge, not a coder.** The voice layer never edits files or runs
-  commands. It lists, reads, sends to, waits on and interrupts OpenCode
-  sessions. The OpenCode agent owns the actual work.
-- **One utterance → one session.** At speech start a turn binds immutably to
-  the selected session. Duplicate ASR finals are deduped, and a completion
-  that lands after you switched away stays labelled with the session it
-  belongs to.
-- **Audible ack, then silence.** You get an acknowledgement within the
-  deadline, then sparse fillers only every ≥20 s while the session works, then
-  the final result once. Intermediate agent chatter is *shown* in the UI but
-  not spoken (see `CONVFILL_PROGRESS_RELAY`).
-- **Two talker backends.** `convfill` (default) is a warm Qwen-0.6B-ConvFill
-  sidecar plus Kokoro. `legacy` is the old LFM3 responses-API concierge, kept
-  byte-for-byte as the rollback path.
+## Install and run
 
-## What it is using
-
-| Layer | Component | Where it runs |
-| --- | --- | --- |
-| GUI | PySide6 (compact Loki card + expanded window) | this project, `.venv` |
-| Realtime audio | `speech-to-speech` OpenAI-Realtime-compatible WebSocket server | `s2s-agent.service`, `:8766` |
-| STT | NVIDIA Parakeet TDT (`parakeet-tdt`, CPU) | inside s2s-agent |
-| TTS | Kokoro-82M (`kokoro`, CPU, British/French voices) | inside s2s-agent **and** the talker sidecar |
-| VAD / turn taking | s2s VAD + Smart Turn v3.2 | inside s2s-agent |
-| Concierge talker | Qwen-0.6B-ConvFill (`vysri/Qwen-0.6B-ConvFill`, bf16) | `convfill-talker.service`, `:18090` |
-| Legacy talker | LFM3-1.7B-heretic Q4_K_M via llama-server | `local-lfm3.service`, `:18088` |
-| Session API | OpenCode HTTP API (Basic auth) | OpenCode server, `:49374` |
-| WebSocket client | `websockets` (sync) | this project |
-| Audio device | `sounddevice` (PortAudio) | this project |
-
-Model weights are **not** bundled and nothing is fetched at runtime. They live
-in the local Hugging Face cache / model store.
-
-## Requirements
-
-- Linux desktop, developed on KDE Wayland (X11 works with `QT_QPA_PLATFORM=xcb`)
-- Python 3.12+
-- A running OpenCode server (`opencode serve` or the desktop service)
-- A running speech-to-speech server exposing the OpenAI Realtime API
-- `systemctl --user` (for the sidecar and voice unit), and a Python with
-  `torch` + `transformers` + `kokoro` for the sidecar (this machine:
-  `/home/fay/.venvs/s2s/bin/python`)
-
-Default endpoints:
-
-```text
-OpenCode        http://127.0.0.1:49374
-Voice (s2s)     ws://127.0.0.1:8766/v1/realtime
-Talker sidecar  http://127.0.0.1:18090
-LFM3 (legacy)   http://127.0.0.1:18088
-```
-
-## Setup
-
-### 1. Install the console
+Requirements: Linux desktop (KDE Wayland; X11 with `QT_QPA_PLATFORM=xcb`),
+Python 3.12+, `systemctl --user`, a running OpenCode server, and the local
+model/audio services for the chosen plan. Model weights are not bundled.
 
 ```bash
 cd /path/to/opencode-voice-console
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -e .
-```
-
-Or with plain pip:
-
-```bash
-python3.12 -m venv .venv
-.venv/bin/pip install -e .
-```
-
-### 2. Install the talker sidecar unit
-
-The sidecar must run under a Python that has `torch`, `transformers` and
-`kokoro` (the s2s venv here). Point the unit at your ConvFill snapshot:
-
-```bash
-# scripts/convfill-sidecar.sh
-export CONVFILL_MODEL_DIR=~/Models/store/huggingface/hub/models--vysri--Qwen-0.6B-ConvFill/snapshots/<rev>
-export CONVFILL_PORT=18090
-export CONVFILL_THREADS=6
-```
-
-```bash
-systemctl --user link "$PWD/../../.config/systemd/user/convfill-talker.service"  # or copy it
-systemctl --user enable --now convfill-talker.service
-curl -s http://127.0.0.1:18090/health    # {"ready": true, ...}
-```
-
-The sidecar loads the model once (≈2–6 s), warms Kokoro for both voice
-families, and then serves `/health`, `/session/reset`, `/turn/start`,
-`/turn/thought` (NDJSON sentence stream with PCM) and `/turn/commit`,
-`/turn/cancel`.
-
-### 3. Install the console service and launcher
-
-```bash
-./scripts/install-service.sh
 ./scripts/install-desktop.sh
+./scripts/show.sh                 # open the active plan
 ```
 
-The unit starts compact with voice off; click the status pill or mic to wake
-it. The desktop entry raises the existing window over a local single-instance
-socket instead of starting a second voice client.
-
-### 4. Run it directly (optional)
+Launch a specific plan from a terminal:
 
 ```bash
-./scripts/run.sh            # compact card
-./scripts/run.sh --full     # expanded
-./scripts/run.sh --voice    # start listening immediately
+./scripts/loki-plan.sh d backend   # Plan D backend on 8794
+./scripts/loki-plan.sh d desktop --show
 ```
 
-### 5. Verify
+`scripts/loki-plan.sh` is the single source of plan environment: ports, state
+paths, engine URLs, shared-model flags and engine services. The installed
+`loki-plan-{b,c,d}-{web,desktop}.service` units and the desktop shortcut call
+it. `scripts/loki-plan-{b,c,d}.sh` are compatibility shims.
+
+The shared `loki-web.service` serves the cached CPU audio stack on `8791`
+(Parakeet, Silero/Smart Turn, Kokoro). Plan B additionally needs
+`loki-plan-b-asr.service` (`8083`), `loki-plan-b-tts.service` (`8082`) and
+`loki-plan-b-chat.service` (`8084`). Plans C/D need the audio service and the
+private brain (C) or the resident Qwen4 (D).
+
+The microphone is off at launch. Start it with **Start voice** / **Live** or
+hold PTT.
+
+## Verify
 
 ```bash
-curl -s http://127.0.0.1:18090/health            # sidecar ready
-curl -s http://127.0.0.1:18088/health            # LFM3 (legacy only)
-systemctl --user is-active s2s-agent.service opencode-voice-console.service
-.venv/bin/python -m pytest tests/ -q             # 54 tests, offline
-curl -s localhost:49374/api/session -u opencode:<password>   # OpenCode reachable
+# Backend health and diagnostics for the active plan (C example):
+curl -fsS http://127.0.0.1:8793/api/health
+curl -fsS http://127.0.0.1:8793/api/diagnostics
+
+# Focused regression tests, isolated from live state:
+T=$(mktemp -d /tmp/opencode/loki-check.XXXXXX)
+LOKI_STATE_DIR="$T/state" XDG_STATE_HOME="$T/xdg" \
+  QT_QPA_PLATFORM=offscreen PYTHONPATH="$PWD/src" \
+  .venv/bin/python -m pytest -q
+
+node --test tests/test_web_audio_queue.cjs tests/test_web_error_recovery.cjs
 ```
+
+Turns and timings:
+
+- `~/.local/state/opencode-voice-console-plan-{b,c,d}/turns.log`
+- `…/voice-debug.log` — speech end, submission and first playback marks; the
+  last value is device submission, not headphone arrival
+- `…/transcripts.log` — utterance text and debug WAV path
+
+The app has no configured type checker. A passing unit suite is not proof that
+the live microphone path works; exercise the real window when changing capture,
+recognition or playback.
 
 ## Configuration
 
-Everything is environment-driven (`Config` in `config.py`).
+Managed launches set these; do not duplicate them in unit files.
 
-| Variable | Default | Meaning |
-| --- | --- | --- |
-| `OPENCODE_URL` | `http://127.0.0.1:49374` | OpenCode HTTP API |
-| `OPENCODE_PASSWORD` | from `~/.config/opencode/service.json` | Basic auth password |
-| `VOICE_URL` | `ws://127.0.0.1:8766/v1/realtime` | Realtime voice WebSocket |
-| `VOICE_TALKER` | `convfill` | `convfill` \| `legacy` (rollback) |
-| `CONVFILL_URL` | `http://127.0.0.1:18090` | Talker sidecar |
-| `CONVFILL_ACK_DEADLINE_MS` | `250` | First-sentence budget before cached-Kokoro ack |
-| `CONVFILL_FIRST_FILLER_MS` | `5000` | First filler after the ack |
-| `CONVFILL_REPEAT_FILLER_MS` | `20000` | Minimum repeat filler interval |
-| `CONVFILL_PROGRESS_RELAY` | off | Speak intermediate assistant messages mid-turn |
-| `CONVFILL_TURN_TTL_S` | `1800` | Sidecar reaps turns with no activity |
-| `VOICE_MAIN_SESSION` | empty | Session to forward to (id or title); empty = active |
-| `VOICE_MODEL` / `VOICE_MODEL_UNIT` | `lfm3-1.7b-heretic` / `local-lfm3.service` | Legacy voice LLM |
-| `VOICE_LLM_URL` | `http://127.0.0.1:18088` | Legacy LLM telemetry |
+| Variable | Meaning |
+|---|---|
+| `OPENCODE_URL` / `OPENCODE_PASSWORD` | OpenCode API (default `127.0.0.1:49374`; password from the user's service file) |
+| `LOKI_PROFILE` | `b`, `c` or `d` |
+| `LOKI_BACKEND_URL` | This plan's backend (`8792`/`8793`/`8794`) |
+| `LOKI_CHAT_URL` | `8084` for B/C, `18081` for D |
+| `LOKI_SHARED_QWEN`, `LOKI_LOCAL_MODEL` | D's shared resident model and gateway ID |
+| `LOKI_CHAT_TIMEOUT` | D's admission deadline (12 s) |
+| `LOKI_KOKORO_URL` | Shared CPU audio service (C/D) |
+| `LOKI_LFM3_TTS`, `LOKI_STREAMING_ASR` | Plan B speech and recognition |
+| `LOKI_STATE_DIR` | Per-plan state directory (set by the launcher) |
+| `VOICE_TALKER=local` | Managed voice path |
+| `VOICE_INSTANCE` | Single-instance identity per plan |
+| `OPENCODE_VOICE_AUTOSTART=0` | Never open the microphone at launch |
 
-Voice profile (`S2S_KOKORO_VOICE` / `_LANG` / `_SPEED`) is written to
-`~/.config/opencode-voice-console/voice.env` and read by `s2s-agent.service`;
-the original unit is preserved as `s2s-agent.service.voice-backup`.
+Direct `python -m opencode_voice_console` runs use the code defaults; the
+launcher is the supported entry point.
 
-### Rollback
+## Retention and privacy
 
-`VOICE_TALKER=legacy` restores the LFM3 concierge path unchanged. Wiring it
-into the unit and restarting is enough — no code changes.
+- Utterance WAVs (debug): 2 days.
+- Logs: trimmed to about 2 MB.
+- Settled turn records: 30 days per plan database. Unresolved work and rows
+  without a usable timestamp are never pruned.
+- Nothing is uploaded. OpenCode credentials are read from the user's own
+  service file and are not logged.
+- Audio is debug material on disk, not a permanent recording library.
 
-## Legacy V1 architecture
+## Known limits
 
-```text
-┌───────────────────────────────────────────────┐
-│  Voice Console (PySide6)                      │
-│  sessions · captions · mic · tool executor    │
-│  └── TurnCoordinator                          │
-│        binding · dispatch · dedup · ack       │
-│        fillers · progress · latency stats     │
-└───────┬───────────────┬───────────────────────┘
-        │ Realtime WS   │ HTTP
-        ▼               ▼
-  s2s-agent :8766    convfill-talker :18090
-  Parakeet STT         Qwen-0.6B-ConvFill (bf16)
-  Kokoro TTS           Kokoro (warm KPipeline)
-  Smart Turn VAD       per-session dialogue state
-        │
-        │ responses API (legacy path only)
-        ▼
-  local-lfm3 :18088
+- Qwen4 admission currently runs one shared slot; a coding request can make a
+  D voice turn wait. Normal voice turns use lead priority, not preemption.
+- Speech synthesis, recognition and the local worker share the CPU; heavy
+  worker load can cause playback buffering.
+- No echo cancellation. Use headphones for reliable barge-in; on open speakers
+  use a PipeWire echo-cancel source.
+- Parakeet is English-only. `ff_siwis` is a French voice.
+- A long pause can still split a thought after a turn was submitted. Reply
+  latency varies with recognition, the model queue and synthesis.
+- The private 1.7B voice model occasionally needs more than its spoken token
+  budget; the retry keeps the turn but does not make the model larger.
+- Legacy `convfill`, `legacy` and `haru` talker modes remain in the code for
+  history and are outside the managed B/C/D path.
 
-        │ HTTP + Basic auth
-        ▼
-  OpenCode :49374 — sessions · prompts · messages
-```
+## History
 
-`TurnCoordinator` (`talker.py`) owns the lifecycle:
-
-1. `speech_started` → `begin_utterance(session)` binds a `Turn` to the session.
-2. ASR final → verbatim `client.prompt(session, text)`; duplicates inside 2 s
-   are dropped.
-3. Ack thread races the sidecar against `CONVFILL_ACK_DEADLINE_MS`; on timeout
-   it plays the cached Kokoro ack instead (never both).
-4. Watch thread polls the session once a second: committed assistant messages
-   become `reasoner.progress` events; when the session goes idle the final
-   text is spoken and the sidecar turn is committed.
-5. Fillers (`<sil>` knowledge calls) fire only after `FIRST_FILLER_MS` and at
-   most every `REPEAT_FILLER_MS`, and never while our own audio is playing.
-6. Barge-in / session switch cancels the sidecar generation immediately.
-
-## Voices
-
-Kokoro voices are downloaded into the local Hugging Face cache at install time
-(the repo bundles no weights):
-
-| Voice | Language | Notes |
-| --- | --- | --- |
-| `bm_george` | British English | approved default |
-| `bf_emma` | British English | strongest British grade |
-| `bm_fable`, `bm_lewis`, `bm_daniel` | British English | |
-| `bf_isabella`, `bf_alice`, `bf_lily` | British English | |
-| `ff_siwis` | French | replies in French (needs multilingual ASR) |
-
-Pick a voice or speed in the expanded window, or right-click the compact card.
-While Loki is awake a change restarts `s2s-agent` and reconnects. **Preview**
-generates a cached sample under
-`~/.local/share/opencode-voice-console/voice-previews`; set `KOKORO_PYTHON` if
-Kokoro is not in `~/.venvs/s2s`.
-
-## Hex and the microphone
-
-Hex owns push-to-talk. The console polls `hex status --json` and yields while
-Hex records: the mic stream stops, queued speech is cancelled, the card shows
-`○ Hex has mic`, and a manual mute is preserved across the handoff.
-
-## Loki's personality
-
-Loki is a playful trickster with a joker's timing, not a clown — dry wit, one
-light touch per turn, card/heist imagery used sparingly. It never jokes about
-failures, security, private data or lost work, and drops the act entirely when
-something is serious. Session replies are summarized for the ear: no code, no
-paths, no identifiers.
-
-## Voice tools
-
-`list_sessions`, `select_session`, `send_message`, `read_session`,
-`session_status`, `wait_for_session`, `interrupt_session`, `set_microphone`.
-
-Tool results omit session and message IDs on purpose, so the voice model has
-nothing long to read aloud and addresses sessions by title.
-
-Saying "mute", "be quiet", "hush" or "stop listening" mutes without a
-confirmation round-trip; the intent is also intercepted from the transcript so
-it works even if the model misses the tool call.
-
-## Things that are deliberately not spoken
-
-- Hidden reasoning / chain-of-thought.
-- Intermediate agent status chatter (shown in the UI, `CONVFILL_PROGRESS_RELAY`
-  re-enables speech).
-- Raw tool logs, file paths, session/message IDs, URLs, code blocks.
-- Fabricated percentages, ETAs or step counts (REQ-4.2).
-
-## Measured behaviour (this machine)
-
-| Metric | Gate | Measured |
-| --- | --- | --- |
-| Dispatch after ASR final | p95 ≤ 100 ms | 54 ms |
-| Audible ack (warm / cached) | p95 ≤ 500 ms | 295 ms |
-| Playback clear on barge-in | p95 ≤ 200 ms | <1 ms |
-| Cancel round-trip on new turn | p95 ≤ 200 ms | 10 ms |
-| Cross-session / duplicate delivery | 0 | 0 |
-| Leaked boundary tokens spoken | 0 | 0 |
-| Main-inference (LFM3) degradation | ≤ 5% | 4.7% |
-
-Test suite: 54 offline tests (`tests/test_core.py`). A live harness,
-`/tmp/opencode/real_session_regression.py`, drives real OpenCode + sidecar
-through the failure matrix and prints the gate table.
-
-## MVP scope
-
-- [x] Session list with status, project, model, search
-- [x] Live voice transcript and session transcript
-- [x] Voice tool calls for session control
-- [x] Send work to the selected session
-- [x] Announce completed work
-- [x] Mute button and voice-command mute
-- [x] Compact Loki card (card-suit sphere, theme toggle, wake pill)
-- [x] British and French Kokoro voices, adjustable speed, previews
-- [x] Automatic Hex microphone handoff
-- [x] Desktop launcher and systemd user service
-- [x] ConvFill talker: verbatim dispatch, 250 ms ack, sparse fillers
-- [x] Per-session dialogue state, replay dedup, labelled background results
-- [x] Latency instrumentation (`[voice-stats]`, p50/p95, cache rate)
-- [ ] Device pickers
-- [ ] Session creation / model picker
-- [ ] Packaging
-
-## Known limitations
-
-- The speech-to-speech server has one pipeline slot — run one voice client at
-  a time.
-- No echo cancellation: use headphones for reliable barge-in.
-- The voice layer is a concierge; it does not edit files or run commands.
-- `ff_siwis` is a French TTS voice; Parakeet STT here is English-only.
-- The sidecar's knowledge feed is synchronous, so a long multi-sentence
-  response delays the next filler tick (interval always stays ≥20 s).
-- Two local patches to the `speech_to_speech` package must be re-applied after
-  any upgrade: the `_input_terminal_disposition` ASR-final stall fix and
-  `responses_api_request_timeout_s` 75 s.
-
-## Security / privacy
-
-- Audio is processed locally; the app talks only to loopback endpoints.
-- OpenCode credentials come from the user's own service file, are never
-  committed, and are never logged.
-- The voice model can list/read/send/interrupt sessions; it cannot run shell
-  commands. The OpenCode agent owns its own tools and permissions.
+See [BRANCH.md](BRANCH.md) for experiment history, decisions and measurements,
+and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the shared runtime and
+ownership boundaries.
 
 ## License
 
-MIT. See `LICENSE`.
-
-The speech-style skill is adapted from the "soul" prompt in
-[fluxions-ai/vui](https://github.com/fluxions-ai/vui), Apache-2.0. Bundled
-fonts are under the SIL Open Font License; see the `OFL-*.txt` files beside
-them.
+MIT. See `LICENSE`. Bundled fonts are under the SIL Open Font License; see the
+`OFL-*.txt` files beside them. The speech-style guidance is adapted from
+[fluxions-ai/vui](https://github.com/fluxions-ai/vui), Apache-2.0.
