@@ -67,6 +67,9 @@ LOCAL_FACT = re.compile(r'\b(?:installed|running|available|what is|what\'s|which
 GENERIC_TITLE = re.compile(
     r"^(?:(?:loki|luna|assistant|voice)(?:'s)?(?: chat| conversation| voice)?|"
     r"chat|conversation|new chat|new conversation|voice chat)$", re.I)
+META_TOPIC = re.compile(
+    r"^(?:hi|hello|hey|thanks|thank you|who are you|what can you do|"
+    r"tell me what you can do|how are you|are you there)\b", re.I)
 INVESTIGATE = re.compile(
     r'\b(?:investigate|find out|figure out|look into|dig into|'
     r'check (?:the|what|which|who|where|when|why|how|whether|if|logs?|requests?|calls?))\b')
@@ -111,6 +114,14 @@ def usable_session_title(title: str) -> bool:
     """Reject assistant-name and empty-chat titles from the voice model."""
     clean = ' '.join(str(title or '').split()).strip(' "\'.!?')
     return bool(clean) and not GENERIC_TITLE.fullmatch(clean)
+
+
+def topic_text(text: str) -> str:
+    """A session title may fall back to a substantive request, not a greeting."""
+    clean = ' '.join(str(text or '').split()).strip(' "\'.!?')
+    if len(clean.split()) < 4 or META_TOPIC.match(clean):
+        return ''
+    return clean
 
 
 def status_question(text: str) -> bool:
@@ -430,7 +441,7 @@ class WebBackend:
                     with self.lock:
                         suggested = result.get('title') or ''
                         if not usable_session_title(suggested):
-                            suggested = text if len(text.split()) >= 4 else ''
+                            suggested = topic_text(text)
                         self._name_session(session, suggested)
                 self.update(turn_id, 'done', str(result.get('speech') or 'Could you clarify that?'))
                 return

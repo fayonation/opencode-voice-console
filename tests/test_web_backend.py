@@ -644,3 +644,29 @@ def test_assistant_name_is_not_used_as_a_session_title(tmp_path, monkeypatch):
     backend.submit('desktop', 'A', gen, 'q', text, 'chat')
     backend._converse('desktop', 'A', gen, 'q', text)
     assert client.title == text.rstrip('?')
+
+
+def test_greeting_does_not_title_the_session(tmp_path, monkeypatch):
+    _deferred(monkeypatch)
+
+    class NewClient(Client):
+        title = 'New session'
+
+        def get_session(self, sid):
+            return SimpleNamespace(id=sid, title=self.title, busy=False, provider='bifrost-local')
+
+        def recent_text_messages(self, sid, limit):
+            return []
+
+        def rename_session(self, sid, title):
+            self.title = title
+
+    client = NewClient()
+    backend = WebBackend(client, tmp_path / 'state.sqlite',
+                         conversation=SimpleNamespace(respond=lambda *a, **k: {
+                             'route': 'chat', 'speech': 'I can help.', 'request': '',
+                             'title': "Luna's Chat"}))
+    gen = backend.select('desktop', 'A')
+    backend.submit('desktop', 'A', gen, 'q', 'Hello, what can you do for me?', 'chat')
+    backend._converse('desktop', 'A', gen, 'q', 'Hello, what can you do for me?')
+    assert client.title == 'New session'
