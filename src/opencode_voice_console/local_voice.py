@@ -308,7 +308,7 @@ class LocalVoice:
             rows = self.backend.state(current[0]).get('history') or []
         except Exception:
             return
-        for row in rows[-6:]:
+        for row in rows:
             if row.get('route') != 'action':
                 continue
             if row['state'] not in ('submitting', 'accepted', 'queued', 'running', 'awaiting_user'):

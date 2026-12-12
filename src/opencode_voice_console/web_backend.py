@@ -64,6 +64,9 @@ CONSULT_PHRASES = (
 
 LOCAL_HOST = re.compile(r'\b(?:this|my|our) (?:machine|computer|workstation|host)\b')
 LOCAL_FACT = re.compile(r'\b(?:installed|running|available|what is|what\'s|which apps?)\b')
+GENERIC_TITLE = re.compile(
+    r"^(?:(?:loki|luna|assistant|voice)(?:'s)?(?: chat| conversation| voice)?|"
+    r"chat|conversation|new chat|new conversation|voice chat)$", re.I)
 INVESTIGATE = re.compile(
     r'\b(?:investigate|find out|figure out|look into|dig into|'
     r'check (?:the|what|which|who|where|when|why|how|whether|if|logs?|requests?|calls?))\b')
@@ -102,6 +105,12 @@ def investigation_request(text: str) -> bool:
     if match is None or NEGATED.search(clean[:match.start()]):
         return False
     return len(clean.split()) >= 4
+
+
+def usable_session_title(title: str) -> bool:
+    """Reject assistant-name and empty-chat titles from the voice model."""
+    clean = ' '.join(str(title or '').split()).strip(' "\'.!?')
+    return bool(clean) and not GENERIC_TITLE.fullmatch(clean)
 
 
 def status_question(text: str) -> bool:
@@ -154,7 +163,7 @@ class WebBackend:
 
     def _name_session(self, session: str, candidate: str) -> None:
         title = ' '.join(candidate.split()).strip(' "\'.!?')
-        if not title or is_new_voice_title(title):
+        if not title or is_new_voice_title(title) or not usable_session_title(title):
             return
         if len(title) > 64:
             title = title[:65].rsplit(' ', 1)[0][:64] + '…'
@@ -419,8 +428,10 @@ class WebBackend:
             if result['route'] != 'action':
                 if result['route'] == 'chat' and is_new_voice_title(info.title):
                     with self.lock:
-                        self._name_session(session, result.get('title') or
-                                           (text if len(text.split()) >= 4 else ''))
+                        suggested = result.get('title') or ''
+                        if not usable_session_title(suggested):
+                            suggested = text if len(text.split()) >= 4 else ''
+                        self._name_session(session, suggested)
                 self.update(turn_id, 'done', str(result.get('speech') or 'Could you clarify that?'))
                 return
             with self.lock:
@@ -453,7 +464,8 @@ class WebBackend:
                     raise ValueError('Exact request receipt missing; not retried.')
                 self.update(turn_id, 'accepted', 'Accepted by the selected session.')
                 if is_new_voice_title(info.title):
-                    self._name_session(session, result.get('title') or text)
+                    suggested = result.get('title') or text
+                    self._name_session(session, suggested if usable_session_title(suggested) else text)
         except Exception as exc:
             self.update(turn_id, 'uncertain' if dispatch_started else 'error', str(exc))
 

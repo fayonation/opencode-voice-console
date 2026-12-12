@@ -616,3 +616,31 @@ def test_consult_instruction_never_reads_later_turns(tmp_path):
     payload = backend._worker_instruction('A', 'ask', 'Ask the worker about the controls.')
     assert 'fresh evidence' in payload or 'session record' in payload
     assert 'FUTURE SECRET' not in payload
+
+
+def test_assistant_name_is_not_used_as_a_session_title(tmp_path, monkeypatch):
+    _deferred(monkeypatch)
+
+    class NewClient(Client):
+        title = 'New session'
+
+        def get_session(self, sid):
+            return SimpleNamespace(id=sid, title=self.title, busy=False, provider='bifrost-local')
+
+        def recent_text_messages(self, sid, limit):
+            return []
+
+        def rename_session(self, sid, title):
+            self.title = title
+
+    def respond(text, title, history, context, *, voice='bm_fable'):
+        return {'route': 'chat', 'speech': 'ok', 'request': '', 'title': "Luna's Chat"}
+
+    client = NewClient()
+    backend = WebBackend(client, tmp_path / 'state.sqlite',
+                         conversation=SimpleNamespace(respond=respond))
+    gen = backend.select('desktop', 'A')
+    text = 'How should the ghost orb behave in the game?'
+    backend.submit('desktop', 'A', gen, 'q', text, 'chat')
+    backend._converse('desktop', 'A', gen, 'q', text)
+    assert client.title == text.rstrip('?')
