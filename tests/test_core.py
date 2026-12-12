@@ -197,6 +197,8 @@ def test_pipewire_capture_finds_microphone_clients_without_counting_monitor_audi
         {"id": 8, "type": ":Link", "info": {"output-node-id": 2, "input-node-id": 4, "state": "active"}},
     ]
     assert microphone_clients(graph) == {101}
+    graph[4]["info"]["props"].update({"pulse.server.type": "unix", "application.process.id": "303"})
+    assert microphone_clients(graph) == {303}
 
 
 def test_leak_detector_and_captions() -> None:

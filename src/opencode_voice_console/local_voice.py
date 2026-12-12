@@ -294,6 +294,10 @@ class LocalVoice:
     def running(self) -> bool:
         return bool(self._thread and self._thread.is_alive())
 
+    @property
+    def playing(self) -> bool:
+        return self._playing
+
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, name="loki-local-voice", daemon=True)
         self._thread.start()
@@ -335,7 +339,7 @@ class LocalVoice:
         self._hex_busy = bool(busy)
         if busy:
             self._push = self._ptt_flush = self._finish_now = False
-            self.hush()
+            self._hold = None
 
     def finish_now(self) -> None:
         """User says the thought is complete: stop waiting and act on it."""
@@ -580,7 +584,7 @@ class LocalVoice:
 
     def _wait_for_release(self, epoch: int) -> None:
         """Do not start or continue speech while push to talk is held."""
-        while (self._push and epoch == self._epoch
+        while ((self._push or not self._audible()) and epoch == self._epoch
                and not self._stop.is_set()):
             time.sleep(0.05)
 
@@ -602,6 +606,8 @@ class LocalVoice:
                 else:
                     continue
                 if first is None or epoch != self._epoch or self._stop.is_set():
+                    continue
+                if kind != 'stream' and not self._audible():
                     continue
                 if kind != 'heard':
                     self._wait_for_release(epoch)
@@ -632,9 +638,12 @@ class LocalVoice:
                         for offset in range(0, len(raw), 960):
                             # Keep the open device fed while a hold pauses a
                             # reply. The speech cursor stays on the same block.
-                            while (kind != 'heard' and self._push and epoch == self._epoch
+                            while (kind != 'heard' and (self._push or not self._audible())
+                                   and epoch == self._epoch
                                    and not self._stop.is_set()):
                                 underruns += bool(out.write(bytes(960)))
+                            if kind == 'heard' and not self._audible():
+                                break
                             if epoch != self._epoch or self._stop.is_set():
                                 break
                             block = raw[offset:offset + 960]
@@ -1441,6 +1450,11 @@ class LocalVoice:
                         gist = getattr(self.backend, "gist", None)
                         if gist is not None:
                             text = gist(session, turn_id, text)
+                            binding = self.session_getter()
+                            if binding is None or binding[0] != session:
+                                return
+                            if not self._audible():
+                                continue
                     spoken = True
                     if timing is None:
                         self._say(text)

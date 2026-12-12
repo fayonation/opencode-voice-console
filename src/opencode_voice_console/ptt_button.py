@@ -89,6 +89,7 @@ class PushToTalkButton(QPushButton):
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802 (Qt naming)
         self._timer.stop()
         if self._holding:
+            self.setDown(False)
             self._holding = False
             self._apply("armed" if self._armed else "off")
             self.hold_ended.emit()

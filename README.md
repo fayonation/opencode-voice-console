@@ -6,13 +6,15 @@ selected worker finishes. The voice layer binds one utterance to one session,
 forwards the instruction verbatim, and narrates what happened. OpenCode owns the
 work, tools and permissions.
 
-Everything runs on this machine over loopback endpoints. No audio leaves it.
+Loki processes audio locally. OpenCode handles text requests through the
+selected worker's provider.
 
 ## Plans
 
-Three runtime profiles share the same window, session pickers, capture rules
-and turn journal. They differ only in recognition, speech synthesis and the
-voice-conversation model.
+Plans B, C and D are runtime options in one checkout of `main`. No Git branch
+switch is needed. They share the window, preferences and OpenCode sessions.
+Each plan has its own backend and SQLite journal, so switching plans does not
+move earlier voice turns into the new plan.
 
 | Plan | Recognition | Speech | Voice conversation | Backend |
 |---|---|---|---|---|
@@ -27,12 +29,19 @@ copyable log.
 
 B and C share the private CPU voice brain, so switching between them keeps it
 warm. D uses the coding model instead and stops the private brain.
+Selecting D can start the configured Qwen4 service if it is inactive.
+
+For the browser, open `http://127.0.0.1:<port>/` using the active plan's
+backend port above. **Preview** plays the selected voice without opening the
+microphone. **Start voice** requests browser microphone access. Desktop PTT
+and global shortcuts are not browser controls.
 
 ## Using Loki
 
 - **Off / Live / Push to talk.** Choose one. Live captures continuously and
-  submits after a detected pause. Hold **Super+Space** or the on-screen PTT
-  button to keep one turn open; release submits everything spoken, including
+  submits after a detected pause. Select **Push to talk**, then hold
+  **Super+Space** or the on-screen PTT button to keep one turn open.
+  Release submits everything spoken, including
   speech across pauses. Releasing an empty turn sends nothing.
 - **Microphone ownership.** Loki yields while Hex or another PipeWire client
   holds the microphone. Interrupted audio and recognizer state are discarded;
@@ -64,6 +73,8 @@ headphones.
 Requirements: Linux desktop (KDE Wayland; X11 with `QT_QPA_PLATFORM=xcb`),
 Python 3.12+, `systemctl --user`, a running OpenCode server, and the local
 model/audio services for the chosen plan. Model weights are not bundled.
+These steps assume the Loki systemd user units are already provisioned.
+`install-desktop.sh` installs shortcuts and the icon, not the services.
 
 ```bash
 cd /path/to/opencode-voice-console
@@ -77,7 +88,7 @@ Launch a specific plan from a terminal:
 
 ```bash
 ./scripts/loki-plan.sh d backend   # Plan D backend on 8794
-./scripts/loki-plan.sh d desktop --show
+./scripts/loki-plan.sh d desktop   # start in another terminal; --show only raises a running window
 ```
 
 `scripts/loki-plan.sh` is the single source of plan environment: ports, state
@@ -86,13 +97,14 @@ paths, engine URLs, shared-model flags and engine services. The installed
 it. `scripts/loki-plan-{b,c,d}.sh` are compatibility shims.
 
 The shared `loki-web.service` serves the cached CPU audio stack on `8791`
-(Parakeet, Silero/Smart Turn, Kokoro). Plan B additionally needs
+(Parakeet, Silero/Smart Turn, Kokoro). The browser uses its Silero speech
+detector on every plan, including B. Plan B additionally needs
 `loki-plan-b-asr.service` (`8083`), `loki-plan-b-tts.service` (`8082`) and
 `loki-plan-b-chat.service` (`8084`). Plans C/D need the audio service and the
 private brain (C) or the resident Qwen4 (D).
 
-The microphone is off at launch. Start it with **Start voice** / **Live** or
-hold PTT.
+The microphone is off at launch. Select **Live** or **Push to talk** on
+desktop, or **Start voice** in the browser.
 
 ## Verify
 
@@ -101,7 +113,7 @@ hold PTT.
 curl -fsS http://127.0.0.1:8793/api/health
 curl -fsS http://127.0.0.1:8793/api/diagnostics
 
-# Focused regression tests, isolated from live state:
+# Python suite, isolated from live state:
 T=$(mktemp -d /tmp/opencode/loki-check.XXXXXX)
 LOKI_STATE_DIR="$T/state" XDG_STATE_HOME="$T/xdg" \
   QT_QPA_PLATFORM=offscreen PYTHONPATH="$PWD/src" \
@@ -110,9 +122,10 @@ LOKI_STATE_DIR="$T/state" XDG_STATE_HOME="$T/xdg" \
 node --test tests/test_web_audio_queue.cjs tests/test_web_error_recovery.cjs
 ```
 
-Turns and timings:
+Turns and timings under `$XDG_STATE_HOME` (default `~/.local/state`):
 
-- `~/.local/state/opencode-voice-console-plan-{b,c,d}/turns.log`
+- B: `opencode-voice-console/`; C/D: `opencode-voice-console-plan-{c,d}/`.
+- Each directory contains `web-plan-<letter>.sqlite3` and `turns.log`.
 - `…/voice-debug.log` — speech end, submission and first playback marks; the
   last value is device submission, not headphone arrival
 - `…/transcripts.log` — utterance text and debug WAV path
@@ -149,7 +162,8 @@ launcher is the supported entry point.
 - Logs: trimmed to about 2 MB.
 - Settled turn records: 30 days per plan database. Unresolved work and rows
   without a usable timestamp are never pruned.
-- Nothing is uploaded. OpenCode credentials are read from the user's own
+- Audio stays local. Text sent to OpenCode follows the selected worker's
+  provider settings. OpenCode credentials are read from the user's own
   service file and are not logged.
 - Audio is debug material on disk, not a permanent recording library.
 
@@ -166,6 +180,8 @@ launcher is the supported entry point.
   latency varies with recognition, the model queue and synthesis.
 - The private 1.7B voice model occasionally needs more than its spoken token
   budget; the retry keeps the turn but does not make the model larger.
+  It can also say it will check with a worker without starting work. Look
+  for a worker turn and its result before relying on such a statement.
 - Legacy `convfill`, `legacy` and `haru` talker modes remain in the code for
   history and are outside the managed B/C/D path.
 

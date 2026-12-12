@@ -16,9 +16,12 @@ shape exists and what was measured. It is not an operating guide.
 | Dec 12 | Plan D: one resident Qwen4 | Audio `8791`, shared Qwen4 through local-admit `18081`, backend `8794` |
 | Dec 12 | Consolidation | One checkout and launcher for B/C/D; unified UI and turn journal |
 
-All managed plans use `VOICE_TALKER=local` and `scripts/loki-plan.sh`. The old
-B/C checkouts are experiment history; their code is superseded by
-`feat/plan-d-shared-qwen` and was retired after the release backup.
+All managed plans use `VOICE_TALKER=local` and `scripts/loki-plan.sh` on
+`main`. The B/C/D worktrees and feature branches were retired. The local
+comparison branch `save/pre-consolidation-20261212` and tag `save-20261212`
+point to `8541609`. Use `git diff save-20261212 main` to compare committed
+code. The tag does not contain uncommitted work or installed services;
+those are in the private consolidation backup with `RESTORE.md`.
 
 ## Decisions that matter
 
@@ -33,7 +36,7 @@ B/C checkouts are experiment history; their code is superseded by
   admission deadline.
 - **Release-only PTT.** While Super+Space or the PTT button is held, Loki does
   not type, recognize, submit or speak. Cues mark hold and release; the whole
-  utterance is submitted once on release. Live resumes afterward.
+  utterance is submitted once on release. PTT stays selected until changed.
 - **Microphone ownership epochs.** One watcher checks Hex status and PipeWire
   capture links. On handoff, capture closes, buffered audio and recognizer
   state are discarded, and a fresh stream opens when free. A finished reply is
@@ -60,8 +63,8 @@ B/C checkouts are experiment history; their code is superseded by
   is retried once with more room. Plan D keeps its fixed contract. A failed
   poll preserves state; a cancelled or interrupted turn is never overwritten
   by a late reply.
-- **Idle unload is the model service's job.** The desktop never starts, stops,
-  reloads or unloads the resident model. Strata unloads Qwen4 after the
+- **Idle unload is the model service's job.** Loading D can start the resident
+  service. Switching away does not stop it. Strata unloads Qwen4 after the
   configured idle window (`idle_unload_s: 60`) and reloads it on demand.
 
 ## Measurements (this machine)

@@ -76,6 +76,7 @@ def test_click_toggles_and_hold_talks_without_a_phantom_release():
     assert started == [1] and ended == [] and button.property("ptt") == "talking"
     QTest.mouseRelease(button, Qt.MouseButton.LeftButton)
     assert ended == [1] and toggles == [1], "releasing a hold must not toggle"
+    assert not button.isDown()
     assert button.property("ptt") == "armed"
     expanded = PushToTalkButton()
     expanded.set_armed(True)
@@ -274,8 +275,10 @@ def test_super_only_works_when_push_to_talk_is_the_selected_mode():
     window.start_voice(mode="live")
     assert window._ptt_armed is False
     window._ptt_events.put({"type": "ptt_start"})
+    window._ptt_events.put({"type": "ptt_stop"})
     window._drain_ptt()
     assert ("talk", None) not in voice.calls, "Live mode must ignore the Super key"
+    assert ("stop", None) not in voice.calls, "Release must not finalize a Live turn"
 
     window.start_voice(mode="ptt")
     assert window._ptt_armed is True
@@ -286,6 +289,13 @@ def test_super_only_works_when_push_to_talk_is_the_selected_mode():
     window._drain_ptt()
     assert ("stop", None) in voice.calls
     assert window.voice_ptt_btn.property("ptt") == "armed"
+    window._ptt_events.put({"type": "ptt_start"})
+    window._drain_ptt()
+    window.start_voice(mode="live")
+    assert not window._ptt_talking
+    window._ptt_events.put({"type": "ptt_stop"})
+    window._drain_ptt()
+    assert voice.calls.count(("stop", None)) == 1
     window.close()
 
 

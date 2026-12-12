@@ -87,6 +87,10 @@ class HttpAudio:
 
     base: str | None = None
 
+    def voices(self) -> list:
+        from .voices import CHARACTERS
+        return [{"id": voice_id} for voice_id, _ in CHARACTERS]
+
     def has_speech(self, pcm: bytes) -> bool:
         reply = _post("/api/vad", {"pcm": base64.b64encode(pcm).decode()}, base=self.base)
         return bool(reply.get("speech"))
@@ -303,6 +307,16 @@ class Lfm3Audio(HttpAudio):
     def cancel(self) -> None:
         # Playback stops by epoch; V1's Kokoro audio is not cancelled here.
         pass
+
+
+class BrowserLfm3Audio(Lfm3Audio):
+    """Browser onset checks use the shared Silero endpoint, not this server."""
+    base = "http://127.0.0.1:8791"
+
+    def speech(self, text: str, speed: float, voice: str) -> bytes:
+        from .voices import LFM3_VOICES, lfm3_persona
+        engine = next((v for v, _ in LFM3_VOICES if lfm3_persona(v) == voice), LFM3_DEFAULT_VOICE)
+        return Lfm3Audio(engine).speech(text, speed, voice)
 
 
 class HttpBackend:

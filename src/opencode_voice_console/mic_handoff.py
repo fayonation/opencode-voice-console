@@ -42,7 +42,11 @@ def microphone_clients(graph: list[dict]) -> set[int]:
         if source.get("media.class") != "Audio/Source" or target.get("media.class") != "Stream/Input/Audio":
             continue
         client = clients.get(target.get("client.id"), {})
-        pid = client.get("pipewire.sec.pid") or target.get("application.process.id") or client.get("application.process.id")
+        # For Pulse streams the native peer is pipewire-pulse, shared by
+        # every application. Use the originating process for those links.
+        pid = client.get("pipewire.sec.pid")
+        if client.get("pulse.server.type") or not pid:
+            pid = client.get("application.process.id") or target.get("application.process.id") or pid
         if pid:
             capture.add(int(pid))
     return capture

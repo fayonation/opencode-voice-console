@@ -1051,7 +1051,8 @@ class MainWindow(QMainWindow):
                     self._push_start()
             elif kind == "ptt_stop":
                 self._log_ptt("super+space released")
-                self._push_stop()
+                if self._ptt_armed and (self._ptt_talking or self._ptt_pending):
+                    self._push_stop()
             elif kind == "ptt_unavailable":
                 self._ptt_watcher = None
                 self._set_voice_status(
@@ -1970,7 +1971,8 @@ class MainWindow(QMainWindow):
             # while Hex dictates and transcribes the owner's words.
             self.voice.set_hex_busy(busy)
         if busy and running and self.voice is not None:
-            self.voice.cancel_response()
+            if not hasattr(self.voice, "set_hex_busy"):
+                self.voice.cancel_response()
             already = any(
                 entry.get("role") == "system"
                 and entry.get("text") == "Microphone in use; Loki paused."
@@ -1987,9 +1989,13 @@ class MainWindow(QMainWindow):
             self._status("Microphone in use; Loki paused.")
         elif not self.manual_muted:
             waiting = running and self._voice_mode == "ptt"
-            self.wave.set_mode("listening" if running and not waiting else "idle")
-            self._mirror_status("Push to talk · hold Super+Space" if waiting else
-                                "Listening" if running else "Voice off")
+            if running and getattr(self.voice, "playing", False):
+                self.wave.set_mode("speaking")
+                self._set_voice_status("Speaking…")
+            elif not (running and self._assistant_live):
+                self.wave.set_mode("listening" if running and not waiting else "idle")
+                self._mirror_status("Push to talk · hold Super+Space" if waiting else
+                                    "Listening" if running else "Voice off")
             self._status("Microphone available.")
 
     def _update_mute_buttons(self) -> None:
@@ -2939,6 +2945,9 @@ class MainWindow(QMainWindow):
         mode = mode or getattr(self, "_voice_mode", "live")
         self._voice_mode = "ptt" if mode == "ptt" else "live"
         self._ptt_armed = self._voice_mode == "ptt"
+        if not self._ptt_armed:
+            self._ptt_pending = False
+            self._end_talking_guard()
         self.settings.setValue("voice_mode", self._voice_mode)
         self._haru_unloaded = False
         if self.voice is not None and self.voice.running:
@@ -3525,7 +3534,7 @@ class MainWindow(QMainWindow):
             elif kind == "assistant_start":
                 self._leak_retried = False
                 if self.hex_mic_busy:
-                    if self.voice is not None:
+                    if self.voice is not None and not hasattr(self.voice, "set_hex_busy"):
                         self.voice.cancel_response()
                     self._assistant_live = False
                     self._set_voice_status("Microphone in use")

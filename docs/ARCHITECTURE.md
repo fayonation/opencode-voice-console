@@ -46,9 +46,15 @@ Use the desktop shortcut, `scripts/show.sh`, or **Load plan** in either
 layout. The installed `loki-plan-{b,c,d}-desktop.service` units use
 `scripts/loki-desktop.sh <plan>`, a wrapper around `loki-plan.sh <plan> desktop`.
 Their web units use `loki-plan.sh <plan> backend`. The shared audio unit uses
-`scripts/loki-web.sh --audio`. All resolve to this checkout. The old B and C
+`scripts/loki-web.sh --audio`. All resolve to this checkout. The old B, C and D
 checkout worktrees were reconciled and removed after the release backup; their
 uncommitted work is preserved there, and the tracked history is in Git.
+
+The browser connects to the selected plan's web unit. C/D forward audio
+requests to `8791`. B uses `8791` for browser speech detection, Nemotron
+for transcription and LFM3-Audio for speech. The B desktop uses Nemotron's
+streaming detection in Live mode. During desktop microphone handoff, capture
+is discarded but ongoing reply playback pauses and resumes at the same block.
 
 The host's systemd drop-ins set `WorkingDirectory` to this checkout and replace
 `ExecStart` with `/bin/bash` and the corresponding launcher. Unit dependencies

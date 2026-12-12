@@ -14,6 +14,9 @@ function stopAudio() { window.dispatchEvent(new Event('loki-stop-audio')); api('
 async function select() {
   const epoch = ++refreshEpoch; stopAudio(); speechBaseline=true; generation = ''; selected = $('sessions').value;
   $('history').replaceChildren(); $('pending').replaceChildren(); $('title').textContent = 'Loading session';
+  delete $('history').dataset.signature;
+  delete $('pending').dataset.signature;
+  $('activity').textContent = '';
   const binding = await api('/api/select', {browser, session:selected});
   if (epoch !== refreshEpoch) return;
   generation = binding.generation; sessionStorage.lokiSession = selected; await state();
@@ -33,6 +36,7 @@ async function state() {
   $('connection').textContent = 'Local connection'; $('title').textContent = data.title;
   $('worker').textContent = data.pending.length ? 'Worker awaiting your answer' : data.busy ? 'Worker active' : 'Worker idle';
   const latestTurn=data.history[data.history.length-1];
+  $('activity').textContent=latestTurn?.state || '';
   // Completed failures remain in history; only unresolved receipts need a persistent banner.
   if(latestTurn && latestTurn.state==='uncertain') showError(new Error(latestTurn.result),'turn');
   else clearError('turn');
@@ -68,11 +72,16 @@ async function state() {
 async function submit(text, route, prompt) {
   if (sending || !generation || !text.trim()) return;
   sending = true; clearError('operation');
-  const payload = {browser,session:selected,generation,turn_id:crypto.randomUUID(),text,route};
+  const payload = {browser,session:selected,generation,turn_id:crypto.randomUUID(),text,route,voice:$('voice').value};
   if (prompt) {payload.prompt_id=prompt.id;payload.fingerprint=prompt.fingerprint;}
   // Retain uncertain receipt for inspection, never automatically replay POST.
   sessionStorage.lokiLastSubmission=JSON.stringify(payload);
-  try {const result=await api('/api/turn',payload); $('activity').textContent=result.state; $('utterance').value=''; await state();}
+  try {
+    await api('/api/turn',payload);
+    if(payload.session!==selected || payload.generation!==generation)return;
+    if(!prompt && $('utterance').value===text)$('utterance').value='';
+    await state();
+  }
   catch(e) { showError(e); } finally {sending=false;}
 }
 $('sessions').onchange=()=>select().catch(showError);
@@ -106,9 +115,10 @@ function speak(text, preview=false) {
       const clip=new Audio('data:audio/wav;base64,'+data.wav);speaking=clip;
       await new Promise((resolve,reject)=>{
         const finish=()=>{window.removeEventListener('loki-stop-audio',finish);if(speaking===clip)speaking=null;resolve();};
-        clip.onended=finish;clip.onerror=finish;
+        const fail=error=>{reject(error);finish();};
+        clip.onended=finish;clip.onerror=()=>fail(new Error('Audio playback failed.'));
         window.addEventListener('loki-stop-audio',finish,{once:true});
-        clip.play().catch(error=>{finish();reject(error);});
+        clip.play().catch(fail);
       });
     } catch(e){if(valid())showError(e);}
   });
@@ -117,7 +127,7 @@ function speak(text, preview=false) {
 function observeSpeech(rows) {
   const fresh=[];
   for(const row of rows){const key=row.id+':'+row.state;
-    if(!spoken.has(key) && ['done','accepted','answered'].includes(row.state) && row.result) fresh.push(row);
+    if(!spoken.has(key) && ['done','answered'].includes(row.state) && row.result) fresh.push(row);
     if(speechBaseline)spoken.add(key);
   }
   if(speechBaseline){speechBaseline=false;return;}
@@ -140,7 +150,7 @@ async function finishUtterance(force=false) {
   const bytes=new Uint8Array(pcm.buffer);let binary='';for(let i=0;i<bytes.length;i+=8192) binary+=String.fromCharCode(...bytes.subarray(i,i+8192));
   try {const result=await api('/api/transcribe',{pcm:btoa(binary),final:force});
     await checkHex();
-    if(!hexBusy && binding.hexEpoch===hexEpoch && result.complete && binding.session===selected && binding.generation===generation && revision===speechRevision){
+    if(stream && !muted && inputBinding===binding && !hexBusy && binding.hexEpoch===hexEpoch && result.complete && binding.session===selected && binding.generation===generation && revision===speechRevision){
       frames=[];samples=0;silence=0;inputBinding=null;
       if(result.text.trim()) {
         $('utterance').value=result.text;
@@ -153,6 +163,8 @@ async function finishUtterance(force=false) {
 }
 function endVoice(){stopAudio();if(processor)processor.disconnect();if(source)source.disconnect();if(stream)stream.getTracks().forEach(t=>t.stop());if(audioContext)audioContext.close();stream=null;frames=[];samples=0;inputBinding=null;$('mute').disabled=true;$('unload').disabled=true;$('connect').disabled=false;$('audio').textContent='Voice ended. Microphone released; accepted work continues.';}
 $('connect').onclick=async()=>{
+  if(stream || $('connect').disabled)return;
+  $('connect').disabled=true;
   try {const health=await api('/api/health');if(!health.audio)throw new Error('CPU audio is off. Ask the developer to enable the isolated --audio profile first.');
     await checkHex();
     if(hexBusy) throw new Error('Hex has the microphone or its status is unavailable. Try when Hex is idle.');
@@ -163,7 +175,7 @@ $('connect').onclick=async()=>{
     let onset=[], onsetSamples=0, vadChecking=false;
     const captureStream=stream;
     processor.port.onmessage=async e=>{
-      if(muted || hexBusy || !generation)return;
+      if(stream!==captureStream || muted || hexBusy || !generation)return;
       const frame=e.data;let energy=0;for(const value of frame)energy+=value*value;
       const voiced=Math.sqrt(energy/frame.length)>.012;
       if(!inputBinding){

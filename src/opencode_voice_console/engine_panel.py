@@ -86,7 +86,7 @@ def served_model(url: str, timeout: float = 1.5) -> tuple[bool, str, str]:
             body = _json.loads(response.read() or b"{}")
         if isinstance(body.get("data"), list):  # OpenAI /v1/models shape
             first = (body["data"] or [{}])[0].get("id") or ""
-            return True, str(first).split("/")[-1], ""
+            return bool(first), str(first).split("/")[-1], "" if first else "No model loaded"
         model = str(body.get("model") or "")
         return bool(body.get("ok")), model.split("/")[-1], str(body.get("error") or "")
     except urllib.error.HTTPError as exc:
@@ -385,9 +385,10 @@ class EngineChip(QFrame):
         row.setSpacing(4)
         self.dot = QLabel("○")
         self.dot.setObjectName("engDot")
-        self.text = QLabel(f"{engine.label} · {engine.model}")
+        # Keep the role readable even with all four pairs of controls visible.
+        self.text = QLabel(engine.label)
         self.text.setObjectName("engName")
-        self.text.setToolTip(engine.detail)
+        self.text.setToolTip(f"{engine.model}\n{engine.detail}")
         # Words, not icon glyphs: the desktop font here has no reliable glyphs
         # for ↻ / ⏻, and a missing glyph reads as a broken control.
         self.reload = QPushButton("Reload")
@@ -476,13 +477,13 @@ class EngineStrip(QFrame):
     def refresh(self) -> None:
         for engine in ENGINES:
             chip = self.chips[engine.key]
-            ok, why = probe(engine.health, timeout=0.8)
-            active = bool(engine.unit) and unit_active(engine.unit)
             if engine.key == "thinker":
-                ok, model, error = served_model(
+                ok, model, why = served_model(
                     engine.health.replace('/health', '/v1/models'), timeout=0.8)
-                chip.text.setText(f"Thinking · {model[:22]}" if ok and model else "Thinking · none loaded")
-                chip.text.setToolTip(engine.detail if ok else f"No conversation model: {error}")
+                chip.text.setToolTip(f"{model}\n{engine.detail}" if ok else f"No conversation model: {why}")
+            else:
+                ok, why = probe(engine.health, timeout=0.8)
+            active = bool(engine.unit) and unit_active(engine.unit)
             if ok:
                 chip.dot.setText("●")
                 chip.dot.setStyleSheet("color: #34d399;")

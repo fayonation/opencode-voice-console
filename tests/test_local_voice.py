@@ -64,6 +64,36 @@ def voice(audio, backend, session=('A', 'gen-1')):
     return v, events, seen
 
 
+def test_handoff_pauses_a_spoken_reply_at_the_next_block(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    v, _, _ = voice(Audio(), Backend())
+    blocks = []
+
+    class Output:
+        def __enter__(self):
+            return self
+
+        def write(self, block):
+            blocks.append(block)
+            if len(blocks) == 1:
+                v.set_hex_busy(True)
+            elif len(blocks) == 2:
+                v.set_hex_busy(False)
+
+        def __exit__(self, *args):
+            v._stop.set()
+
+    monkeypatch.setitem(sys.modules, 'sounddevice', SimpleNamespace(RawOutputStream=lambda **kw: Output()))
+    chunks = queue.Queue()
+    chunks.put((b'a' * 960 + b'b' * 960,))
+    chunks.put(None)
+    v._play.put(('stream', chunks, v._epoch, None))
+    v._play_loop()
+    assert blocks == [b'a' * 960, bytes(960), b'b' * 960]
+
+
 def drain(events):
     out = []
     while not events.empty():

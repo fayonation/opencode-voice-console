@@ -19,6 +19,10 @@ vm.runInContext(source.slice(source.indexOf('async function state()'), source.in
   await vm.runInContext('state()', context);
   assert.equal($('error').textContent, '');
   assert.equal($('connection').textContent, 'Local connection');
+  $('activity').textContent = 'conversing';
+  response.history = [{state:'done', result:'Answer'}];
+  await vm.runInContext('state()', context);
+  assert.equal($('activity').textContent, 'done');
   vm.runInContext("showError(new Error('Submission uncertain'));showError(new Error('Failed to fetch'),'poll')", context);
   await vm.runInContext('state()', context);
   assert.equal($('error').textContent, 'Submission uncertain');

@@ -209,12 +209,18 @@ def main():
     if args.audio:
         from .web_audio import LocalAudio
         audio = LocalAudio()
+    elif os.environ.get('LOKI_PROFILE') in ('c', 'd'):
+        from .backend_link import KokoroAudio
+        audio = KokoroAudio(os.environ['LOKI_KOKORO_URL'])
+    elif os.environ.get('LOKI_PROFILE') == 'b':
+        from .backend_link import BrowserLfm3Audio
+        audio = BrowserLfm3Audio()
     def monitor():
         while True:
             backend.reconcile()
             time.sleep(1)
     threading.Thread(target=monitor, daemon=True).start()
-    if audio is not None:
+    if args.audio:
         def warm() -> None:
             for voice in ('bm_fable', 'ff_siwis'):
                 for speed in (1.0, 0.9, 1.15):
