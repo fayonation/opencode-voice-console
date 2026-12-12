@@ -37,6 +37,8 @@ to the selected worker for a read-only check. If that worker starts background
 work, the journal matches the returning child result to the original request
 before marking it complete. The spoken reply waits if another app has the
 microphone, and remains in its own session's history if the user switches away.
+If the small voice model overruns its spoken budget and truncates its own
+JSON, the turn is retried once with more room instead of being discarded.
 
 ## Installed launchers
 

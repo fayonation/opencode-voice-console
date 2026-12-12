@@ -78,6 +78,33 @@ def test_invalid_intent_fails_closed(monkeypatch):
             LocalConversation().respond('Hi', 'Test', [], [])
 
 
+def test_truncated_reply_is_retried_with_room_instead_of_lost(monkeypatch):
+    from types import SimpleNamespace
+
+    import opencode_voice_console.local_conversation as conversation
+
+    monkeypatch.setattr(conversation, 'CHAT_URL', 'http://127.0.0.1:8084')
+    monkeypatch.setenv('LOKI_LOCAL_API_KEY', 'test-only')
+    monkeypatch.setenv('LOKI_LOCAL_MODEL', 'local-llama/test-model')
+    budgets = []
+
+    def post(*args, **kwargs):
+        budgets.append(kwargs['json']['max_tokens'])
+        if len(budgets) == 1:
+            content = '{"route":"chat","speech":"The first twenty calls came from'
+            finish = 'length'
+        else:
+            content = '{"route":"chat","speech":"The first twenty calls came from OpenCode.","request":""}'
+            finish = 'stop'
+        return SimpleNamespace(ok=True, json=lambda: {'choices': [
+            {'message': {'content': content}, 'finish_reason': finish}]})
+
+    monkeypatch.setattr('opencode_voice_console.local_conversation.requests.post', post)
+    result = LocalConversation().respond('Where did the first calls come from?', 'Test', [], [])
+    assert result['speech'] == 'The first twenty calls came from OpenCode.'
+    assert budgets == [160, 480]
+
+
 def test_conversation_waits_for_the_gateway_admission_window(monkeypatch):
     import pytest
     from types import SimpleNamespace

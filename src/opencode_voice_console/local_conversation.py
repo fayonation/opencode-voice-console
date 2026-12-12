@@ -24,6 +24,14 @@ class InvalidConversationResponse(ValueError):
 CHAT_URL = os.environ.get("LOKI_CHAT_URL", "http://127.0.0.1:18081").rstrip("/")
 
 
+def _finish_reason(response) -> str:
+    """Why the model stopped, without consuming a body we still need."""
+    try:
+        return str(response.json()['choices'][0].get('finish_reason') or '')
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        return ''
+
+
 def _auth_headers() -> dict:
     """The shared gateway needs a key; a private llama-server does not."""
     if CHAT_URL.endswith(":18081"):
@@ -272,6 +280,18 @@ class LocalConversation:
             # Keep raw backend details local/on screen, never put them into the
             # next conversational model history or an audible response.
             raise RuntimeError(f'Local conversation service unavailable (HTTP {response.status_code}). No work was sent.')
+        if _finish_reason(response) == 'length':
+            # A small CPU model sometimes overruns the short spoken budget and
+            # cuts its own JSON in half. Retry once with room instead of
+            # discarding a turn that was heard correctly.
+            payload['max_tokens'] *= 3
+            try:
+                response = requests.post(CHAT_URL + '/v1/chat/completions', headers=headers,
+                                         json=payload, timeout=(3, timeout + 5))
+            except requests.exceptions.Timeout as exc:
+                raise BusyError('The local conversation model timed out.') from exc
+            if not response.ok:
+                raise RuntimeError(f'Local conversation service unavailable (HTTP {response.status_code}). No work was sent.')
         try:
             content = response.json()['choices'][0]['message']['content']
             if not isinstance(content, str):
