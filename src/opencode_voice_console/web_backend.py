@@ -242,8 +242,6 @@ class WebBackend:
                     raise ValueError('Turn ID already belongs to a different request.')
                 return dict(previous)
             self._bound(browser, session, generation)
-            if route in {'action', 'answer'}:
-                self._local_worker(session)
             prompts = self.client.pending_prompts(session)  # fail closed on API failure
             if route == 'action':
                 busy = self.db.execute(
@@ -391,12 +389,6 @@ class WebBackend:
             + consult
         )
 
-    def _local_worker(self, session):
-        info = self.client.get_session(session)
-        provider = getattr(info, 'provider', '')
-        if provider != PROVIDER:
-            raise ValueError('This session uses a non-local worker. No conversation or answer was sent; select an explicitly local session.')
-
     def _prepare_worker(self, session, turn_id):
         """Only for a new action. Reconciliation and permission replies never rebind."""
         try:
@@ -404,7 +396,7 @@ class WebBackend:
         except WorkerUnavailable:
             raise
         except Exception as exc:
-            raise WorkerUnavailable("Couldn't verify the local worker. Nothing was sent.") from exc
+            raise WorkerUnavailable("Couldn't verify the session's worker. Nothing was sent.") from exc
         with self.db:
             self.db.execute("UPDATE turns SET worker_model=? WHERE id=?", (model, turn_id))
 
@@ -425,7 +417,7 @@ class WebBackend:
             info = self.client.get_session(session)
             if WORKER_QUESTION.fullmatch(question):
                 slot = self.client.worker_slot(info)
-                reply = f'The local worker is ready: {slot.model}.' if slot.state == 'ready' else slot.reason
+                reply = f'This session\'s worker is ready: {slot.model}.' if slot.state == 'ready' else slot.reason
                 self.update(turn_id, 'done', reply)
                 return
             if BUSY_QUESTION.fullmatch(question):
@@ -533,7 +525,6 @@ class WebBackend:
                     # Keep the record, but do not speak an error for work they left.
                     self.update(turn_id, 'cancelled', 'Session left before this was sent.')
                     return
-                self._local_worker(session)
                 if self.client.pending_prompts(session):
                     raise ValueError('A pending question needs your attention before new work.')
                 row = self.db.execute('SELECT * FROM turns WHERE id=?', (turn_id,)).fetchone()

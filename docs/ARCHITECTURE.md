@@ -39,8 +39,9 @@ uses the admitted gateway ID; OpenCode actions use the picker ID. New sessions
 use `bifrost-local/loki-unassigned` to avoid inheriting a remote default.
 Only a new worker action may change an idle local session's model, after inbox
 and pending-question checks. Loki reads the binding back and journals
-`worker_model` before prompting. Selection, poll recovery and permission
-answers do not rebind. OpenCode's model change and prompt are separate calls:
+`worker_model` before prompting. A session on any other provider keeps its own
+model and is never rebound. Selection, poll recovery and permission answers do
+not rebind. OpenCode's model change and prompt are separate calls:
 an external switcher can still change a session, and a snapshot does not
 reserve capacity. The gateway enforces admission at inference time.
 

@@ -197,13 +197,27 @@ class OpenCodeClient:
 
     def worker_slot(self, info: Session) -> WorkerSlot:
         if info.provider != PROVIDER:
-            return WorkerSlot("blocked", reason="Select a local session to use the worker.")
+            # A session's own worker is authoritative, local or not. Local
+            # discovery must never block a remote or cloud session.
+            if info.provider in ("", "unknown") or info.model in ("", "unknown"):
+                return WorkerSlot("blocked", reason="This session has no model selected.")
+            return WorkerSlot("busy" if info.busy else "ready", info.model,
+                              "This session is already working." if info.busy else "")
         if info.busy:
             return WorkerSlot("busy", info.model, "This session is already working.")
         return discover(self, info.model)
 
     def prepare_worker(self, session_id: str) -> str:
         info = self.get_session(session_id)
+        if info.provider != PROVIDER:
+            if info.provider in ("", "unknown") or info.model in ("", "unknown"):
+                raise WorkerUnavailable("This session has no model selected.")
+            if info.busy:
+                raise WorkerUnavailable("This session is already working.")
+            inbox = self._json("GET", f"/api/session/{session_id}/inbox")
+            if inbox.get("data") != [] or self.pending_prompts(session_id):
+                raise WorkerUnavailable("The session has pending work. Nothing was sent.")
+            return info.model
         slot = self.worker_slot(info)
         if slot.state != "ready":
             raise WorkerUnavailable(slot.reason)
@@ -219,7 +233,7 @@ class OpenCodeClient:
                           json={"model": {"providerID": PROVIDER, "id": slot.model}})
         current = self.get_session(session_id)
         if current.busy or current.provider != PROVIDER or current.model != slot.model:
-            raise WorkerUnavailable("Couldn't confirm the local worker. Nothing was sent.")
+            raise WorkerUnavailable("Couldn't confirm the session's worker model. Nothing was sent.")
         return slot.model
 
     def rename_session(self, session_id: str, title: str) -> None:

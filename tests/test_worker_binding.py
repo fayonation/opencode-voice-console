@@ -86,16 +86,24 @@ def test_stale_or_unavailable_slot_is_rejected_before_any_mutation(monkeypatch):
     assert harness.queries == []
 
 
-def test_nonlocal_session_is_rejected_without_discovery(monkeypatch):
+def test_nonlocal_session_uses_its_own_worker_without_discovery(monkeypatch):
     harness = BindHarness(
         monkeypatch,
         WorkerSlot("ready", TARGET),
-        [_session(provider="openai")],
+        [_session(provider="openai", model=TARGET)],
     )
-    with pytest.raises(WorkerUnavailable, match="Select a local session"):
-        harness.client.prepare_worker(SESSION)
+    assert harness.client.prepare_worker(SESSION) == TARGET
     assert harness.discovered == []
     assert harness.requests == []
+    assert harness.queries == [("GET", f"/api/session/{SESSION}/inbox")]
+
+
+def test_worker_slot_reports_a_remote_session_model(monkeypatch):
+    harness = BindHarness(monkeypatch, WorkerSlot("ready", TARGET), [])
+    slot = harness.client.worker_slot(
+        _session(provider="opencode-go", model="deepseek-v4.1-flash"))
+    assert (slot.state, slot.model) == ("ready", "deepseek-v4.1-flash")
+    assert harness.discovered == []
 
 
 def test_busy_session_is_rejected_without_discovery(monkeypatch):
@@ -190,7 +198,7 @@ def test_unconfirmed_rebind_is_rejected(monkeypatch, confirmation):
         WorkerSlot("ready", TARGET),
         [_session(), _session(), confirmation],
     )
-    with pytest.raises(WorkerUnavailable, match="Couldn't confirm the local worker"):
+    with pytest.raises(WorkerUnavailable, match="Couldn't confirm the session's worker"):
         harness.client.prepare_worker(SESSION)
     assert len(harness.model_post()) == 1
 
@@ -204,6 +212,7 @@ class WorkerClient:
         self.prepares = []
         self.prompts = []
         self.renames = []
+        self.answers = []
         self.session = _session(model=model, title="Plan session")
 
     def prepare_worker(self, sid):
@@ -223,7 +232,7 @@ class WorkerClient:
         return {"id": kwargs["message_id"]}
 
     def reply_prompt(self, prompt, body):
-        raise AssertionError("no permission reply expected")
+        self.answers.append((prompt, body))
 
     def rename_session(self, sid, title):
         self.renames.append((sid, title))
@@ -242,15 +251,34 @@ class DeferredThread:
         pass
 
 
-@pytest.mark.parametrize("provider", [None, "", "openai"])
-def test_unverified_provider_cannot_receive_an_answer(tmp_path, provider):
+@pytest.mark.parametrize("provider", [None, "", "openai", "opencode-go"])
+def test_any_session_provider_can_receive_an_answer(tmp_path, provider):
+    prompt = {'id': 'p1', 'sessionID': SESSION, '_kind': 'permission', 'action': 'write'}
     client = WorkerClient()
     client.session.provider = provider
+    client.pending_prompts = lambda sid: [prompt]
     backend = WebBackend(client, tmp_path / "state.sqlite")
     generation = backend.select("browser", SESSION)
-    with pytest.raises(ValueError, match="non-local"):
-        backend.submit("browser", SESSION, generation, "reply", "yes", "answer")
-    assert backend.history(SESSION) == []
+    fingerprint = backend.fingerprint(prompt)
+    turn = backend.submit("browser", SESSION, generation, "reply", "yes", "answer",
+                          "p1", fingerprint)
+    assert turn["state"] == "answered"
+    assert len(client.answers) == 1 and client.answers[0][0] == prompt
+    assert client.prompts == []
+
+
+@pytest.mark.parametrize("provider,model", [
+    ("openai", "unknown"), ("", "unknown"),
+])
+def test_remote_session_without_a_model_is_not_dispatched(monkeypatch, provider, model):
+    harness = BindHarness(
+        monkeypatch,
+        WorkerSlot("ready", TARGET),
+        [_session(provider=provider, model=model)],
+    )
+    with pytest.raises(WorkerUnavailable, match="no model"):
+        harness.client.prepare_worker(SESSION)
+    assert harness.requests == []
 
 
 def test_direct_action_stores_the_verified_worker_model(tmp_path):

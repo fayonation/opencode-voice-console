@@ -34,10 +34,12 @@ brain. Use B or C to keep chatting while rendering with no worker loaded.
 ### Local worker slot
 
 The worker indicator shows the current model and availability. Ask **“Is the
-worker available?”** to check without sending a task. Loki checks the admission
-gate, healthy residents, registry validation and OpenCode's local text/tool
-routes. It keeps a compatible session model when possible. A new local session
-starts unassigned and binds on its first worker request.
+worker available?”** to check without sending a task. A session bound to any
+provider uses its own model; a cloud session is never blocked by local model
+discovery. For local sessions, Loki checks the admission gate, healthy
+residents, registry validation and OpenCode's local text/tool routes, and keeps
+a compatible session model when possible. A new local session starts unassigned
+and binds on its first worker request.
 
 If the worker is unavailable or busy, Loki declines new work. It refreshes
 availability automatically; ask again to submit a declined request. Loki never
