@@ -16,6 +16,7 @@ execution; changing plans does not move or restart those sessions.
 | Mic handoff and capture, release and playback | `mic_handoff.py`, `local_voice.py` |
 | ASR, TTS and backend transport | `streaming_asr.py`, `backend_link.py` |
 | Turn journal, dispatch, readback and session titles | `web_backend.py`, `local_conversation.py`, `opencode.py` |
+| Worker eligibility and admission snapshot | `worker_slot.py` |
 | HTTP transport and optional browser client | `web.py`, `web_static/` |
 
 During Push to talk, the desktop keeps audio locally until release. Plan B
@@ -31,6 +32,17 @@ Opening a session is a read and a binding, not a worker prompt. The voice
 model can title a fresh session in its first substantive response without a
 separate inference call. Direct worker submissions use a short title from the
 request. Titles chosen by the user or already set in OpenCode are preserved.
+
+`worker_slot.py` matches the local admission snapshot to the model registry
+and OpenCode's enabled chat catalog by served ID, not display name. Plan D
+uses the admitted gateway ID; OpenCode actions use the picker ID. New sessions
+use `bifrost-local/loki-unassigned` to avoid inheriting a remote default.
+Only a new worker action may change an idle local session's model, after inbox
+and pending-question checks. Loki reads the binding back and journals
+`worker_model` before prompting. Selection, poll recovery and permission
+answers do not rebind. OpenCode's model change and prompt are separate calls:
+an external switcher can still change a session, and a snapshot does not
+reserve capacity. The gateway enforces admission at inference time.
 
 Questions about what's installed or running on this workstation go directly
 to the selected worker for a read-only check. If that worker starts background

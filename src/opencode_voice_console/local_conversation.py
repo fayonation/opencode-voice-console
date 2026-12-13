@@ -62,6 +62,20 @@ class LocalConversation:
         gateway answers 400 'could not auto resolve a provider'.
         """
         override = os.environ.get('LOKI_LOCAL_MODEL')
+        if not override and os.environ.get('LOKI_SHARED_QWEN') == '1':
+            from .opencode import OpenCodeClient, load_password
+            from .worker_slot import discover
+
+            if not _gateway():
+                raise RuntimeError('Plan D requires the local admission gateway.')
+            client = OpenCodeClient(os.environ.get('OPENCODE_URL', 'http://127.0.0.1:49374'), load_password())
+            try:
+                slot = discover(client)
+            finally:
+                client.close()
+            if not slot.gateway_id:
+                raise RuntimeError(f'{slot.reason} Use Plan B or C for private conversation.')
+            return slot.gateway_id
         if override and not (force and os.environ.get('LOKI_SHARED_QWEN') == '1'):
             return override
         if cls._model_id and cls._model_url != CHAT_URL:
@@ -73,7 +87,7 @@ class LocalConversation:
         if not ids:
             raise RuntimeError('No local model is served; no conversation was sent.')
         if override and override not in ids:
-            raise RuntimeError(f'The Plan D Qwen4 model is not served: {override}')
+            raise RuntimeError(f'The configured local model is not served: {override}')
         if override:
             return override
         cls._model_id = str(ids[0])
@@ -158,7 +172,8 @@ class LocalConversation:
                 'is chat unless they ask you to check with the worker. Answer from worker context '
                 'or say you cannot confirm. A real worker result outranks earlier voice replies. '
                 'If it is unclear whether they want a check or a change, clarify. '
-                'For chat or clarify, leave request empty and never promise to make changes. '
+                'For chat or clarify, leave request empty. Never claim or promise a worker check or change. '
+                'For creative advice, give a concrete suggestion directly. '
                 'One or two short spoken sentences, no code or paths. '
                 'Examples: "What do you think about a ghost orb?" -> '
                 '{"route":"chat","speech":"It would make rallies harder to read.","request":""}. '
@@ -243,7 +258,8 @@ class LocalConversation:
                    'chat_template_kwargs': {'enable_thinking': False}}
         if shared_qwen:
             headers['x-local-priority'] = 'lead'
-            payload['reasoning_effort'] = 'none'
+            if 'qwen' in payload['model'].lower():
+                payload['reasoning_effort'] = 'none'
         if private:
             # A private server enforces our JSON shape; the shared gateway
             # rejects response_format upstream.
@@ -263,7 +279,7 @@ class LocalConversation:
                                      json=payload, timeout=(3, timeout + 5))
         except requests.exceptions.Timeout as exc:
             raise BusyError('The local conversation model timed out.') from exc
-        if not response.ok and response.status_code in (400, 404):
+        if not shared_qwen and not response.ok and response.status_code in (400, 404):
             # The resident model may have been switched since the id was cached.
             # Refresh once, then report honestly instead of wedging the app.
             retry = dict(headers=headers, json=payload, timeout=(3, timeout + 5))

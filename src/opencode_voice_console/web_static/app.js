@@ -27,6 +27,41 @@ async function sessions() {
   if (rows.some(s => s.id === old)) $('sessions').value = old;
   if ($('sessions').value && (!generation || selected !== $('sessions').value)) await select();
 }
+const WORKER_STATE_LABELS = {ready:'Worker ready',busy:'Worker active',unavailable:'Worker unavailable',blocked:'Worker blocked'};
+function shortWorkerModel(value) {
+  const text = String(value || '').split('/').pop().trim();
+  return text.length > 30 ? text.slice(0, 29) + '…' : text;
+}
+function workerModel(data) {
+  const worker = data.worker || {};
+  const preferred = shortWorkerModel(worker.model);
+  if (preferred || !data.busy) return preferred;
+  const rows = Array.isArray(data.history) ? data.history : [];
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (row && row.route === 'action' && row.worker_model) return shortWorkerModel(row.worker_model);
+  }
+  return '';
+}
+function renderWorkerStatus(data) {
+  const el = $('worker'); if (!el) return;
+  const pending = Array.isArray(data.pending) ? data.pending : [];
+  const rows = Array.isArray(data.history) ? data.history : [];
+  const worker = data.worker || {};
+  const uncertain = rows.some(row => row.state === 'uncertain');
+  const model = workerModel(data);
+  let text;
+  if (pending.length) text = 'Worker awaiting your answer';
+  else if (uncertain) text = 'Worker receipt uncertain · not retried';
+  else {
+    text = WORKER_STATE_LABELS[String(worker.state || '').toLowerCase()]
+      || (data.busy ? 'Worker active' : 'Worker idle');
+    if (model) text += ' · ' + model;
+  }
+  el.textContent = text;
+  const reason = String(worker.reason || '').trim();
+  el.title = [reason, worker.model && worker.model !== model ? worker.model : ''].filter(Boolean).join('\n');
+}
 async function state() {
   if (!selected || !generation) return;
   const session = selected, epoch = refreshEpoch;
@@ -34,11 +69,14 @@ async function state() {
   if (selected !== session || epoch !== refreshEpoch) return;
   clearError('poll');
   $('connection').textContent = 'Local connection'; $('title').textContent = data.title;
-  $('worker').textContent = data.pending.length ? 'Worker awaiting your answer' : data.busy ? 'Worker active' : 'Worker idle';
+  renderWorkerStatus(data);
   const latestTurn=data.history[data.history.length-1];
-  $('activity').textContent=latestTurn?.state || '';
+  if(!$('activity').dataset.audio) $('activity').textContent=latestTurn?.state==='conversing'
+    ? ($('readiness').dataset.shared==='true'?'Waiting for shared model…':'Waiting for a reply…')
+    : latestTurn?.state || '';
   // Completed failures remain in history; only unresolved receipts need a persistent banner.
-  if(latestTurn && latestTurn.state==='uncertain') showError(new Error(latestTurn.result),'turn');
+  const uncertain=data.history.find(t=>t.state==='uncertain');
+  if(uncertain) showError(new Error(uncertain.result || 'Delivery uncertain. Not retried.'),'turn');
   else clearError('turn');
   observeSpeech(data.history);
   const history=$('history'), signature=JSON.stringify(data.history);
@@ -53,7 +91,7 @@ async function state() {
   }));
   if(follow) history.scrollTop=history.scrollHeight;
   }
-  $('model').textContent=data.model || '';
+  $('model').textContent=data.worker ? data.worker.model || '' : data.model || '';
   if(data.messages) $('worker-history').replaceChildren(...data.messages.map(m=>{const p=document.createElement('p');p.textContent=m.role+': '+m.text;return p;}));
   pending = data.pending;
   const pendingSignature=JSON.stringify(pending.map(p=>[p.id,p.fingerprint]));
@@ -110,9 +148,13 @@ function speak(text, preview=false) {
   speechQueue=speechQueue.then(async()=>{
     if(!valid())return;
     try {
+      $('activity').dataset.audio='playback';
+      $('activity').textContent='Preparing audio…';
       const data=await api('/api/speech',{text,speed:Number($('speed').value),voice:$('voice').value});
       if(!valid())return;
       const clip=new Audio('data:audio/wav;base64,'+data.wav);speaking=clip;
+      clip.onplaying=()=>{if(valid())$('activity').textContent='Speaking…';};
+      clip.onwaiting=()=>{if(valid())$('activity').textContent='Buffering audio…';};
       await new Promise((resolve,reject)=>{
         const finish=()=>{window.removeEventListener('loki-stop-audio',finish);if(speaking===clip)speaking=null;resolve();};
         const fail=error=>{reject(error);finish();};
@@ -121,31 +163,47 @@ function speak(text, preview=false) {
         clip.play().catch(fail);
       });
     } catch(e){if(valid())showError(e);}
+    finally {
+      if($('activity').dataset.audio==='playback'){
+        delete $('activity').dataset.audio;
+        $('activity').textContent='';
+      }
+    }
   });
   return speechQueue;
 }
 function observeSpeech(rows) {
   const fresh=[];
   for(const row of rows){const key=row.id+':'+row.state;
-    if(!spoken.has(key) && ['done','answered'].includes(row.state) && row.result) fresh.push(row);
+    const refused=row.state==='error' && row.route==='action' && !row.worker_model &&
+      row.result?.startsWith('Worker unavailable.');
+    if(!spoken.has(key) && (['done','answered'].includes(row.state) || refused) && row.result) fresh.push(row);
     if(speechBaseline)spoken.add(key);
   }
   if(speechBaseline){speechBaseline=false;return;}
   if(stream && !muted && !hexBusy && !samples && fresh.length) {
     for(const row of fresh) {
-    spoken.add(row.id+':'+row.state);
-    if(row.route==='action' && row.state==='done') {
+    if(row.route==='action') {
+      if(speaking || sending || checking || $('activity').dataset.audio ||
+         rows.some(r=>r.state==='conversing') || fresh.some(r=>r.route==='chat'))continue;
+      const key=row.id+':'+row.state;
+      spoken.add(key);
+      if(row.state==='error'){speak(row.result);continue;}
       const epoch=audioEpoch, session=selected;
       api('/api/gist',{session,turn_id:row.id}).then(result=>{
-        if(epoch===audioEpoch && session===selected && !samples) speak(result.text);
+        if(session!==selected)return;
+        if(samples || checking || sending || muted || hexBusy || speaking){spoken.delete(key);return;}
+        if(epoch===audioEpoch) speak(result.text);
       }).catch(showError);
-    } else speak(row.result);
+    } else {spoken.add(row.id+':'+row.state);speak(row.result);}
     }
   }
 }
 async function finishUtterance(force=false) {
   if(checking || !samples || !inputBinding) return;
   checking=true; const revision=speechRevision, binding=inputBinding, pcm=new Float32Array(samples);
+  $('activity').dataset.audio='capture';
+  $('activity').textContent='Transcribing…';
   let offset=0; for(const frame of frames){pcm.set(frame,offset);offset+=frame.length;}
   const bytes=new Uint8Array(pcm.buffer);let binary='';for(let i=0;i<bytes.length;i+=8192) binary+=String.fromCharCode(...bytes.subarray(i,i+8192));
   try {const result=await api('/api/transcribe',{pcm:btoa(binary),final:force});
@@ -159,13 +217,36 @@ async function finishUtterance(force=false) {
         else await submit(result.text,'chat');
       }
     }
-  }catch(e){showError(e);}finally{checking=false;}
+  }catch(e){showError(e);}finally{
+    checking=false;
+    if($('activity').dataset.audio==='capture'){
+      delete $('activity').dataset.audio;
+      $('activity').textContent=samples?'Listening…':'';
+    }
+  }
 }
 function endVoice(){stopAudio();if(processor)processor.disconnect();if(source)source.disconnect();if(stream)stream.getTracks().forEach(t=>t.stop());if(audioContext)audioContext.close();stream=null;frames=[];samples=0;inputBinding=null;$('mute').disabled=true;$('unload').disabled=true;$('connect').disabled=false;$('audio').textContent='Voice ended. Microphone released; accepted work continues.';}
+let readyTimer, startingAt=Date.now();
+async function checkReadiness(){
+  clearTimeout(readyTimer);
+  $('recheck').disabled=true;
+  try {
+    const data=await api('/api/readiness');
+    $('readiness').dataset.shared=String(data.shared);
+    if(data.ready){$('readiness').textContent='Voice ready';return true;}
+    const starting=Date.now()-startingAt<12000;
+    $('readiness').textContent=(starting?'Starting: ':'Unavailable: ')+data.missing.join(', ');
+    if(starting)readyTimer=setTimeout(checkReadiness,2000);
+  }catch(e){$('readiness').textContent='Voice backend unavailable';}
+  finally{$('recheck').disabled=false;}
+  return false;
+}
+$('recheck').onclick=checkReadiness;
+checkReadiness();
 $('connect').onclick=async()=>{
   if(stream || $('connect').disabled)return;
   $('connect').disabled=true;
-  try {const health=await api('/api/health');if(!health.audio)throw new Error('CPU audio is off. Ask the developer to enable the isolated --audio profile first.');
+  try {if(!await checkReadiness()){$('connect').disabled=false;return;}
     await checkHex();
     if(hexBusy) throw new Error('Hex has the microphone or its status is unavailable. Try when Hex is idle.');
     stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,channelCount:1}});

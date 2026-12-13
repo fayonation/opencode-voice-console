@@ -10,8 +10,8 @@ from typing import Any
 import requests
 from requests.auth import HTTPBasicAuth
 
+from .worker_slot import PROVIDER, UNASSIGNED, WorkerSlot, WorkerUnavailable, discover
 
-LOCAL_WORKER_MODEL = ("bifrost-local", "qwen4-35b-a3b-heretic-v2-ud-q4-k-xl")
 NEW_VOICE_SESSION = "New session"
 
 
@@ -190,6 +190,38 @@ class OpenCodeClient:
             raise OpenCodeError("OpenCode did not return a session object")
         return Session.from_api(row)
 
+    def create_local_session(self) -> Session:
+        # Never inherit the server's potentially remote default. A local
+        # placeholder requires no probe on the Qt thread and cannot run work.
+        return self.create_session(model=(PROVIDER, UNASSIGNED))
+
+    def worker_slot(self, info: Session) -> WorkerSlot:
+        if info.provider != PROVIDER:
+            return WorkerSlot("blocked", reason="Select a local session to use the worker.")
+        if info.busy:
+            return WorkerSlot("busy", info.model, "This session is already working.")
+        return discover(self, info.model)
+
+    def prepare_worker(self, session_id: str) -> str:
+        info = self.get_session(session_id)
+        slot = self.worker_slot(info)
+        if slot.state != "ready":
+            raise WorkerUnavailable(slot.reason)
+        inbox = self._json("GET", f"/api/session/{session_id}/inbox")
+        if inbox.get("data") != [] or self.pending_prompts(session_id):
+            raise WorkerUnavailable("The session has pending work. Nothing was sent.")
+        if info.model != slot.model:
+            # V2 binds models to sessions, not individual prompt payloads.
+            current = self.get_session(session_id)
+            if current.busy or current.provider != PROVIDER or current.model != info.model:
+                raise WorkerUnavailable("The session changed or has pending work. Nothing was sent.")
+            self._request("POST", f"/api/session/{session_id}/model",
+                          json={"model": {"providerID": PROVIDER, "id": slot.model}})
+        current = self.get_session(session_id)
+        if current.busy or current.provider != PROVIDER or current.model != slot.model:
+            raise WorkerUnavailable("Couldn't confirm the local worker. Nothing was sent.")
+        return slot.model
+
     def rename_session(self, session_id: str, title: str) -> None:
         self._request("PATCH", f"/api/session/{session_id}", json={"title": title})
 
@@ -339,6 +371,13 @@ class OpenCodeClient:
                     waiting_for_child = False
                 continue
             if kind == "idle":
+                # V2 can reject a route before creating any assistant message.
+                # A failed execution must not turn a partial note into success.
+                if not ambiguous and row.get("outcome") == "failed":
+                    error = row.get("error") or {}
+                    reason = error.get("message") if isinstance(error, dict) else str(error)
+                    return {"state": "error", "text": reason or "The worker failed before returning a result.",
+                            "message_id": str(row.get("id") or "")}
                 if ambiguous and result:
                     # Several inputs shared one execution. Never pretend this
                     # was our own isolated reply, but do not discard the work.

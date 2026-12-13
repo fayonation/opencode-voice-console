@@ -59,6 +59,11 @@ class StreamingAsr:
         if not self._stop.is_set():
             self._queue.put(pcm16)
 
+    def commit(self) -> None:
+        """Finalize after all frames already queued by the capture loop."""
+        if not self._stop.is_set():
+            self._queue.put(b"")
+
     def _resample(self, pcm16: bytes) -> bytes:
         samples = array.array("h")
         samples.frombytes(pcm16)
@@ -97,6 +102,9 @@ class StreamingAsr:
                     pcm = self._queue.get()
                     if pcm is None:
                         break
+                    if not pcm:
+                        ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+                        continue
                     ws.send(json.dumps({
                         "type": "input_audio_buffer.append",
                         "audio": base64.b64encode(self._resample(pcm)).decode(),

@@ -651,6 +651,70 @@ def test_check_in_is_skipped_when_reply_is_already_available(monkeypatch):
     assert v._play.empty()
 
 
+def test_only_local_worker_refusals_are_read_aloud():
+    backend = Backend()
+    v, _, _ = voice(Audio(), backend)
+    spoken = []
+    v._say = spoken.append
+    refusal = 'Worker unavailable. No healthy local model is loaded.'
+    for reason in (refusal, 'HTTP 500: internal provider details'):
+        backend.rows = [dict(id='turn', state='error', route='action', result=reason)]
+        v._watch('A', 'turn')
+    assert spoken == [refusal]
+
+
+def test_ready_reply_overtakes_slow_check_in(monkeypatch):
+    audio, backend = Audio(), Backend()
+    v, _, _ = voice(audio, backend)
+    started, release, returned = threading.Event(), threading.Event(), threading.Event()
+    backend.rows = [dict(id='turn', state='conversing', route='chat')]
+
+    def ack(*args, **kwargs):
+        started.set()
+        release.wait(3)
+        return b'late check-in'
+
+    audio.ack = ack
+    v._say = lambda text: returned.set()
+    monkeypatch.setattr('opencode_voice_console.local_voice.CHECK_IN_DELAY', 0)
+    thread = threading.Thread(target=v._watch, args=('A', 'turn', None, v._epoch), daemon=True)
+    thread.start()
+    try:
+        assert started.wait(1)
+        backend.rows[0].update(state='done', result='Ready')
+        assert returned.wait(1)
+    finally:
+        release.set()
+        thread.join(1)
+    assert not thread.is_alive() and v._play.empty()
+
+
+def test_worker_readback_waits_for_speech_and_rechecks_session(monkeypatch):
+    backend = Backend()
+    v, _, _ = voice(Audio(), backend)
+    spoken = []
+    v._say = spoken.append
+    v._live_open = True
+    backend.rows = [dict(id='turn', state='done', route='action', result='FAY-HQ')]
+    calls = []
+
+    def history(session):
+        calls.append(session)
+        if len(calls) == 2:
+            v._live_open = False
+        return backend.rows
+
+    def gist(*args):
+        assert not v._live_open
+        v.session_getter = lambda: ('B', 'generation')
+        return 'FAY-HQ'
+
+    backend.history, backend.gist = history, gist
+    monkeypatch.setattr('opencode_voice_console.local_voice.time.sleep', lambda seconds: None)
+    v._watch('A', 'turn')
+    assert calls == ['A', 'A'] and not spoken
+
+
 def test_worker_readback_waits_until_hex_releases_the_microphone():
     backend = Backend()
     v, _, _ = voice(Audio(), backend)

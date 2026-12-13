@@ -20,7 +20,7 @@ move earlier voice turns into the new plan.
 |---|---|---|---|---|
 | B | Nemotron + Silero | LFM3-Audio on CPU | Private CPU LFM3-1.7B (`8084`) | `8792` |
 | C | Parakeet | Kokoro on CPU | Private CPU LFM3-1.7B (`8084`) | `8793` |
-| D | Parakeet | Kokoro on CPU | Resident Qwen4 through local admission (`18081`) | `8794` |
+| D | Parakeet | Kokoro on CPU | Shared local model through admission (`18081`) | `8794` |
 
 The desktop shortcut opens the active plan, defaulting to **D**. Use **Plan · X**
 in either layout and choose **Load plan** to switch, or **Stop plan** to stop
@@ -28,8 +28,20 @@ it. The switch stops the previous plan before starting the next, and keeps a
 copyable log.
 
 B and C share the private CPU voice brain, so switching between them keeps it
-warm. D uses the coding model instead and stops the private brain.
-Selecting D can start the configured Qwen4 service if it is inactive.
+warm. D requires an already loaded compatible local model and stops the private
+brain. Use B or C to keep chatting while rendering with no worker loaded.
+
+### Local worker slot
+
+The worker indicator shows the current model and availability. Ask **“Is the
+worker available?”** to check without sending a task. Loki checks the admission
+gate, healthy residents, registry validation and OpenCode's local text/tool
+routes. It keeps a compatible session model when possible. A new local session
+starts unassigned and binds on its first worker request.
+
+If the worker is unavailable or busy, Loki declines new work. It refreshes
+availability automatically; ask again to submit a declined request. Loki never
+loads a worker, switches to a cloud provider, or retries a failed dispatch.
 
 For the browser, open `http://127.0.0.1:<port>/` using the active plan's
 backend port above. **Preview** plays the selected voice without opening the
@@ -101,7 +113,7 @@ The shared `loki-web.service` serves the cached CPU audio stack on `8791`
 detector on every plan, including B. Plan B additionally needs
 `loki-plan-b-asr.service` (`8083`), `loki-plan-b-tts.service` (`8082`) and
 `loki-plan-b-chat.service` (`8084`). Plans C/D need the audio service and the
-private brain (C) or the resident Qwen4 (D).
+private brain (C) or a compatible resident model (D).
 
 The microphone is off at launch. Select **Live** or **Push to talk** on
 desktop, or **Start voice** in the browser.
@@ -144,7 +156,7 @@ Managed launches set these; do not duplicate them in unit files.
 | `LOKI_PROFILE` | `b`, `c` or `d` |
 | `LOKI_BACKEND_URL` | This plan's backend (`8792`/`8793`/`8794`) |
 | `LOKI_CHAT_URL` | `8084` for B/C, `18081` for D |
-| `LOKI_SHARED_QWEN`, `LOKI_LOCAL_MODEL` | D's shared resident model and gateway ID |
+| `LOKI_SHARED_QWEN` | Legacy flag for D's shared local route; model ID discovered at runtime |
 | `LOKI_CHAT_TIMEOUT` | D's admission deadline (12 s) |
 | `LOKI_KOKORO_URL` | Shared CPU audio service (C/D) |
 | `LOKI_LFM3_TTS`, `LOKI_STREAMING_ASR` | Plan B speech and recognition |
@@ -169,7 +181,7 @@ launcher is the supported entry point.
 
 ## Known limits
 
-- Qwen4 admission currently runs one shared slot; a coding request can make a
+- Local admission currently runs one shared slot; a coding request can make a
   D voice turn wait. Normal voice turns use lead priority, not preemption.
 - Speech synthesis, recognition and the local worker share the CPU; heavy
   worker load can cause playback buffering.

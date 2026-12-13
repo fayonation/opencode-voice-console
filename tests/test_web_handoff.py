@@ -4,6 +4,9 @@ from opencode_voice_console.web_backend import WebBackend
 
 
 class Client:
+    def prepare_worker(self, sid):
+        return 'test-worker'
+
     def __init__(self):
         self.calls = []
 

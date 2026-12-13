@@ -1,7 +1,6 @@
 """Switch Loki between experiment plans from inside the app.
 
-Each plan is a set of systemd user units plus, for the shared-model plans, the
-resident Qwen4. Switching stops the other plans first so two engines never
+Each plan owns only its voice services. Switching stops the other plans first so two engines never
 fight over the microphone or the GPU. Every step returns its own result, so the
 window can run the whole switch or one step at a time and show copyable errors.
 """
@@ -14,7 +13,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
-MODEL_UNIT = "local-model@qwen4-35b-a3b-heretic-v2-ud-q4-k-xl.service"
 SWITCH_UNIT = "loki-plan-switch.service"
 PRIVATE_CHAT_UNIT = "loki-plan-b-chat.service"
 
@@ -25,7 +23,6 @@ class Profile:
     label: str
     units: tuple[str, ...]
     desktop: str
-    needs_model: bool = False
     needs_audio: bool = False
     note: str = ""
 
@@ -40,10 +37,10 @@ PROFILES: tuple[Profile, ...] = (
              (PRIVATE_CHAT_UNIT, "loki-plan-c-web.service"), "loki-plan-c-desktop.service",
             needs_audio=True,
             note="Reuses the warm Kokoro/Parakeet audio service on 8791."),
-    Profile("d", "Plan D — Kokoro speech + shared Qwen4",
+    Profile("d", "Plan D — Kokoro speech + shared model",
             ("loki-plan-d-web.service",), "loki-plan-d-desktop.service",
-            needs_model=True, needs_audio=True,
-            note="Voice turns go to the resident Qwen4 through local admission."),
+            needs_audio=True,
+            note="Uses an already loaded local worker for conversation. Choose B or C without one."),
 )
 
 BY_ID = {profile.id: profile for profile in PROFILES}
@@ -114,8 +111,6 @@ def plan_steps(target: Profile, *, active=unit_active,
                 handled.add(unit)
         if active(other.desktop):
             steps.append(Step(f"Close {other.label.split(' —')[0]} window", other.desktop, "stop"))
-    if target.needs_model and not active(MODEL_UNIT):
-        steps.append(Step("Load Qwen4 (resident model)", MODEL_UNIT, "start"))
     for unit in target.units:
         if not active(unit):
             steps.append(Step(f"Start {unit}", unit, "start"))

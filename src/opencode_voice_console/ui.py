@@ -47,7 +47,7 @@ from .compact import CARD_HEIGHT, CARD_WIDTH, LokiCard, ParticleSphere, SessionC
 from .local_voice import LocalVoice
 from .config import Config
 from .mic_handoff import MicrophoneWatcher
-from .opencode import LOCAL_WORKER_MODEL, Message, OpenCodeClient, OpenCodeError, Session
+from .opencode import Message, OpenCodeClient, OpenCodeError, Session
 from .prompts import (
     HARU_SEED,
     HARU_VOICES,
@@ -341,6 +341,7 @@ class MainWindow(QMainWindow):
         self._voice_mode = "ptt" if saved_mode == "ptt" else "live"
         self._ptt_pending = False
         self._ptt_talking = False
+        self._ptt_interrupted = False
         self._ptt_restore_focus = None
         self._ptt_filter_installed = False
         configured_voice = str(self.settings.value("voice_name", "") or "")
@@ -621,16 +622,14 @@ class MainWindow(QMainWindow):
         self.start_voice_btn = self.voice_live_btn  # older code paths keep working
         self.stop_voice_btn = QPushButton("Stop")
         self.stop_voice_btn.clicked.connect(self.stop_voice)
-        self.end_voice_btn = QPushButton("End")
-        self.end_voice_btn.setToolTip("End voice and stop listening")
+        self.end_voice_btn = QPushButton("End voice")
         self.end_voice_btn.setToolTip("Release the microphone; accepted work continues")
         self.end_voice_btn.clicked.connect(self.stop_voice)
-        self.finish_btn = QPushButton("Done")
-        self.finish_btn.setToolTip("I have finished this thought; act on it now")
+        self.finish_btn = QPushButton("Send now")
+        self.finish_btn.setEnabled(False)
         self.finish_btn.setToolTip("Send what you have said so far, without waiting for silence")
         self.finish_btn.clicked.connect(self._finish_speaking)
-        self.hush_btn = QPushButton("Hush")
-        self.hush_btn.setToolTip("Silence the voice now, without cancelling worker tasks")
+        self.hush_btn = QPushButton("Stop talking")
         self.hush_btn.setToolTip("Silence Loki now without cancelling work")
         self.hush_btn.clicked.connect(self._hush_voice)
         self.mute_btn = QPushButton("Mute")
@@ -692,13 +691,13 @@ class MainWindow(QMainWindow):
         transport_row.setSpacing(10)
         transport_row.addWidget(transport)
         transport_row.addStretch(1)
-        transport_row.addWidget(window)
 
         voice_row = QHBoxLayout()
         voice_row.setSpacing(10)
         voice_row.addWidget(voice_pick)
         voice_row.addStretch(1)
         voice_row.addWidget(self.voice_status)
+        voice_row.addWidget(window)
 
         status_row = QHBoxLayout()
         status_row.setSpacing(10)
@@ -708,9 +707,8 @@ class MainWindow(QMainWindow):
         self.activity_status.setStyleSheet("color: #9ca3af;")
         for label in (self.worker_status, self.activity_status):
             label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        status_row.addWidget(self.worker_status)
-        status_row.addWidget(self.activity_status)
-        status_row.addStretch(1)
+        status_row.addWidget(self.worker_status, 3)
+        status_row.addWidget(self.activity_status, 2)
         if self.config.voice_talker == "haru":
             head.addWidget(self._build_haru_bar(), 0, Qt.AlignmentFlag.AlignTop)
         right_layout.addLayout(head)
@@ -768,11 +766,30 @@ class MainWindow(QMainWindow):
 
         threading.Thread(target=fetch, name="loki-pending-poll", daemon=True).start()
 
+    WORKER_STATE_LABELS = {
+        "ready": "Worker ready",
+        "busy": "Worker active",
+        "unavailable": "Worker unavailable",
+        "blocked": "Worker blocked",
+    }
+
     def _apply_local_pending(self, data: dict) -> None:
         rows = list(data.get("history") or [])
         pending = list(data.get("pending") or [])
-        busy = bool(data.get("busy"))
-        self.worker_status.setText("Worker active" if busy else "Worker idle")
+        worker = data.get("worker") if isinstance(data.get("worker"), dict) else {}
+        state = str(worker.get("state") or "").strip().lower()
+        model = worker.get("model") or ""
+        reason = str(worker.get("reason") or "").strip()
+        if pending:
+            label = "Awaiting your answer"
+        elif any(row.get("state") == "uncertain" for row in rows):
+            label = "Worker receipt uncertain · not retried"
+        else:
+            label = self.WORKER_STATE_LABELS.get(state, "Worker active" if data.get("busy") else "Worker idle")
+            if model:
+                label += " · " + (model[:29] + "…" if len(model) > 30 else model)
+        self.worker_status.setText(label)
+        self.worker_status.setToolTip("\n".join(filter(None, (model, reason))))
         self._render_local_history(rows)
         messages = data.get("messages") or []
         signature = hashlib.sha256(json.dumps(
@@ -784,13 +801,15 @@ class MainWindow(QMainWindow):
                 for m in messages) or "<p>No recent session messages.</p>")
         if len(pending) != 1:
             self._pending_prompt = None
+            self._pending_prompt_id = None
             self.pending_box.hide()
             return
         prompt = pending[0]
         self._pending_prompt = {"id": prompt["id"], "fingerprint": prompt["fingerprint"]}
-        self.worker_status.setText("Awaiting your answer")
-        if getattr(self, "_pending_prompt_id", None) != prompt["id"]:
-            self._pending_prompt_id = prompt["id"]
+        identity = (prompt["id"], prompt["fingerprint"])
+        if getattr(self, "_pending_prompt_id", None) != identity:
+            self._pending_prompt_id = identity
+            self.pending_answer.clear()
             self.pending_label.setText(prompt.get("spoken") or "A request is waiting.")
             self.pending_box.show()
 
@@ -934,16 +953,16 @@ class MainWindow(QMainWindow):
             self._panes.setSizes([560, 0])
 
     def _finish_speaking(self) -> None:
-        if self.voice is not None and hasattr(self.voice, "finish_now"):
+        if getattr(self.voice, "can_finish", False):
+            self.finish_btn.setEnabled(False)
             self.voice.finish_now()
-            self._set_voice_status("Finishing what you said…")
-        else:
-            self._send_typed()
+            self._set_voice_status("Transcribing…")
 
     def _hush_voice(self) -> None:
         if self.voice is not None:
             self.voice.cancel_response()
-        self._set_voice_status("Listening" if self.voice else "Voice idle")
+        self._set_voice_status(("Push to talk · hold Super+Space" if self._ptt_armed else "Listening")
+                               if self.voice else "Voice idle")
 
     # -- push to talk ---------------------------------------------
     def _toggle_ptt(self) -> None:
@@ -995,7 +1014,9 @@ class MainWindow(QMainWindow):
                 self.start_voice()
             return
         # Both views show the same state, whichever control started the turn.
+        self._ptt_interrupted = False
         self._begin_talking_guard()
+        self._set_voice_status("Release to send")
         for button in self._ptt_buttons():
             if button is not None:
                 button.begin_talking()
@@ -1100,6 +1121,9 @@ class MainWindow(QMainWindow):
             return
         self._set_voice_status("Thinking…")
         self.activity_status.setText(turn.get("state") or "submitted")
+        if isinstance(self.voice, LocalVoice) and self.voice.running:
+            self.voice.watch_turn(payload["session"], turn)
+            return
 
         def watch() -> None:
             import time
@@ -1107,7 +1131,9 @@ class MainWindow(QMainWindow):
             for _ in range(600):
                 time.sleep(.8)
                 try:
-                    row = next((r for r in self._local_backend.history(self.active_id)
+                    if payload["session"] != self.active_id:
+                        return
+                    row = next((r for r in self._local_backend.history(payload["session"])
                                 if r["id"] == turn["id"]), None)
                 except Exception:
                     continue
@@ -1116,12 +1142,12 @@ class MainWindow(QMainWindow):
                 if row["state"] in ("done", "answered") and row.get("result"):
                     text_out = row["result"]
                     if row.get("route") == "action" and row["state"] == "done":
-                        text_out = self._local_backend.gist(self.active_id, turn["id"], text_out)
-                    self.ui_events.put({"type": "local_result", "text": text_out,
+                        text_out = self._local_backend.gist(payload["session"], turn["id"], text_out)
+                    self.ui_events.put({"type": "local_result", "text": text_out, "session": payload["session"],
                                         "voice": row.get("voice") if row["route"] == "chat" else None})
                     return
                 if row["state"] in ("error", "uncertain", "ambiguous"):
-                    self.ui_events.put({"type": "local_error",
+                    self.ui_events.put({"type": "local_error", "session": payload["session"],
                                         "text": row.get("result") or row["state"]})
                     return
 
@@ -1319,6 +1345,8 @@ class MainWindow(QMainWindow):
         self.compact_plan.setGeometry(116, 12, 68, 22)
         self.compact_plan.setCursor(Qt.CursorShape.PointingHandCursor)
         self.compact_plan.clicked.connect(self.engine_strip.show_profiles)
+        self.engine_strip.readiness_changed.connect(self._plan_readiness)
+        self._plan_readiness(self.engine_strip.readiness)
 
         self.compact_title = QLabel("Loki", card)
         self.compact_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1428,6 +1456,14 @@ class MainWindow(QMainWindow):
             else "Drag to move · Right-click for voice and actions"
         )
         return card
+
+    def _plan_readiness(self, status: str) -> None:
+        plan = self.engine_strip._plan_id().upper()
+        label = "Plan · " + plan if status == "Ready" else (
+            f"{plan} · Wait" if status.startswith("Starting") else f"{plan} · Check")
+        self.compact_plan.setText(label)
+        self.compact_plan.setAccessibleName(f"Plan {plan}: {status}")
+        self.compact_plan.setToolTip(status + " · Open plans to recheck")
 
     def _install_timers(self) -> None:
         self.voice_timer = QTimer(self)
@@ -1960,6 +1996,7 @@ class MainWindow(QMainWindow):
         self.hex_mic_busy = busy
         if busy:
             self._stop_preview_process()
+            self._ptt_interrupted = self._ptt_talking or self._ptt_pending
             self._ptt_pending = False
             self._end_talking_guard()
             for button in self._ptt_buttons():
@@ -1989,7 +2026,9 @@ class MainWindow(QMainWindow):
             self._status("Microphone in use; Loki paused.")
         elif not self.manual_muted:
             waiting = running and self._voice_mode == "ptt"
-            if running and getattr(self.voice, "playing", False):
+            if waiting and self._ptt_interrupted:
+                self._set_voice_status("Interrupted · please repeat")
+            elif running and getattr(self.voice, "playing", False):
                 self.wave.set_mode("speaking")
                 self._set_voice_status("Speaking…")
             elif not (running and self._assistant_live):
@@ -2118,7 +2157,7 @@ class MainWindow(QMainWindow):
             self.compact_title.setText(option.label)
             suffix = ""
             if self._kokoro_url:
-                suffix = " (Plan D · Qwen4)" if self._shared_qwen else " (Plan C · Kokoro)"
+                suffix = " (Plan D · Shared)" if self._shared_qwen else " (Plan C · Kokoro)"
             if self._qwen_audio is not None:
                 suffix = f" (Plan B · {self._synth_name()})"
             self.setWindowTitle(option.label if self._compact else f"{option.label} — OpenCode Voice Console{suffix}")
@@ -2557,8 +2596,10 @@ class MainWindow(QMainWindow):
 
     def _create_new_session(self) -> None:
         try:
-            model = LOCAL_WORKER_MODEL if self.config.voice_talker == "local" else None
-            session = self.client.create_session(model=model)
+            if self.config.voice_talker == "local":
+                session = self.client.create_local_session()
+            else:
+                session = self.client.create_session()
         except OpenCodeError as exc:
             self._status(f"OpenCode: {exc}", error=True)
             return
@@ -2794,13 +2835,31 @@ class MainWindow(QMainWindow):
             # Fresh sidecar dialogue state for the session we are leaving so
             # the next visit starts clean (no stale history bleed-over).
             self.coordinator.reset_session(previous_id)
+        if previous_id != session.id:
+            # A pending question or receipt belongs to the session we left.
+            self.worker_status.setText("Checking worker…")
+            self.worker_status.setToolTip("")
         self._update_header(session)
-        self._sync_session_selection(self.session_combo)
+        if previous_id != session.id:
+            # A compact picker or New session can change the binding without
+            # the expanded list ever receiving a selection event.
+            self._rebuild_list()
+            if self.config.voice_talker == "local":
+                self._spoken_notes.clear()
+                self._pending_prompt = self._pending_prompt_id = None
+                self.pending_answer.clear()
+                self.pending_box.hide()
+                self._render_local_history([])
+                self._worker_sig = None
+                self.session_view.clear()
+        else:
+            self._sync_session_selection(self.session_combo)
         self._force_thread_bottom()
         if self.config.voice_talker == "local":
             # New binding invalidates queued speech; accepted work keeps
             # running in the session that owns it.
             self._bind_local_session()
+            self._refresh_local_pending()
             if self.voice is not None:
                 self.voice.hush()
         self._sync_session_selection(self.compact_combo)
@@ -2812,7 +2871,7 @@ class MainWindow(QMainWindow):
         self.meta.setText(
             f"{session.project_name}  ·  {status}"
         )
-        if getattr(self, "worker_status", None) is not None:
+        if self.config.voice_talker != "local" and getattr(self, "worker_status", None) is not None:
             self.worker_status.setText("Worker active" if session.busy else "Worker idle")
         chip = getattr(self, "model_chip", None)
         if chip is not None:
@@ -2946,6 +3005,7 @@ class MainWindow(QMainWindow):
         self._voice_mode = "ptt" if mode == "ptt" else "live"
         self._ptt_armed = self._voice_mode == "ptt"
         if not self._ptt_armed:
+            self._ptt_interrupted = False
             self._ptt_pending = False
             self._end_talking_guard()
         self.settings.setValue("voice_mode", self._voice_mode)
@@ -3059,7 +3119,7 @@ class MainWindow(QMainWindow):
             self.voice.set_mode(getattr(self, "_voice_mode", "live"))
         self.voice.start()
         self._resume_pending_ptt()
-        self._status("Voice starting…")
+        self.statusBar().showMessage("Voice starting…", 1800)
 
     def stop_voice(self) -> None:
         if self.voice is not None:
@@ -3068,6 +3128,7 @@ class MainWindow(QMainWindow):
         self.manual_muted = False
         self.muted = False
         self._ptt_armed = False
+        self._ptt_interrupted = False
         self._ptt_pending = False
         # Stopping voice must not leave the keyboard-swalling guard on.
         self._end_talking_guard()
@@ -3105,6 +3166,9 @@ class MainWindow(QMainWindow):
             button.style().polish(button)
             button.setEnabled(running if key == "off" else True)
         self.voice_off_btn.setEnabled(running)
+        self.end_voice_btn.setEnabled(running)
+        self.hush_btn.setEnabled(running)
+        self.finish_btn.setEnabled(running and bool(getattr(self.voice, "can_finish", False)))
         self.voice_live_btn.setEnabled(True)
         self.voice_ptt_btn.setEnabled(True)
         self.stop_voice_btn.setEnabled(running)
@@ -3444,6 +3508,8 @@ class MainWindow(QMainWindow):
         self.wave_status.setVisible(text.strip() != self.voice_status.text().strip())
 
     def _drain_voice(self) -> None:
+        self.finish_btn.setEnabled(bool(self.voice and self.voice.running and
+                                        getattr(self.voice, "can_finish", False)))
         while True:
             try:
                 event = self.voice_events.get_nowait()
@@ -3476,7 +3542,7 @@ class MainWindow(QMainWindow):
                     self.wave.set_mode("listening")
                 elif "voice off" in lowered or "stopped" in lowered:
                     self.wave.set_mode("idle")
-                self._mirror_status(text)
+                self._mirror_status(self.voice_status.text())
                 if text == "Listening":
                     self._voice_retries = 0
                     self._voice_retry_pending = False
@@ -3815,8 +3881,12 @@ class MainWindow(QMainWindow):
                 and not getattr(self.voice, "_push", False)
                 and text in ("Listening", "Voice connected")):
             display = "Push to talk · hold Super+Space"
-        if self.hex_mic_busy and text.startswith(("Listening", "Voice connected", "Push to talk")):
+        if self.hex_mic_busy and self.voice is not None and not error:
             display = "Microphone in use"
+        elif self._ptt_talking and not error:
+            display = "Release to send"
+        elif self._ptt_interrupted and display.startswith("Push to talk"):
+            display = "Interrupted · please repeat"
         elif self.manual_muted and text in ("Listening", "Voice connected"):
             display = "Microphone muted"
         self.voice_status.setText(display)
@@ -3847,7 +3917,7 @@ class MainWindow(QMainWindow):
             return "error"
         if "speaking" in lowered or "announc" in lowered:
             return "speaking"
-        if "hearing" in lowered or "listening" in lowered or "connected" in lowered:
+        if "release to send" in lowered or "hearing" in lowered or "listening" in lowered or "connected" in lowered:
             return "listening"
         if "please continue" in lowered or "please try again" in lowered:
             return "listening"
@@ -3855,7 +3925,7 @@ class MainWindow(QMainWindow):
             return "muted"
         if any(
             word in lowered
-            for word in ("got it", "waiting for a reply", "checking if", "transcribing", "thinking",
+            for word in ("got it", "waiting for", "checking if", "transcribing", "thinking",
                          "working", "using", "muting", "unmuting", "preparing audio", "buffering audio")
         ):
             return "thinking"
@@ -3886,6 +3956,14 @@ class MainWindow(QMainWindow):
             return "○ Waking Haru…"
         if "microphone in use" in lowered:
             return "○ Mic in use"
+        if "release to send" in lowered:
+            return "● Release to send"
+        if "please repeat" in lowered:
+            return "○ Please repeat"
+        if "shared model" in lowered:
+            return "● Waiting · model"
+        if "uncertain" in lowered:
+            return "○ Check worker"
         if lowered.startswith("push to talk"):
             return "○ Hold Super+Space"
         if "transcribing" in lowered:
@@ -4199,12 +4277,16 @@ class MainWindow(QMainWindow):
                 if not self._haru_unloaded:
                     self.start_voice()
             elif kind == "local_result":
+                if event.get("session", self.active_id) != self.active_id:
+                    continue
                 text = str(event.get("text") or "")
                 self._append_voice("assistant", text)
                 if event.get("voice") in (None, self.voice_name):
                     self._speak_text(text)
                 self._set_voice_status("Listening" if self.voice else "Voice idle")
             elif kind == "local_error":
+                if event.get("session", self.active_id) != self.active_id:
+                    continue
                 self._status(str(event.get("text") or "Local turn failed"), error=True)
                 self._set_voice_status("Voice idle")
             elif kind == "local_preview":

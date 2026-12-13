@@ -333,16 +333,16 @@ class HttpBackend:
 
     # -- state -----------------------------------------------------
     def history(self, session: str) -> list[dict]:
-        return list(_get("/api/state?" + urllib.parse.urlencode({"session": session})).get("history") or [])
+        return list(self.state(session, worker=False).get("history") or [])
 
     def pending(self, session: str) -> list[dict]:
-        return list(_get("/api/state?" + urllib.parse.urlencode({"session": session})).get("pending") or [])
+        return list(self.state(session, worker=False).get("pending") or [])
 
     def title(self, session: str) -> str:
-        return str(_get("/api/state?" + urllib.parse.urlencode({"session": session})).get("title") or "")
+        return str(self.state(session, worker=False).get("title") or "")
 
-    def state(self, session: str) -> dict:
-        return _get("/api/state?" + urllib.parse.urlencode({"session": session}))
+    def state(self, session: str, *, worker: bool = True) -> dict:
+        return _get("/api/state?" + urllib.parse.urlencode({"session": session, "worker": int(worker)}))
 
     # -- mutation --------------------------------------------------
     def submit(self, **payload) -> dict:

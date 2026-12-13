@@ -9,11 +9,12 @@ from __future__ import annotations
 import os
 import subprocess
 import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, replace
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
@@ -52,8 +53,8 @@ if kokoro_url := os.environ.get("LOKI_KOKORO_URL", "").rstrip("/"):
     voice, recognition, backend, thinker = ENGINES
     backend_url = os.environ.get("LOKI_BACKEND_URL", "http://127.0.0.1:8794").rstrip("/")
     if os.environ.get("LOKI_SHARED_QWEN") == "1":
-        thinker = replace(thinker, model="Qwen4", health=f"{backend_url}/api/thinker",
-                          detail="Voice and coding share the resident Qwen4 through local admission")
+        thinker = replace(thinker, model="Shared", health=f"{backend_url}/api/thinker",
+                          detail="Voice and coding share a loaded local model. Use B or C without one.")
     if os.environ.get("LOKI_STREAMING_ASR") != "1" and not os.environ.get("LOKI_STREAMING_ASR_URL"):
         recognition = replace(recognition, model="Parakeet", health=f"{kokoro_url}/api/health",
                               detail="Parakeet TDT with Silero and Smart Turn on the local CPU audio service")
@@ -176,6 +177,11 @@ class ProfilesPanel(QDialog):
         close = QPushButton("Close")
         close.clicked.connect(self.close)
         footer.addWidget(copy)
+        if isinstance(parent, EngineStrip):
+            recheck = QPushButton("Recheck")
+            recheck.setToolTip("Check the current voice plan without opening the microphone")
+            recheck.clicked.connect(parent.refresh)
+            footer.addWidget(recheck)
         footer.addWidget(self.status, 1)
         footer.addWidget(close)
         layout.addLayout(footer)
@@ -212,8 +218,14 @@ class ProfilesPanel(QDialog):
             running = profile_active(profile, excluding=(PRIVATE_CHAT_UNIT,))
             label = "● this plan" if profile.id == self._current else (
                 "● running" if running else "○ stopped")
+            if profile.id == self._current and isinstance(self.parent(), EngineStrip):
+                label = self.parent().readiness
             self._state[profile.id].setText(label)
             colour = "#34d399" if running else "#f87171"
+            if label.startswith("Starting"):
+                colour = "#fbbf24"
+            elif label.startswith("Unavailable"):
+                colour = "#f87171"
             if profile.id != self._current and running:
                 colour = "#fbbf24"
             self._state[profile.id].setStyleSheet(f"color: {colour};")
@@ -409,6 +421,9 @@ class EngineChip(QFrame):
 class EngineStrip(QFrame):
     """Top-right summary of everything the app needs to run."""
 
+    checked = Signal(object)
+    readiness_changed = Signal(str)
+
     def __init__(self, parent=None, *, on_open=None) -> None:
         super().__init__(parent)
         self._on_open = on_open
@@ -444,11 +459,16 @@ class EngineStrip(QFrame):
         more.setToolTip("All engines, with load and reload")
         more.clicked.connect(lambda: self._on_open and self._on_open())
         row.addWidget(more)
-        plan = QPushButton("Plan · " + (self._plan_id().upper() or "?"))
+        self.plan = plan = QPushButton("Plan · " + (self._plan_id().upper() or "?"))
         plan.setObjectName("engBtn")
         plan.setToolTip("Switch the whole voice stack between experiment plans")
         plan.clicked.connect(self.show_profiles)
         row.addWidget(plan)
+        self.readiness = "Starting…"
+        self._checking = False
+        self._unready_since = time.monotonic()
+        self.checked.connect(self._apply_checks)
+        plan.setText(f"Plan {self._plan_id().upper()} · Starting…")
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.refresh)
         self._timer.start(2500)
@@ -475,15 +495,37 @@ class EngineStrip(QFrame):
         QTimer.singleShot(1200, self.refresh)
 
     def refresh(self) -> None:
+        if self._checking:
+            return
+        self._checking = True
+        threading.Thread(target=self._check, daemon=True).start()
+
+    def _check(self) -> None:
+        results = {}
         for engine in ENGINES:
-            chip = self.chips[engine.key]
+            model = ""
             if engine.key == "thinker":
                 ok, model, why = served_model(
                     engine.health.replace('/health', '/v1/models'), timeout=0.8)
-                chip.text.setToolTip(f"{model}\n{engine.detail}" if ok else f"No conversation model: {why}")
             else:
                 ok, why = probe(engine.health, timeout=0.8)
             active = bool(engine.unit) and unit_active(engine.unit)
+            results[engine.key] = (ok, why, active, model)
+        try:
+            self.checked.emit(results)
+        except RuntimeError:
+            pass  # The window closed during a probe.
+
+    def _apply_checks(self, results: dict) -> None:
+        self._checking = False
+        missing = []
+        for engine in ENGINES:
+            chip = self.chips[engine.key]
+            ok, why, active, model = results[engine.key]
+            if engine.key == "thinker":
+                chip.text.setToolTip(f"{model}\n{engine.detail}" if ok else f"No conversation model: {why}")
+            if not ok:
+                missing.append(engine.label)
             if ok:
                 chip.dot.setText("●")
                 chip.dot.setStyleSheet("color: #34d399;")
@@ -502,3 +544,18 @@ class EngineStrip(QFrame):
             else:
                 chip.reload.setEnabled(active)
                 chip.stop.setEnabled(active)
+        if not missing:
+            self._unready_since = None
+            self.readiness = "Ready"
+        else:
+            now = time.monotonic()
+            self._unready_since = self._unready_since or now
+            stage = "Starting" if now - self._unready_since < 12 else "Unavailable"
+            self.readiness = f"{stage}: {', '.join(missing)}"
+        label = self.readiness.split(':')[0]
+        self.plan.setText(f"Plan {self._plan_id().upper()} · {label}")
+        self.plan.setToolTip(self.readiness + " · Open plans to recheck")
+        self.readiness_changed.emit(self.readiness)
+        if (self._profiles and self._profiles.isVisible()
+                and self._profiles._current in self._profiles._state):
+            self._profiles._state[self._profiles._current].setText(self.readiness)

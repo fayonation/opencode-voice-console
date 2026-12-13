@@ -28,7 +28,6 @@ else
     export LOKI_KOKORO_URL=http://127.0.0.1:8791 LOKI_STREAMING_ASR=0
     if [[ "$plan" == d ]]; then
         export LOKI_SHARED_QWEN=1 LOKI_CHAT_URL=http://127.0.0.1:18081 LOKI_CHAT_TIMEOUT=12
-        export LOKI_LOCAL_MODEL=local-llama/qwen4-35b-a3b-heretic-v2-ud-q4-k-xl
     fi
 fi
 

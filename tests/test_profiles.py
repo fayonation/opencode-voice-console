@@ -6,7 +6,7 @@ from opencode_voice_console import profiles
 from opencode_voice_console.profiles import Profile, Step
 
 
-def test_switch_stops_other_plans_then_loads_model_then_starts_target():
+def test_switch_starts_shared_plan_without_touching_resident_models():
     running = {"loki-plan-b-tts.service", "loki-plan-b-web.service",
                "loki-plan-b-desktop.service", "loki-web.service"}
     calls = []
@@ -22,7 +22,7 @@ def test_switch_stops_other_plans_then_loads_model_then_starts_target():
     assert actions.index("start") > actions.index("stop"), "stops must come first"
     assert ("stop", "loki-plan-b-tts.service") in calls
     assert ("stop", "loki-plan-b-desktop.service") in calls
-    assert ("start", profiles.MODEL_UNIT) in calls
+    assert not any(unit.startswith("local-model@") for _, unit in calls)
     assert ("start", "loki-plan-d-web.service") in calls
     assert calls[-1] == ("start", "loki-plan-d-desktop.service")
 
@@ -42,7 +42,7 @@ def test_switch_reports_each_step_and_stops_at_a_failed_unload():
     failed = [step for step in results if not step.ok]
     assert failed, "a failed unload must be reported"
     assert "port 8793 in use" in failed[0].detail
-    assert ("start", profiles.MODEL_UNIT) not in calls, "must not load on top of a failed stop"
+    assert not any(action == "start" for action, _ in calls)
     assert "port 8793 in use" in profiles.summary(results)
 
 

@@ -12,7 +12,7 @@ let response = {title:'Test', pending:[], busy:false, history:[]};
 const context = vm.createContext({$, Error, document:{createElement:()=>({append(){}})}, api:async()=>response, observeSpeech(){}, stream:null,
   selected:'session', generation:'binding', refreshEpoch:0, pending:[]});
 vm.runInContext(source.slice(source.indexOf('const errors ='), source.indexOf('function stopAudio')), context);
-vm.runInContext(source.slice(source.indexOf('async function state()'), source.indexOf('async function submit(')), context);
+vm.runInContext(source.slice(source.indexOf('const WORKER_STATE_LABELS'), source.indexOf('async function submit(')), context);
 (async()=>{
   vm.runInContext("showError(new Error('Failed to fetch'),'poll')", context);
   assert.equal($('error').textContent, 'Failed to fetch');

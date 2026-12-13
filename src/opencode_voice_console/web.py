@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 from .mic_handoff import MicrophoneWatcher
-from .opencode import LOCAL_WORKER_MODEL, OpenCodeClient, load_password
+from .opencode import OpenCodeClient, load_password
 from .voices import ACK_TEXT
 from .web_backend import WebBackend
 
@@ -20,6 +20,37 @@ STATIC = Path(__file__).with_name('web_static')
 
 
 _ACKS: dict = {}
+
+
+def voice_readiness(audio) -> dict:
+    """Check dependencies of browser capture without opening a stream."""
+    import urllib.request
+    from .local_conversation import LocalConversation
+
+    profile = os.environ.get('LOKI_PROFILE', '')
+    missing = []
+    targets = {}
+    if audio is None:
+        missing.append('audio adapter')
+    elif profile == 'b':
+        targets = {'recognition': 'http://127.0.0.1:8083/health',
+                   'speech': 'http://127.0.0.1:8082/health',
+                   'speech detector': 'http://127.0.0.1:8791/api/health'}
+    elif profile in ('c', 'd'):
+        targets['recognition and speech'] = os.environ['LOKI_KOKORO_URL'].rstrip('/') + '/api/health'
+    for name, url in targets.items():
+        try:
+            with urllib.request.urlopen(url, timeout=1) as response:
+                if url.endswith('/api/health') and not json.load(response).get('audio'):
+                    missing.append(name)
+        except (OSError, ValueError):
+            missing.append(name)
+    if profile:
+        try:
+            LocalConversation.model_id(force=True)
+        except Exception:
+            missing.append('conversation model')
+    return {'ready': not missing, 'missing': missing, 'shared': profile == 'd'}
 
 
 def ack_wav(audio, voice: str, speed: float, kind: str = 'action') -> bytes:
@@ -82,6 +113,8 @@ def make_handler(backend, audio=None):
                         return self.send({'ok': False, 'error': str(exc)[:300]}, 503)
                 if url.path == '/api/health':
                     return self.send({'audio': audio is not None, 'microphone': 'browser opt-in only'})
+                if url.path == '/api/readiness':
+                    return self.send(voice_readiness(audio))
                 if url.path == '/api/diagnostics':
                     from .diagnostics import snapshot
                     from .housekeeping import STATE
@@ -115,9 +148,17 @@ def make_handler(backend, audio=None):
                 if url.path == '/api/sessions':
                     return self.send([{'id': s.id, 'title': s.title, 'busy': s.busy, 'model': s.model_label} for s in backend.client.list_sessions()])
                 if url.path == '/api/state':
-                    session = parse_qs(url.query)['session'][0]
+                    query = parse_qs(url.query)
+                    session = query['session'][0]
                     info = backend.client.get_session(session)
-                    return self.send({'history': backend.history(session), 'pending': backend.pending(session), 'busy': info.busy, 'title': info.title, 'model': info.model_label, 'messages': [{'role': m.role, 'text': m.text} for m in backend.client.recent_text_messages(session, limit=8)]})
+                    # Capture and playback poll history rapidly. Only the UI
+                    # needs discovery; dispatch always performs its own check.
+                    worker = {} if query.get('worker') == ['0'] else backend.client.worker_slot(info).public()
+                    return self.send({'history': backend.history(session), 'pending': backend.pending(session),
+                                      'worker': worker,
+                                      'busy': info.busy, 'title': info.title, 'model': info.model_label,
+                                      'messages': [{'role': m.role, 'text': m.text}
+                                                   for m in backend.client.recent_text_messages(session, limit=8)]})
                 names = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascript'), '/capture.js': ('capture.js', 'text/javascript'), '/style.css': ('style.css', 'text/css')}
                 name, kind = names[url.path]
                 data = (STATIC / name).read_bytes()
@@ -150,7 +191,7 @@ def make_handler(backend, audio=None):
                         raise ValueError('Conversation adapter disabled.')
                     return self.send({'text': backend.conversation.gist(row['result'], backend.client.get_session(data['session']).title)})
                 if self.path == '/api/new-session':
-                    session = backend.client.create_session(model=LOCAL_WORKER_MODEL)
+                    session = backend.client.create_local_session()
                     return self.send({'id': session.id})
                 if self.path == '/api/vad':
                     if audio is None or mic.state[0]:

@@ -57,6 +57,7 @@ class PushToTalkButton(QPushButton):
 
     def _apply(self, state: str) -> None:
         self.setProperty("ptt", state)
+        self.setAccessibleName("Release to send" if state == "talking" else "Push to talk · Super+Space")
         self.style().unpolish(self)
         self.style().polish(self)
         if self.compact:

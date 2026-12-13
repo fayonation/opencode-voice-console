@@ -13,8 +13,10 @@ from typing import Any
 
 from .housekeeping import STATE
 from .local_conversation import BusyError, InvalidConversationResponse
-from .opencode import LOCAL_WORKER_MODEL, is_new_voice_title
+from .opencode import is_new_voice_title
+from .worker_slot import PROVIDER, WorkerUnavailable
 from .pending_prompts import answer_for, spoken_prompt
+from . import media_playbook
 from .prompts import spoken_gist
 from .voices import DEFAULT_VOICE, voice_option
 
@@ -49,6 +51,11 @@ BUSY_QUESTION = re.compile(
     r"(?:(?:okay|ok),? )?(?:are you|is (?:the |your )?worker) "
     r"busy(?: (?:right )?now)?"
 )
+WORKER_QUESTION = re.compile(
+    r"(?:is (?:the |my |your )?worker (?:ready|available|loaded)|"
+    r"(?:what|which) (?:worker|worker model|local model) (?:is (?:ready|available|loaded|running)|are you using))"
+    r"(?: (?:right )?now)?"
+)
 
 
 LAST_TASK_PHRASES = (
@@ -64,6 +71,14 @@ CONSULT_PHRASES = (
 
 LOCAL_HOST = re.compile(r'\b(?:this|my|our) (?:machine|computer|workstation|host)\b')
 LOCAL_FACT = re.compile(r'\b(?:installed|running|available|what is|what\'s|which apps?)\b')
+ADVICE = re.compile(
+    r"^(?:(?:hey |hi )?(?:loki|luna)[, ]+)?(?:what (?:colou?r|name|style|sound|theme|design)\b"
+    r".*\b(?:should|would|could|suits?|fits?)\b|(?:what|how) (?:would|should|could) (?:i|we|a|the)\b"
+    r"|(?:please )?(?:suggest|brainstorm|recommend)\b|what do you think (?:of|about)\b)")
+WORKER_PROMISE = re.compile(
+    r"\b(?:let me|i(?:'ll| will| am|’ll|'m|’m)|i(?:'ve|’ve| have))\s+(?:just )?"
+    r"(?:check(?:ing)?|look(?:ing)? into|investigat(?:e|ing)|ask(?:ing)? (?:the |our )?(?:main |coding )?"
+    r"(?:agent|worker)|(?:send|sent|forwarded|asked) .{0,40}\b(?:agent|worker))\b", re.I)
 GENERIC_TITLE = re.compile(
     r"^(?:(?:loki|luna|assistant|voice)(?:'s)?(?: chat| conversation| voice)?|"
     r"chat|conversation|new chat|new conversation|voice chat)$", re.I)
@@ -149,7 +164,7 @@ class WebBackend:
         if 'input_route' not in columns:
             self.db.execute("ALTER TABLE turns ADD COLUMN input_route TEXT NOT NULL DEFAULT ''")
             self.db.execute('UPDATE turns SET input_route=route')
-        for name in ('prompt_id', 'prompt_fingerprint', 'created_at', 'updated_at'):
+        for name in ('prompt_id', 'prompt_fingerprint', 'created_at', 'updated_at', 'worker_model'):
             if name not in columns:
                 default = '0' if name.endswith('_at') else "''"
                 self.db.execute(f"ALTER TABLE turns ADD COLUMN {name} TEXT NOT NULL DEFAULT {default}")
@@ -180,7 +195,7 @@ class WebBackend:
             title = title[:65].rsplit(' ', 1)[0][:64] + '…'
         try:
             info = self.client.get_session(session)
-            if (getattr(info, 'provider', '') == LOCAL_WORKER_MODEL[0]
+            if (getattr(info, 'provider', '') == PROVIDER
                     and is_new_voice_title(info.title)):
                 self.client.rename_session(session, title)
         except Exception:
@@ -232,10 +247,12 @@ class WebBackend:
             prompts = self.client.pending_prompts(session)  # fail closed on API failure
             if route == 'action':
                 busy = self.db.execute(
-                    "SELECT id,text FROM turns WHERE session=? AND route='action' "
-                    "AND state IN ('submitting','accepted','queued','running','awaiting_user','uncertain') "
+                    "SELECT id,text,state FROM turns WHERE session=? AND route='action' "
+                    "AND state IN ('submitting','accepted','queued','running','awaiting_user','uncertain','generating') "
                     "ORDER BY rowid DESC LIMIT 1", (session,)).fetchone()
                 if busy is not None:
+                    if busy['state'] == 'uncertain':
+                        raise ValueError("Earlier receipt uncertain. No additional request was sent.")
                     # Queuing two actions lets OpenCode merge them into one
                     # execution and copy its result onto both. Refuse instead.
                     raise ValueError(
@@ -275,15 +292,38 @@ class WebBackend:
                     Thread(target=self._converse,
                                      args=(browser, session, generation, turn_id, text, voice),
                                      daemon=True).start()
+                elif media_playbook.detect(text)[0]:
+                    kind, media_prompt = media_playbook.detect(text)
+                    self.update(turn_id, 'generating',
+                                f'Generating the {kind}. This can take a while.')
+                    Thread(target=self._media,
+                           args=(turn_id, kind, media_prompt), daemon=True).start()
                 else:
+                    self._prepare_worker(session, turn_id)
                     sent = self.client.prompt(session, self._worker_instruction(session, turn_id, text), delivery='queue', message_id=message)
                     if sent.get('id') != message:
                         raise ValueError('Server did not confirm the exact request ID.')
                     self.update(turn_id, 'accepted', 'Accepted by the selected session.')
                     self._name_session(session, text)
+            except WorkerUnavailable as exc:
+                self.update(turn_id, 'error', f'Worker unavailable. {exc}')
             except Exception as exc:
                 self.update(turn_id, 'uncertain', f'{type(exc).__name__}: {exc}. Not retried.')
             return dict(self.db.execute('SELECT * FROM turns WHERE id=?', (turn_id,)).fetchone())
+
+    def _media(self, turn_id: str, kind: str, prompt: str) -> None:
+        """One bounded local generation; journal the outcome, never retry."""
+        try:
+            summary = media_playbook.generate(kind, prompt)
+        except Exception as exc:  # the thread must never die silently
+            summary = {'ok': False, 'error': f'{type(exc).__name__}: {exc}'}
+        if summary.get('ok'):
+            self.update(turn_id, 'done',
+                        f"{str(summary.get('kind') or kind).capitalize()} saved: "
+                        f"{summary.get('output')} ({summary.get('seconds', '?')}s)")
+        else:
+            self.update(turn_id, 'error',
+                        f"Generation failed: {str(summary.get('error'))[:300]}. Not retried.")
 
     def _worker_instruction(self, session: str, turn_id: str, text: str) -> str:
         history = self.history(session)
@@ -323,7 +363,7 @@ class WebBackend:
                 '\n\nThis voice request asks for fresh evidence, not a summary from memory. '
                 'Investigate the actual workstation or session with read-only tools, answer directly '
                 'in this session, and put verified findings first. Do not delegate or only announce '
-                'that you started, and do not change files unless the answer requires it.'
+                'that you started. Do not change files or settings.'
             )
         elif consult_request(text):
             # "Ask the worker about that" means answer the earlier question; it
@@ -354,8 +394,19 @@ class WebBackend:
     def _local_worker(self, session):
         info = self.client.get_session(session)
         provider = getattr(info, 'provider', '')
-        if provider and provider != 'bifrost-local':
+        if provider != PROVIDER:
             raise ValueError('This session uses a non-local worker. No conversation or answer was sent; select an explicitly local session.')
+
+    def _prepare_worker(self, session, turn_id):
+        """Only for a new action. Reconciliation and permission replies never rebind."""
+        try:
+            model = self.client.prepare_worker(session)
+        except WorkerUnavailable:
+            raise
+        except Exception as exc:
+            raise WorkerUnavailable("Couldn't verify the local worker. Nothing was sent.") from exc
+        with self.db:
+            self.db.execute("UPDATE turns SET worker_model=? WHERE id=?", (model, turn_id))
 
     def _converse(self, browser, session, generation, turn_id, text, voice=DEFAULT_VOICE):
         dispatch_started = False
@@ -372,6 +423,11 @@ class WebBackend:
                 self.update(turn_id, 'done', 'Got it.')
                 return
             info = self.client.get_session(session)
+            if WORKER_QUESTION.fullmatch(question):
+                slot = self.client.worker_slot(info)
+                reply = f'The local worker is ready: {slot.model}.' if slot.state == 'ready' else slot.reason
+                self.update(turn_id, 'done', reply)
+                return
             if BUSY_QUESTION.fullmatch(question):
                 reply = ('The worker in this session is busy right now.'
                          if info.busy else 'The worker in this session is idle.')
@@ -425,6 +481,18 @@ class WebBackend:
                 except InvalidConversationResponse:
                     self.update(turn_id, 'done', "I heard you, but I couldn't get a usable reply. Could you try again?")
                     return
+            # A model's promise is neither an instruction nor a worker receipt.
+            advice = (ADVICE.match(question) and not (inspect_workstation or investigate
+                      or consult_request(text) or re.search(r'\b(?:and|then) (?:implement|apply|build|change|add)\b', question)))
+            speech = result.get('speech') or ''
+            promise = WORKER_PROMISE.search(speech)
+            if advice and (result['route'] == 'action' or promise or not speech.strip()):
+                follow_up = ('Should the color blend in or stand out against the background?'
+                             if re.search(r'\bcolou?r\b', question)
+                             else 'What style or effect are you aiming for?')
+                result = {'route': 'chat', 'speech': follow_up}
+            elif result['route'] != 'action' and promise:
+                result = {'route': 'clarify', 'speech': 'Would you like me to ask the worker to check that?'}
             if result['route'] == 'action':
                 from .local_voice import looks_unfinished
 
@@ -433,8 +501,7 @@ class WebBackend:
                 if ((len(text.split()) < 5 and not (inspect_workstation or investigate))
                         or looks_unfinished(text, allow_unpunctuated_reference=True)):
                     self.update(turn_id, 'done',
-                                'I only caught part of that. Say the whole idea once more '
-                                'and I will start it.')
+                                'I only caught part of that. Could you repeat the whole idea?')
                     return
             if result['route'] != 'action':
                 if result['route'] == 'chat' and is_new_voice_title(info.title):
@@ -447,10 +514,13 @@ class WebBackend:
                 return
             with self.lock:
                 busy = self.db.execute(
-                    "SELECT id,text FROM turns WHERE session=? AND route='action' AND id!=? "
-                    "AND state IN ('submitting','accepted','queued','running','awaiting_user','uncertain') "
+                    "SELECT id,text,state FROM turns WHERE session=? AND route='action' AND id!=? "
+                    "AND state IN ('submitting','accepted','queued','running','awaiting_user','uncertain','generating') "
                     "ORDER BY rowid DESC LIMIT 1", (session, turn_id)).fetchone()
                 if busy is not None:
+                    if busy['state'] == 'uncertain':
+                        self.update(turn_id, 'done', "I can't confirm the earlier request. I didn't start another task.")
+                        return
                     # Two utterances can both be classified as work while the
                     # first is still being classified. Sending both lets the
                     # worker merge them and copy one result onto both turns.
@@ -469,6 +539,7 @@ class WebBackend:
                 row = self.db.execute('SELECT * FROM turns WHERE id=?', (turn_id,)).fetchone()
                 with self.db:
                     self.db.execute("UPDATE turns SET route='action', state='submitting' WHERE id=?", (turn_id,))
+                self._prepare_worker(session, turn_id)
                 dispatch_started = True
                 sent = self.client.prompt(session, self._worker_instruction(session, turn_id, text), delivery='queue', message_id=row['message'])
                 if sent.get('id') != row['message']:
@@ -477,6 +548,8 @@ class WebBackend:
                 if is_new_voice_title(info.title):
                     suggested = result.get('title') or text
                     self._name_session(session, suggested if usable_session_title(suggested) else text)
+        except WorkerUnavailable as exc:
+            self.update(turn_id, 'error', f'Worker unavailable. {exc}')
         except Exception as exc:
             self.update(turn_id, 'uncertain' if dispatch_started else 'error', str(exc))
 
@@ -501,8 +574,10 @@ class WebBackend:
         rows = self.history(session)
         inflight = [r for r in rows if r['route'] == 'action' and r['state'] in
                     ('submitting', 'accepted', 'queued', 'running', 'awaiting_user')]
+        if any(r['route'] == 'action' and r['state'] == 'uncertain' for r in rows):
+            return "I can't confirm whether the worker received the request. I haven't retried it."
         finished = [r for r in rows if r['route'] == 'action'
-                    and r['state'] in ('done', 'ambiguous') and r.get('result')]
+                    and r['state'] == 'done' and r.get('result')]
         parts = []
         if info.busy and inflight:
             current = inflight[-1]
@@ -525,9 +600,9 @@ class WebBackend:
             recent = self.client.recent_text_messages(session, limit=2)
         except Exception:
             recent = []
-        notes = [m.text for m in recent if m.role == 'assistant' and m.text]
-        if notes and (info.busy and inflight or not finished):
-            parts.append('Latest worker note: ' + spoken_gist(notes[-1], sentences=1, limit=110))
+        # An unrelated assistant message isn't evidence about this request.
+        if inflight and inflight[-1].get('result_id') and inflight[-1].get('result'):
+            parts.append('Latest worker note: ' + spoken_gist(inflight[-1]['result'], sentences=1, limit=110))
         if info.busy and inflight:
             newest = max((m.created for m in recent), default=0) / 1000
             quiet = time.time() - newest if newest else 0
@@ -574,8 +649,9 @@ class WebBackend:
         with self.lock, self.db:
             changed = self.db.execute(
                 "UPDATE turns SET state=?,result=?,result_id=?,updated_at=? WHERE id=? AND state IN "
-                "('submitting','accepted','queued','running','awaiting_user','uncertain')",
-                (state, result, result_id, f'{time.time():.3f}', turn_id)).rowcount
+                "('submitting','accepted','queued','running','awaiting_user','uncertain') "
+                "AND (state IS NOT ? OR result IS NOT ? OR result_id IS NOT ?)",
+                (state, result, result_id, f'{time.time():.3f}', turn_id, state, result, result_id)).rowcount
             if changed:
                 self._journal(turn_id, state, result)
 
@@ -606,7 +682,7 @@ class WebBackend:
                         except (TypeError, ValueError):
                             age = 0.0
                         if age > STALE_QUEUE_S and not self.client.get_session(row['session']).busy:
-                            self.update(row['id'], 'ambiguous',
+                            self._update_active(row['id'], 'ambiguous',
                                         'The worker no longer has this request queued, so I cannot '
                                         'confirm whether it ran. Nothing is pending now.')
                         continue

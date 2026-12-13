@@ -10,12 +10,15 @@ from opencode_voice_console.pending_prompts import answer_for
 
 
 class Client:
+    def prepare_worker(self, sid):
+        return 'test-worker'
+
     def __init__(self):
         self.calls = []
         self.prompts = []
 
     def get_session(self, sid):
-        return SimpleNamespace(id=sid)
+        return SimpleNamespace(id=sid, provider='bifrost-local')
 
     def pending_prompts(self, sid):
         return self.prompts
@@ -56,7 +59,28 @@ def test_uncertain_mutation_never_replayed(tmp_path):
     gen = backend.select('browser', 'A')
     assert backend.submit('browser', 'A', gen, 'one', 'task')['state'] == 'uncertain'
     backend.submit('browser', 'A', gen, 'one', 'task')
+    with pytest.raises(ValueError, match='uncertain'):
+        backend.submit('browser', 'A', gen, 'two', 'another task')
     assert client.calls == ['attempt']
+
+
+@pytest.mark.parametrize('route', ['chat', 'action'])
+def test_creative_advice_never_promises_or_dispatches_work(tmp_path, monkeypatch, route):
+    _deferred(monkeypatch)
+    client = Client()
+    client.get_session = lambda sid: SimpleNamespace(id=sid, title='Game', busy=False)
+    client.recent_text_messages = lambda sid, limit: []
+    conversation = SimpleNamespace(respond=lambda *args: {
+        'route': route, 'speech': 'Let me check with the main agent.'})
+    backend = WebBackend(client, tmp_path / 'state.sqlite', conversation)
+    gen = backend.select('desktop', 'A')
+    text = 'What color should the ghost orb be in our game?'
+    backend.submit('desktop', 'A', gen, 'orb', text, 'chat')
+    backend._converse('desktop', 'A', gen, 'orb', text)
+    row, = backend.history('A')
+    assert row['route'] == 'chat' and row['state'] == 'done'
+    assert 'color' in row['result'] and 'agent' not in row['result']
+    assert not client.calls
 
 
 def test_exact_pending_identity_and_no_implicit_permission(tmp_path):
@@ -130,6 +154,18 @@ def test_exact_transcript_interval_not_timestamp():
     rows.insert(2, {'id':'msg_boundary','type':'idle'})
     assert client.request_result('A','msg_b')['text'] == 'B result'
     assert client.request_result('A','msg_missing')['state'] == 'queued'
+
+
+def test_worker_route_failure_is_not_a_missing_or_successful_result():
+    client = OpenCodeClient('http://unused', '')
+    rows = [
+        {'id': 'request', 'type': 'user'},
+        {'id': 'end', 'type': 'idle', 'outcome': 'failed',
+         'error': {'type': 'provider.no-route', 'message': 'Model unavailable: local/test'}},
+    ]
+    client._json = lambda *a, **kw: {'data': rows[::-1]}
+    assert client.request_result('A', 'request') == {
+        'state': 'error', 'text': 'Model unavailable: local/test', 'message_id': 'end'}
 
 
 def test_worker_result_waits_for_matching_background_findings():
@@ -447,7 +483,7 @@ def test_stale_queued_request_stops_looking_pending(tmp_path, monkeypatch):
 
     class IdleClient(Client):
         def get_session(self, sid):
-            return SimpleNamespace(id=sid, title='Pong', busy=False)
+            return SimpleNamespace(id=sid, title='Pong', busy=False, provider='bifrost-local')
 
         def request_result(self, sid, message):
             return {'state': 'queued'}
