@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from opencode_voice_console.web_backend import WebBackend
+from opencode_voice_console.web_backend import WebBackend, filesystem_request
 from opencode_voice_console.opencode import OpenCodeClient
 from opencode_voice_console.pending_prompts import answer_for
 
@@ -706,3 +706,89 @@ def test_greeting_does_not_title_the_session(tmp_path, monkeypatch):
     backend.submit('desktop', 'A', gen, 'q', 'Hello, what can you do for me?', 'chat')
     backend._converse('desktop', 'A', gen, 'q', 'Hello, what can you do for me?')
     assert client.title == 'New session'
+
+
+@pytest.mark.parametrize('text', [
+    'Search the file system for the timer implementation.',
+    'Find the config file.',
+    'Look through the logs.',
+    'Where is the timer code?',
+    'Grep for TODO.',
+    'Run the tests.',
+    'Read the readme.',
+    'List the files in the project.',
+    'What files changed?',
+    'Search my machine for the model.',
+])
+def test_filesystem_request_detects_tool_work(text):
+    assert filesystem_request(text)
+
+
+@pytest.mark.parametrize('text', [
+    'Search the web for a good name.',
+    'Read me the latest answer.',
+    'Find a good name for the game.',
+    "I don't want you to search the files.",
+    'We talked about the file system.',
+    "I don't have access to the file system.",
+    'Check the time.',
+    'What is the best file format?',
+    'Open the session.',
+    'Search for a restaurant.',
+    'Run a marathon.',
+])
+def test_filesystem_request_ignores_chat(text):
+    assert not filesystem_request(text)
+
+
+def test_filesystem_request_goes_to_the_worker_with_tool_intent(tmp_path, monkeypatch):
+    _deferred(monkeypatch)
+
+    class LocalClient(Client):
+        def get_session(self, sid):
+            return SimpleNamespace(id=sid, title='Voice', provider='bifrost-local')
+
+        def recent_text_messages(self, sid, limit):
+            return []
+
+    client = LocalClient()
+    backend = WebBackend(client, tmp_path / 'state.sqlite',
+                         conversation=SimpleNamespace(respond=lambda *a, **k: {
+                             'route': 'chat', 'speech': "I don't have access.",
+                             'request': ''}))
+    generation = backend.select('desktop', 'A')
+    question = 'Search the file system for where the timer is implemented.'
+    backend.submit('desktop', 'A', generation, 'turn', question, 'chat')
+    backend._converse('desktop', 'A', generation, 'turn', question)
+    assert len(client.calls) == 1
+    _, instruction, _ = client.calls[0]
+    assert question in instruction
+    assert 'filesystem or terminal access' in instruction
+    assert 'Never reply that you lack access' in instruction
+    assert backend.history('A')[0]['state'] == 'accepted'
+
+
+def test_chat_about_files_without_a_tool_request_stays_chat(tmp_path, monkeypatch):
+    _deferred(monkeypatch)
+    seen = []
+
+    class LocalClient(Client):
+        def get_session(self, sid):
+            return SimpleNamespace(id=sid, title='Voice', provider='bifrost-local')
+
+        def recent_text_messages(self, sid, limit):
+            return []
+
+    def respond(*args, **kwargs):
+        seen.append(args[0])
+        return {'route': 'chat', 'speech': 'Good question.', 'request': ''}
+
+    client = LocalClient()
+    backend = WebBackend(client, tmp_path / 'state.sqlite',
+                         conversation=SimpleNamespace(respond=respond))
+    generation = backend.select('desktop', 'A')
+    text = 'What is the best file format for a game save?'
+    backend.submit('desktop', 'A', generation, 'turn', text, 'chat')
+    backend._converse('desktop', 'A', generation, 'turn', text)
+    assert seen == [text]
+    assert client.calls == []

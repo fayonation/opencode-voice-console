@@ -90,6 +90,30 @@ INVESTIGATE = re.compile(
     r'check (?:the|what|which|who|where|when|why|how|whether|if|logs?|requests?|calls?))\b')
 NEGATED = re.compile(r"\b(?:don't|do not|dont|not|never|no need to)\s+(?:\w+\s+){0,2}$")
 
+# Filesystem/terminal requests belong to the worker even when the speaker does
+# not say "ask the worker". The talker has no tools and must never answer that
+# it lacks access.
+FS_VERB = re.compile(
+    r'\b(?:search|find|locate|grep|look for|look through|look at|look in|'
+    r'search through|browse|inspect|read|open|list|show|check|scan|run|execute|cat)\b')
+FS_TARGET = re.compile(
+    r'\b(?:file|files|folder|folders|directory|directories|dir|repo|repository|'
+    r'codebase|project|workspace|source|code|config|configuration|setting|settings|'
+    r'log|logs|disk|filesystem|file system|path|paths|terminal|shell|command|commands|'
+    r'script|scripts|git|machine|computer|workstation|readme|docs|documentation|'
+    r'function|functions|class|classes|method|methods|variable|variables|'
+    r'implementation|implemented|defined|server|service|tests?)\b')
+FS_WHERE = re.compile(
+    r"\b(?:where (?:is|are|did|does)|which file|what file|what files|"
+    r"what(?:'s| is) (?:in|inside))\b")
+FS_STRONG = re.compile(
+    r'\b(?:grep|rg|ripgrep|git (?:status|log|diff|show|grep)|'
+    r'run (?:the )?(?:tests?|command|script|terminal|shell)|'
+    r'execute (?:the )?(?:command|script))\b')
+FS_NEGATED = re.compile(
+    r"\b(?:don't|do not|dont|didn't|did not|wasn't|was not|not|never|no need to)\b"
+    r"(?:\s+\w+){0,5}\s*$")
+
 
 def repeat_question(text: str) -> bool:
     clean = ' '.join(text.lower().strip(' ?.!').split())
@@ -110,6 +134,21 @@ def consult_request(text: str) -> bool:
 def workstation_question(text: str) -> bool:
     clean = text.lower().replace("’", "'")
     return bool(LOCAL_HOST.search(clean) and LOCAL_FACT.search(clean))
+
+
+def filesystem_request(text: str) -> bool:
+    """A request that needs the worker's filesystem or terminal tools."""
+    clean = ' '.join(text.lower().replace("’", "'").split())
+    strong = FS_STRONG.search(clean)
+    if strong is not None and not FS_NEGATED.search(clean[:strong.start()]):
+        return True
+    if FS_TARGET.search(clean) is None:
+        return False
+    for pattern in (FS_VERB, FS_WHERE):
+        match = pattern.search(clean)
+        if match is not None and not FS_NEGATED.search(clean[:match.start()]):
+            return True
+    return False
 
 
 def investigation_request(text: str) -> bool:
@@ -363,6 +402,13 @@ class WebBackend:
                 'in this session, and put verified findings first. Do not delegate or only announce '
                 'that you started. Do not change files or settings.'
             )
+        elif filesystem_request(text):
+            consult = (
+                '\n\nThis voice request needs filesystem or terminal access. Use the available '
+                'tools in this session to do it and answer directly. Never reply that you lack '
+                'access; the worker has it. Prefer read-only inspection unless the user asked for '
+                'a change, and put the result first.'
+            )
         elif consult_request(text):
             # "Ask the worker about that" means answer the earlier question; it
             # is not itself an instruction to change anything.
@@ -443,7 +489,8 @@ class WebBackend:
                 self.update(turn_id, 'done', self._status_report(session, info))
                 return
             inspect_workstation = workstation_question(text)
-            investigate = not inspect_workstation and investigation_request(text)
+            investigate = not inspect_workstation and (
+                investigation_request(text) or filesystem_request(text))
             if inspect_workstation or investigate:
                 # The voice model cannot inspect the workstation or obtain
                 # fresh evidence; send the request to the selected worker.
