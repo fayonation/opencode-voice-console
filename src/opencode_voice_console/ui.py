@@ -813,8 +813,8 @@ class MainWindow(QMainWindow):
                 label += " · " + (model[:29] + "…" if len(model) > 30 else model)
         self.worker_status.setText(label)
         self.worker_status.setToolTip("\n".join(filter(None, (model, reason))))
-        self._render_local_history(rows)
         messages = data.get("messages") or []
+        self._render_local_history(rows, messages)
         signature = hashlib.sha256(json.dumps(
             [[m.get("role"), m.get("text")] for m in messages]).encode()).hexdigest()
         if signature != getattr(self, "_worker_sig", None):
@@ -865,7 +865,64 @@ class MainWindow(QMainWindow):
                 self._speak_text(spoken)
         self._update_notice_ui()
 
-    def _render_local_history(self, rows) -> None:
+    def _session_history_html(self, messages) -> str:
+        """Readable session history when no Loki voice turn exists yet.
+
+        The journal only holds turns Loki submitted. A session worked in
+        OpenCode still has real messages; show them in the main conversation
+        instead of the empty "Start voice and talk" state.
+        """
+        dark = self.dark
+        page = "#080808" if dark else "#f1f2f4"
+        ink = "#e8e8e8" if dark else "#151515"
+        muted = "#8b8b8b" if dark else "#6b6b6b"
+        you_bg = "#202020" if dark else "#ffffff"
+        you_border = "#3d3d3d" if dark else "#c9ccd2"
+        reply_bg = "#2a2a2a" if dark else "#e6edf8"
+        blocks = [
+            f"<body style='background:{page};color:{ink}'>",
+            f"<p style='color:{muted};font-size:11px'>Recent session history</p>",
+        ]
+        for message in messages[-8:]:
+            role = str(message.get("role") or "").strip().lower()
+            text = str(message.get("text") or "").strip()
+            if not text:
+                continue
+            body = html.escape(text[:4000]).replace("\n", "<br>")
+            if role == "user":
+                blocks.append(
+                    f"<table width='100%' cellspacing='0' cellpadding='9' bgcolor='{you_bg}'>"
+                    f"<tr><td style='border:1px solid {you_border}'>{body}</td></tr></table>")
+            else:
+                label = "Worker" if role == "assistant" else role.title()
+                blocks.append(
+                    f"<p style='margin:8px 0 3px 0;color:{muted};font-size:11px'>"
+                    f"{html.escape(label)}</p>"
+                    f"<table width='100%' cellspacing='0' cellpadding='9' bgcolor='{reply_bg}'>"
+                    f"<tr><td style='padding:9px'>{body}</td></tr></table>")
+        blocks.append("</body>")
+        return "".join(blocks)
+
+    def _render_local_history(self, rows, messages=None) -> None:
+        messages = list(messages or [])
+        if not rows and messages:
+            signature = (self.dark, "session", json.dumps(
+                [[m.get("role"), m.get("text")] for m in messages]))
+            if signature == getattr(self, "_local_history_sig", None):
+                return
+            self._local_history_sig = signature
+            bar = self.voice_view.verticalScrollBar()
+            position = bar.value()
+            if not getattr(self, "_user_scrolled_up", False):
+                position = -1
+            self._conversation_rows = []
+            self.voice_view.setHtml(self._session_history_html(messages))
+            QTimer.singleShot(0, self._anchor_conversation_bottom)
+            self.latest_btn.setVisible(self.voice_view.verticalScrollBar().maximum() > 0)
+            if position >= 0:
+                bar.setValue(position)
+            QTimer.singleShot(0, lambda: self._settle_thread_scroll(position))
+            return
         signature = (self.dark, json.dumps(
             [[r["id"], r["state"], r.get("result", "")] for r in rows[-40:]]
         ))

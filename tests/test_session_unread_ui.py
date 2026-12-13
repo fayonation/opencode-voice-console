@@ -82,6 +82,9 @@ def reset(window: MainWindow) -> None:
     window._session_updated.clear()
     window._session_busy.clear()
     window._noticed_keys.clear()
+    window._local_history_sig = None
+    window._conversation_rows = []
+    window.voice_view.clear()
     window._pending_prompt = None
     window._pending_prompt_id = None
     window.pending_box.hide()
@@ -200,3 +203,23 @@ def test_next_answer_opens_the_active_pending_question(ui) -> None:
         window._next_notice()
         status.assert_not_called()
     assert not window.pending_box.isHidden()
+
+
+def test_switching_shows_existing_session_history(ui) -> None:
+    app, window = ui
+    reset(window)
+    window.active_id = "ses_a"
+    window._apply_local_pending({
+        "history": [],
+        "pending": [],
+        "worker": {},
+        "messages": [
+            {"role": "user", "text": "Build the timer"},
+            {"role": "assistant", "text": "The timer is built."},
+        ],
+    })
+    app.processEvents()
+    text = window.voice_view.toPlainText()
+    assert "Build the timer" in text
+    assert "The timer is built." in text
+    assert "Start voice and talk" not in text
