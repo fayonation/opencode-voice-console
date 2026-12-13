@@ -1244,3 +1244,38 @@ def test_instructions_auto_relay_line() -> None:
     assert "forwards your last user message verbatim" in prompt
     plain = build_instructions(None, main_title="Home base", auto_relay=False)
     assert "forwards your last user message verbatim" not in plain
+
+
+def test_subagent_sessions_are_hidden_and_ties_are_stable() -> None:
+    client = OpenCodeClient.__new__(OpenCodeClient)
+    rows = [
+        {"id": "b_child", "title": "Child", "parentID": "parent",
+         "time": {"updated": 900}},
+        {"id": "b", "title": "B", "time": {"updated": 900, "created": 100}},
+        {"id": "c", "title": "C", "time": {"updated": 900, "created": 200}},
+        {"id": "parent", "title": "Parent", "time": {"updated": 1000}},
+    ]
+    client._json = lambda method, path, **kwargs: {"data": rows}  # type: ignore[method-assign]
+    visible = client.list_sessions(limit=10)
+    assert [s.title for s in visible] == ["Parent", "C", "B"]
+    assert all(not s.is_subagent for s in visible)
+    every = client.list_sessions(limit=10, include_children=True)
+    assert [s.title for s in every] == ["Parent", "C", "B", "Child"]
+    assert every[-1].parent_id == "parent"
+
+
+def test_empty_sessions_sort_below_conversations_and_busy_work() -> None:
+    client = OpenCodeClient.__new__(OpenCodeClient)
+    rows = [
+        {"id": "empty", "title": "New session",
+         "time": {"updated": 1000, "created": 1000},
+         "tokens": {"input": 0, "output": 0}},
+        {"id": "talked", "title": "Talked", "time": {"updated": 900},
+         "tokens": {"input": 12, "output": 3}},
+        {"id": "busy", "title": "Busy now",
+         "time": {"updated": 800, "busy": 850, "idle": 700}},
+    ]
+    client._json = lambda method, path, **kwargs: {"data": rows}  # type: ignore[method-assign]
+    assert [s.title for s in client.list_sessions(limit=10)] == [
+        "Busy now", "Talked", "New session",
+    ]

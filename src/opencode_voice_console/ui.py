@@ -49,7 +49,7 @@ from .compact import CARD_HEIGHT, CARD_WIDTH, LokiCard, ParticleSphere, SessionC
 from .local_voice import LocalVoice
 from .config import Config
 from .mic_handoff import MicrophoneWatcher
-from .opencode import Message, OpenCodeClient, OpenCodeError, Session
+from .opencode import Message, OpenCodeClient, OpenCodeError, Session, order_sessions
 from .pending_prompts import choices_for, is_voice_answerable
 from . import session_notices
 from .prompts import (
@@ -2852,7 +2852,7 @@ class MainWindow(QMainWindow):
 
     def _apply_sessions(self, sessions: list[Session], *, select: Session | None = None,
                         notices: list[dict[str, Any]] | None = None) -> None:
-        self.sessions = sessions
+        self.sessions = order_sessions(list(sessions))
         self._session_updated = {s.id: s.updated for s in sessions}
         self._session_busy = {s.id: s.busy for s in sessions}
         current = {s.id for s in sessions}
@@ -3208,6 +3208,9 @@ class MainWindow(QMainWindow):
     def select_session(self, session: Session) -> None:
         # Atomic switch: persist the outgoing conversation, invalidate any
         # in-progress voice turn, then switch session and conversation.
+        if session.is_subagent:
+            self._status("Sub-agent sessions are hidden; select a session you started.")
+            return
         self._selection_generation += 1
         previous_id = self.active_id
         notice = self._session_notices.pop(session.id, None)

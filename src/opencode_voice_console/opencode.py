@@ -23,6 +23,40 @@ class OpenCodeError(RuntimeError):
     """A readable OpenCode HTTP error."""
 
 
+def _session_has_activity(session: "Session") -> bool:
+    """True when the session has real model work, not just metadata bumps."""
+    tokens = (session.raw or {}).get("tokens")
+    if not isinstance(tokens, dict):
+        return False
+    for key, value in tokens.items():
+        if key == "cache" and isinstance(value, dict):
+            if any(isinstance(v, (int, float)) and v > 0 for v in value.values()):
+                return True
+        elif isinstance(value, (int, float)) and value > 0:
+            return True
+    return False
+
+
+def order_sessions(sessions: list["Session"], *,
+                   include_children: bool = False) -> list["Session"]:
+    """Stable newest-first order, hiding agent child sessions by default.
+
+    Busy sessions come first, then sessions with real model work; empty
+    "New session" rows fall to the bottom. Many sessions share the same
+    coarse `updated` stamp, so created/viewed/id break ties deterministically.
+    """
+    rows = [s for s in sessions if include_children or not s.is_subagent]
+    rows.sort(key=lambda s: (
+        -int(bool(s.busy)),
+        -int(_session_has_activity(s)),
+        -s.updated,
+        -s.created,
+        -s.viewed,
+        s.id,
+    ))
+    return rows
+
+
 @dataclass
 class Session:
     id: str
@@ -34,6 +68,8 @@ class Session:
     updated: int
     raw: dict[str, Any]
     viewed: int = 0
+    parent_id: str = ""
+    created: int = 0
 
     @classmethod
     def from_api(cls, data: dict[str, Any]) -> "Session":
@@ -42,6 +78,13 @@ class Session:
         idle_at = int(times.get("idle") or 0)
         model = data.get("model") or {}
         location = data.get("location") or {}
+        parent = data.get("parentID") or data.get("parent") or ""
+        if isinstance(parent, dict):
+            parent = parent.get("id") or parent.get("sessionID") or ""
+        metadata = data.get("metadata")
+        if not parent and isinstance(metadata, dict):
+            parent = (metadata.get("parentID") or metadata.get("parentSessionID")
+                      or metadata.get("parent_session_id") or "")
         return cls(
             id=str(data.get("id") or ""),
             title=str(data.get("title") or data.get("id") or "untitled"),
@@ -52,7 +95,14 @@ class Session:
             updated=int(times.get("updated") or times.get("created") or 0),
             raw=data,
             viewed=int(times.get("viewed") or 0),
+            parent_id=str(parent or ""),
+            created=int(times.get("created") or 0),
         )
+
+    @property
+    def is_subagent(self) -> bool:
+        """A child session created by an agent, not one the owner started."""
+        return bool(self.parent_id)
 
     @property
     def model_label(self) -> str:
@@ -162,15 +212,15 @@ class OpenCodeClient:
 
     # -- sessions ---------------------------------------------------
 
-    def list_sessions(self, limit: int = 100) -> list[Session]:
+    def list_sessions(self, limit: int = 100, *,
+                      include_children: bool = False) -> list[Session]:
         payload = self._json("GET", "/api/session", params={
             "limit": max(1, limit), "order": "desc", "archived": "false",
         })
         rows = payload.get("data") or []
         sessions = [Session.from_api(row) for row in rows if isinstance(row, dict)]
         sessions = [s for s in sessions if not (s.raw.get("time") or {}).get("archived")]
-        sessions.sort(key=lambda s: s.updated, reverse=True)
-        return sessions
+        return order_sessions(sessions, include_children=include_children)
 
     def get_session(self, session_id: str) -> Session:
         payload = self._json("GET", f"/api/session/{session_id}")
