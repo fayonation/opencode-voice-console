@@ -80,7 +80,7 @@ def test_click_toggles_and_hold_talks_without_a_phantom_release():
     assert button.property("ptt") == "armed"
     expanded = PushToTalkButton()
     expanded.set_armed(True)
-    assert "Right Ctrl" in expanded.text()
+    assert "Meta+Alt" in expanded.text()
 
 
 def test_the_two_views_share_the_state():
@@ -220,7 +220,7 @@ def test_the_third_button_is_the_only_hold_control_and_turns_red():
     # No separate hold button: the mode button is the hold control.
     assert not hasattr(window, "ptt_btn")
     assert not hasattr(window, "compact_ptt")
-    assert "Right Ctrl" in window.voice_ptt_btn.text()
+    assert "Meta+Alt" in window.voice_ptt_btn.text()
     assert window.compact_mode["ptt"].text() == "ptt"
 
     window.voice_ptt_btn.set_selected(True)
@@ -480,3 +480,16 @@ def test_right_ctrl_starts_and_stops_without_typing():
     assert hold.feed(97, 2, 1.1) is None
     assert hold.feed(97, 0, 1.2) == "stop"
     assert hold.feed(97, 1, 1.6) == "start"
+
+
+def test_left_meta_and_left_alt_start_and_stop():
+    from opencode_voice_console.push_to_talk import MetaAltHold
+
+    hold = MetaAltHold()
+    assert hold.feed(125, 1, 1.0) is None
+    assert hold.feed(56, 1, 1.1) == "start"
+    assert hold.feed(56, 2, 1.2) is None
+    assert hold.feed(56, 0, 1.3) == "stop"
+    assert hold.feed(125, 0, 1.4) is None
+    assert hold.feed(125, 1, 1.7) is None
+    assert hold.feed(56, 1, 1.8) == "start"

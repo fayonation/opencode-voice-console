@@ -1,13 +1,13 @@
-"""Push to talk on Right Ctrl, even while Loki is in the background.
+"""Push to talk on Left Meta + Left Alt, even in the background.
 
 Wayland does not let an unfocused window see key events, so the keys are read
 from the kernel input devices. A udev rule tags them `uaccess`, which gives the
 logged-in seat user read access without adding anyone to the `input` group.
 
-Right Ctrl is deliberate: it is a modifier, so holding or releasing it never
-inserts a character into the focused app. Meta+Space is available with
+The chord is two modifiers, so holding or releasing it never inserts a
+character into the focused app. Meta+Space is available with
 LOKI_PTT_KEY=super+space, but on KDE Wayland it types a space unless the
-compositor consumes the chord; Right Ctrl avoids that failure mode entirely.
+compositor consumes the chord.
 """
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ import os
 import queue
 import select
 import struct
-import subprocess
 import threading
 import time
 
@@ -25,8 +24,9 @@ EV_KEY = 1
 KEY_LEFTMETA = 125
 KEY_RIGHTMETA = 126
 KEY_SPACE = 57
+KEY_LEFTALT = 56
 KEY_RIGHTCTRL = 97
-PTT_LABEL = "Right Ctrl"
+PTT_LABEL = "Meta+Alt"
 EVENT = struct.Struct("llHHi")  # struct input_event on 64-bit Linux
 HOLD_SECONDS = 0.0
 
@@ -68,6 +68,39 @@ class SuperHold:
         return False
 
 
+class MetaAltHold:
+    """Left Meta + Left Alt held together; releasing either stops."""
+
+    def __init__(self) -> None:
+        self.meta = False
+        self.alt = False
+        self.active = False
+        self.completed_at: float | None = None
+
+    def feed(self, code: int, value: int, now: float) -> str | None:
+        if value == 2:
+            return None
+        if code == KEY_LEFTMETA:
+            self.meta = value == 1
+        elif code == KEY_LEFTALT:
+            self.alt = value == 1
+        else:
+            return None
+        if self.active and not (self.meta and self.alt):
+            self.active = False
+            self.completed_at = now
+            return "stop"
+        if not self.active and self.meta and self.alt:
+            if self.completed_at is not None and now - self.completed_at < 0.25:
+                return None
+            self.active = True
+            return "start"
+        return None
+
+    def due(self, now: float) -> bool:
+        return False
+
+
 class RightCtrlHold:
     """Right Ctrl held alone -> start; released -> stop. No character is typed."""
 
@@ -99,9 +132,13 @@ class SuperWatcher(threading.Thread):
     def __init__(self, events: "queue.Queue[dict]") -> None:
         super().__init__(name="loki-super-key", daemon=True)
         self.events = events
-        mode = os.environ.get("LOKI_PTT_KEY", "rightctrl").strip().lower()
-        self.hold = (SuperHold() if mode in {"super+space", "meta+space"}
-                     else RightCtrlHold())
+        mode = os.environ.get("LOKI_PTT_KEY", "meta+alt").strip().lower()
+        if mode in {"super+space", "meta+space"}:
+            self.hold = SuperHold()
+        elif mode in {"rightctrl", "right+ctrl"}:
+            self.hold = RightCtrlHold()
+        else:
+            self.hold = MetaAltHold()
         self._stop = threading.Event()
         self.error = ""
 

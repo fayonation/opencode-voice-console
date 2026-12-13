@@ -352,6 +352,7 @@ class MainWindow(QMainWindow):
         self._ptt_armed = False
         saved_mode = str(self.settings.value("voice_mode", "live"))
         self._voice_mode = "ptt" if saved_mode == "ptt" else "live"
+        self._ptt_armed = self._voice_mode == "ptt"
         self._ptt_pending = False
         self._ptt_talking = False
         self._ptt_interrupted = False
@@ -1075,7 +1076,7 @@ class MainWindow(QMainWindow):
     def _hush_voice(self) -> None:
         if self.voice is not None:
             self.voice.cancel_response()
-        self._set_voice_status(("Push to talk · hold Right Ctrl" if self._ptt_armed else "Listening")
+        self._set_voice_status(("Push to talk · hold Meta+Alt" if self._ptt_armed else "Listening")
                                if self.voice else "Voice idle")
 
     # -- push to talk ---------------------------------------------
@@ -1085,7 +1086,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("push_to_talk", "1" if self._ptt_armed else "0")
         self._update_ptt_ui()
         self._set_voice_status(
-            "Push to talk on · hold Right Ctrl" if self._ptt_armed
+            "Push to talk on · hold Meta+Alt" if self._ptt_armed
             else "Push to talk off · normal listening")
 
     def _ptt_buttons(self) -> tuple:
@@ -1181,19 +1182,20 @@ class MainWindow(QMainWindow):
                 return
             kind = event.get("type")
             if kind == "ptt_start":
-                self._log_ptt(f"right ctrl held (armed={self._ptt_armed})")
-                if self._ptt_armed:
+                self._log_ptt(f"meta+alt held (armed={self._ptt_armed})")
+                if self._ptt_armed or self._voice_mode == "ptt":
                     self._push_start()
             elif kind == "ptt_stop":
-                self._log_ptt("right ctrl released")
-                if self._ptt_armed and (self._ptt_talking or self._ptt_pending):
+                self._log_ptt("meta+alt released")
+                if ((self._ptt_armed or self._voice_mode == "ptt")
+                        and (self._ptt_talking or self._ptt_pending)):
                     self._push_stop()
             elif kind == "ptt_unavailable":
                 self._ptt_watcher = None
                 self._set_voice_status(
-                    f"Right Ctrl unavailable: {event.get('text')}", error=True)
+                    f"Meta+Alt unavailable: {event.get('text')}", error=True)
                 self.voice_ptt_btn.setToolTip(
-                    "Right Ctrl could not be read; the button still works.\n"
+                    "Meta+Alt could not be read; the button still works.\n"
                     + str(event.get("text")))
 
 
@@ -1585,7 +1587,7 @@ class MainWindow(QMainWindow):
         for index, (mode, label, tip) in enumerate((
             ("off", "Off", "Release the microphone"),
             ("live", "Live", "Listen continuously; turns end on silence"),
-            ("ptt", "PTT", "Hold to talk; also Right Ctrl"),
+            ("ptt", "PTT", "Hold to talk; also Meta+Alt"),
         )):
             button = (PushToTalkButton(card, compact=True) if mode == "ptt"
                       else QPushButton(label, card))
@@ -2265,7 +2267,7 @@ class MainWindow(QMainWindow):
                 self._set_voice_status("Speaking…")
             elif not (running and self._assistant_live):
                 self.wave.set_mode("listening" if running and not waiting else "idle")
-                self._mirror_status("Push to talk · hold Right Ctrl" if waiting else
+                self._mirror_status("Push to talk · hold Meta+Alt" if waiting else
                                     "Listening" if running else "Voice off")
             self._status("Microphone available.")
 
@@ -3434,7 +3436,7 @@ class MainWindow(QMainWindow):
                 self.voice.set_mode(self._voice_mode)
             self._set_voice_state(True)
             self._set_voice_status(
-                "Push to talk · hold Right Ctrl" if self._voice_mode == "ptt"
+                "Push to talk · hold Meta+Alt" if self._voice_mode == "ptt"
                 else "Listening")
             return
         self._stop_preview_process()
@@ -4074,7 +4076,7 @@ class MainWindow(QMainWindow):
                     # The microphone is closed between holds; do not pretend
                     # to be listening.
                     self.wave.set_mode("idle")
-                    self._set_voice_status("Push to talk · hold Right Ctrl")
+                    self._set_voice_status("Push to talk · hold Meta+Alt")
                 else:
                     self.wave.set_mode("listening" if self.voice else "idle")
                     self._set_voice_status("Listening")
@@ -4297,7 +4299,7 @@ class MainWindow(QMainWindow):
                 and self.voice is not None and self.voice.running
                 and not getattr(self.voice, "_push", False)
                 and text in ("Listening", "Voice connected")):
-            display = "Push to talk · hold Right Ctrl"
+            display = "Push to talk · hold Meta+Alt"
         if self.hex_mic_busy and self.voice is not None and not error:
             display = "Microphone in use"
         elif self._ptt_talking and not error:
@@ -4382,7 +4384,7 @@ class MainWindow(QMainWindow):
         if "uncertain" in lowered:
             return "○ Check worker"
         if lowered.startswith("push to talk"):
-            return "○ Hold Right Ctrl"
+            return "○ Hold Meta+Alt"
         if "transcribing" in lowered:
             return "● Transcribing…"
         if lowered.startswith(("no speech recognized", "didn't hear anything")):

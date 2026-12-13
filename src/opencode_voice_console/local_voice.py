@@ -517,7 +517,7 @@ class LocalVoice:
 
     def _idle_status(self) -> str:
         if getattr(self, "_mode", "live") == "ptt":
-            return "Push to talk · hold Right Ctrl"
+            return "Push to talk · hold Meta+Alt"
         return "Listening"
 
     def _say(self, text: str, *, timing: tuple[str, float] | None = None) -> None:
@@ -1376,7 +1376,7 @@ class LocalVoice:
         if keep_listening:
             self._emit("status", text="Only caught part of that. Please continue…")
         elif self._ptt_flush:
-            self._emit("status", text="No speech recognized. Hold Right Ctrl and try again.")
+            self._emit("status", text="No speech recognized. Hold Meta+Alt and try again.")
             return
         else:
             self._emit("status", text="Didn't catch that. Please try again.")
