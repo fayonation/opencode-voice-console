@@ -57,21 +57,21 @@ class PushToTalkButton(QPushButton):
 
     def _apply(self, state: str) -> None:
         self.setProperty("ptt", state)
-        self.setAccessibleName("Release to send" if state == "talking" else "Push to talk · Super+Space")
+        self.setAccessibleName("Release to send" if state == "talking" else "Push to talk · Right Ctrl")
         self.style().unpolish(self)
         self.style().polish(self)
         if self.compact:
             self.setText({"off": "ptt", "armed": "ptt", "talking": "…"}[state])
         else:
             self.setText({
-                "off": "Push to talk · Super+Space",
-                "armed": "Push to talk · Super+Space",
+                "off": "Push to talk · Right Ctrl",
+                "armed": "Push to talk · Right Ctrl",
                 "talking": "Talking… release to send",
             }[state])
         self.setToolTip(
-            "Click to use push to talk; hold it (or Super+Space) to talk."
+            "Click to use push to talk; hold it (or Right Ctrl) to talk."
             if state != "off" else
-            "Push to talk is off for the button and the Super key. Click to turn it on."
+            "Push to talk is off for the button and the Right Ctrl. Click to turn it on."
         )
 
     # -- interaction ------------------------------------------------
@@ -108,7 +108,7 @@ class PushToTalkButton(QPushButton):
         self._apply("armed" if self._armed else "off")
 
     def release(self) -> None:
-        """The Super key ended the turn while the button was not pressed."""
+        """The Right Ctrl ended the turn while the button was not pressed."""
         if self._holding:
             self._holding = False
             self._apply("armed" if self._armed else "off")

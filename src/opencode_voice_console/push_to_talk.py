@@ -1,12 +1,13 @@
-"""Push to talk on Super+Space, even while Loki is in the background.
+"""Push to talk on Right Ctrl, even while Loki is in the background.
 
 Wayland does not let an unfocused window see key events, so the keys are read
 from the kernel input devices. A udev rule tags them `uaccess`, which gives the
 logged-in seat user read access without adding anyone to the `input` group.
 
-The chord is deliberate: Super alone is the desktop launcher, Super+Space is not
-used by this desktop's defaults, and either key ending the turn makes it feel
-like a walkie-talkie. A lone Super tap is ignored.
+Right Ctrl is deliberate: it is a modifier, so holding or releasing it never
+inserts a character into the focused app. Meta+Space is available with
+LOKI_PTT_KEY=super+space, but on KDE Wayland it types a space unless the
+compositor consumes the chord; Right Ctrl avoids that failure mode entirely.
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ import os
 import queue
 import select
 import struct
+import subprocess
 import threading
 import time
 
@@ -23,6 +25,8 @@ EV_KEY = 1
 KEY_LEFTMETA = 125
 KEY_RIGHTMETA = 126
 KEY_SPACE = 57
+KEY_RIGHTCTRL = 97
+PTT_LABEL = "Right Ctrl"
 EVENT = struct.Struct("llHHi")  # struct input_event on 64-bit Linux
 HOLD_SECONDS = 0.0
 
@@ -64,13 +68,40 @@ class SuperHold:
         return False
 
 
+class RightCtrlHold:
+    """Right Ctrl held alone -> start; released -> stop. No character is typed."""
+
+    def __init__(self) -> None:
+        self.active = False
+        self.completed_at: float | None = None
+
+    def feed(self, code: int, value: int, now: float) -> str | None:
+        if value == 2 or code != KEY_RIGHTCTRL:
+            return None
+        if self.active and value == 0:
+            self.active = False
+            self.completed_at = now
+            return "stop"
+        if not self.active and value == 1:
+            if self.completed_at is not None and now - self.completed_at < 0.25:
+                return None
+            self.active = True
+            return "start"
+        return None
+
+    def due(self, now: float) -> bool:
+        return False
+
+
 class SuperWatcher(threading.Thread):
     """Read Super/Space transitions from every readable input device."""
 
     def __init__(self, events: "queue.Queue[dict]") -> None:
         super().__init__(name="loki-super-key", daemon=True)
         self.events = events
-        self.hold = SuperHold()
+        mode = os.environ.get("LOKI_PTT_KEY", "rightctrl").strip().lower()
+        self.hold = (SuperHold() if mode in {"super+space", "meta+space"}
+                     else RightCtrlHold())
         self._stop = threading.Event()
         self.error = ""
 

@@ -80,7 +80,7 @@ def test_click_toggles_and_hold_talks_without_a_phantom_release():
     assert button.property("ptt") == "armed"
     expanded = PushToTalkButton()
     expanded.set_armed(True)
-    assert "Super+Space" in expanded.text()
+    assert "Right Ctrl" in expanded.text()
 
 
 def test_the_two_views_share_the_state():
@@ -220,7 +220,7 @@ def test_the_third_button_is_the_only_hold_control_and_turns_red():
     # No separate hold button: the mode button is the hold control.
     assert not hasattr(window, "ptt_btn")
     assert not hasattr(window, "compact_ptt")
-    assert "Super+Space" in window.voice_ptt_btn.text()
+    assert "Right Ctrl" in window.voice_ptt_btn.text()
     assert window.compact_mode["ptt"].text() == "ptt"
 
     window.voice_ptt_btn.set_selected(True)
@@ -232,7 +232,7 @@ def test_the_third_button_is_the_only_hold_control_and_turns_red():
     window.close()
 
 
-def test_super_only_works_when_push_to_talk_is_the_selected_mode():
+def test_ptt_key_only_works_when_push_to_talk_is_the_selected_mode():
     import os
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from unittest.mock import patch
@@ -277,7 +277,7 @@ def test_super_only_works_when_push_to_talk_is_the_selected_mode():
     window._ptt_events.put({"type": "ptt_start"})
     window._ptt_events.put({"type": "ptt_stop"})
     window._drain_ptt()
-    assert ("talk", None) not in voice.calls, "Live mode must ignore the Super key"
+    assert ("talk", None) not in voice.calls, "Live mode must ignore the push-to-talk key"
     assert ("stop", None) not in voice.calls, "Release must not finalize a Live turn"
 
     window.start_voice(mode="ptt")
@@ -470,3 +470,13 @@ def test_the_chosen_mode_survives_a_restart():
     assert second._voice_mode == "ptt", "a restart must not silently drop to Live"
     second.close()
     first.close()
+
+
+def test_right_ctrl_starts_and_stops_without_typing():
+    from opencode_voice_console.push_to_talk import RightCtrlHold
+
+    hold = RightCtrlHold()
+    assert hold.feed(97, 1, 1.0) == "start"
+    assert hold.feed(97, 2, 1.1) is None
+    assert hold.feed(97, 0, 1.2) == "stop"
+    assert hold.feed(97, 1, 1.6) == "start"

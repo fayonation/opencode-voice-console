@@ -54,7 +54,7 @@ and global shortcuts are not browser controls.
 
 - **Off / Live / Push to talk.** Choose one. Live captures continuously and
   submits after a detected pause. Select **Push to talk**, then hold
-  **Super+Space** or the on-screen PTT button to keep one turn open.
+  **Right Ctrl** or the on-screen PTT button to keep one turn open.
   Release submits everything spoken, including
   speech across pauses. Releasing an empty turn sends nothing.
 - **Microphone ownership.** Loki yields while Hex or another PipeWire client
