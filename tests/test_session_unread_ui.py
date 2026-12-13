@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -63,7 +64,7 @@ def _no_desktop_notifications():
 def ui():
     app = QApplication.instance() or QApplication([])
     with patch.object(MainWindow, "refresh_sessions"), patch.object(MainWindow, "_install_timers"):
-        window = MainWindow(load_config())
+        window = MainWindow(replace(load_config(), voice_talker="local"))
     window.settings = QSettings(
         os.path.join(tempfile.mkdtemp(prefix="loki-ui-settings-", dir="/tmp/opencode"),
                      "voice.ini"),
@@ -71,7 +72,8 @@ def ui():
     window.show()
     app.processEvents()
     yield app, window
-    window.close()
+    window.hide()
+    app.processEvents()
 
 
 def reset(window: MainWindow) -> None:
@@ -94,6 +96,9 @@ def reset(window: MainWindow) -> None:
     window.compact_notice.hide()
     window.voice = None
     window.muted = False
+    window._active_messages = []
+    window._last_assistant = {}
+    window._heard_replies.clear()
 
 
 def test_an_answer_in_another_session_is_badged_and_switchable(ui) -> None:
@@ -223,3 +228,75 @@ def test_switching_shows_existing_session_history(ui) -> None:
     assert "Build the timer" in text
     assert "The timer is built." in text
     assert "Start voice and talk" not in text
+
+
+def test_switching_reads_an_unheard_answer_once(ui) -> None:
+    app, window = ui
+    reset(window)
+    session = make_session("ses_a", "Session A")
+    message = Message(id="msg_new", role="assistant",
+                      text="The timer is built and ready.", created=1200, completed=True)
+    window._active_messages = [message]
+    window.voice = SimpleNamespace(running=True)
+    spoken = Mock()
+    with patch.object(window, "_speak_text", spoken),             patch.object(window, "_session_has_pending", return_value=False):
+        window._speak_latest_unheard(session)
+        spoken.assert_called_once()
+        assert "The timer is built and ready." in spoken.call_args[0][0]
+        window._speak_latest_unheard(session)
+        assert spoken.call_count == 1
+        newer = Message(id="msg_newer", role="assistant",
+                        text="The timer now has a pause button.", created=1300,
+                        completed=True)
+        window._active_messages = [newer]
+        window._speak_latest_unheard(session)
+        assert spoken.call_count == 2
+
+
+def test_a_heard_answer_is_not_replayed(ui) -> None:
+    app, window = ui
+    reset(window)
+    session = make_session("ses_a", "Session A")
+    message = Message(id="msg_new", role="assistant",
+                      text="The timer is built and ready.", created=1200, completed=True)
+    window._active_messages = [message]
+    window.voice = SimpleNamespace(running=True)
+    window._remember_heard_text("ses_a", message.text)
+    spoken = Mock()
+    with patch.object(window, "_speak_text", spoken),             patch.object(window, "_session_has_pending", return_value=False):
+        window._speak_latest_unheard(session)
+        spoken.assert_not_called()
+
+
+def test_no_voice_or_pending_question_does_not_consume_the_answer(ui) -> None:
+    app, window = ui
+    reset(window)
+    session = make_session("ses_a", "Session A")
+    message = Message(id="msg_new", role="assistant",
+                      text="The timer is built and ready.", created=1200, completed=True)
+    window._active_messages = [message]
+    spoken = Mock()
+    with patch.object(window, "_speak_text", spoken),             patch.object(window, "_session_has_pending", return_value=False):
+        window._speak_latest_unheard(session)
+        spoken.assert_not_called()
+        assert "ses_a" not in window._heard_replies
+    window.voice = SimpleNamespace(running=True)
+    with patch.object(window, "_speak_text", spoken),             patch.object(window, "_session_has_pending", return_value=True):
+        window._speak_latest_unheard(session)
+        spoken.assert_not_called()
+        assert "ses_a" not in window._heard_replies
+
+
+def test_switching_calls_the_unheard_answer_reader(ui) -> None:
+    app, window = ui
+    reset(window)
+    first = make_session("ses_a", "Session A")
+    second = make_session("ses_b", "Session B")
+    window.sessions = [first, second]
+    window.active_id = "ses_b"
+    with patch.object(window, "_prime_active_messages"), \
+            patch.object(window, "_bind_local_session"), \
+            patch.object(window, "_refresh_local_pending"), \
+            patch.object(window, "_speak_latest_unheard") as speak:
+        window.select_session(first)
+        speak.assert_called_once_with(first)

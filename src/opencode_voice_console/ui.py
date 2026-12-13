@@ -343,6 +343,11 @@ class MainWindow(QMainWindow):
         self._mic_warned = False
         self._last_session_render: tuple[Session | None, list[Message]] = (None, [])
         self.settings = QSettings("opencode-voice-console", "voice-console")
+        try:
+            heard = json.loads(str(self.settings.value("heard_replies", "{}") or "{}"))
+            self._heard_replies: dict[str, str] = heard if isinstance(heard, dict) else {}
+        except (TypeError, ValueError):
+            self._heard_replies = {}
         # Armed only while the Push to talk mode owns the microphone.
         self._ptt_armed = False
         saved_mode = str(self.settings.value("voice_mode", "live"))
@@ -1202,6 +1207,83 @@ class MainWindow(QMainWindow):
         if not self._local_generation:
             self._bind_local_session()
         return bool(self._local_generation)
+
+    def _save_heard_replies(self) -> None:
+        try:
+            self.settings.setValue("heard_replies", json.dumps(self._heard_replies))
+        except (TypeError, ValueError):
+            pass
+
+    @staticmethod
+    def _text_heard_key(text: str) -> str:
+        return "text:" + hashlib.sha256(
+            " ".join(str(text or "").split()).encode()).hexdigest()[:16]
+
+    def _remember_heard_text(self, session_id: str, text: str) -> None:
+        if not session_id or not text.strip():
+            return
+        self._heard_replies[session_id] = self._text_heard_key(text)
+        self._save_heard_replies()
+
+    def _mark_latest_assistant_heard(self, session_id: str) -> None:
+        if not session_id:
+            return
+        message = self._last_assistant.get(session_id)
+        if message is None:
+            for candidate in reversed(getattr(self, "_active_messages", [])):
+                if candidate.role == "assistant" and candidate.text.strip():
+                    message = candidate
+                    break
+        if message is None:
+            return
+        self._heard_replies[session_id] = (
+            message.id or self._text_heard_key(message.text))
+        self._save_heard_replies()
+
+    def _session_has_pending(self, session_id: str) -> bool:
+        if not session_id:
+            return False
+        try:
+            if self._local_backend is not None:
+                return bool(self._local_backend.pending(session_id))
+            return bool(self.client.pending_prompts(session_id))
+        except Exception:
+            return False
+
+    def _speak_latest_unheard(self, session: Session) -> None:
+        """Read the newest answer when arriving at a session.
+
+        The compact view is the orchestrator: switching back should play the
+        answer that has not been heard, not require asking for a summary.
+        """
+        if self.config.voice_talker != "local":
+            return
+        if self.voice is None or not self.voice.running or self.muted:
+            return
+        if self._session_has_pending(session.id):
+            # The pending question is the thing to hear; the answer can wait.
+            return
+        message = None
+        for candidate in reversed(getattr(self, "_active_messages", [])):
+            if candidate.role == "assistant" and candidate.text.strip():
+                message = candidate
+                break
+        if message is None:
+            message = self._last_assistant.get(session.id)
+        if message is None or not message.text.strip():
+            return
+        text = " ".join(message.text.split())
+        text_key = self._text_heard_key(text)
+        heard = self._heard_replies.get(session.id)
+        if heard == (message.id or text_key) or heard == text_key:
+            return
+        spoken = sanitize_for_speech(text)
+        if not spoken:
+            return
+        self._speak_text(f"Answer in {session.title}: {spoken[:1200]}")
+        self._heard_replies[session.id] = message.id or text_key
+        self._save_heard_replies()
+        self._status(f"Reading latest answer in {session.title}…")
 
     def _speak_text(self, text: str) -> None:
         if not text or self.voice is None or self.muted:
@@ -3186,20 +3268,16 @@ class MainWindow(QMainWindow):
             if self.voice is not None:
                 self.voice.hush()
         self._sync_session_selection(self.compact_combo)
-        if notice:
-            if notice.get("kind") == "answer":
-                self._status(f"Answer in {session.title}")
-                if self.voice is not None and self.voice.running and not self.muted:
-                    answer = " ".join(str(notice.get("text") or "").split())
-                    if answer:
-                        self._speak_text(f"Answer in {session.title}: {answer[:600]}")
-            else:
-                self._status(f"Question in {session.title}")
+        if notice and notice.get("kind") == "question":
+            self._status(f"Question in {session.title}")
         self._update_notice_ui()
         suffix = ""
         if notice:
             suffix = " · answer" if notice.get("kind") == "answer" else " · question"
         self._status(f"Active session: {session.title}{suffix}")
+        if previous_id is not None and not (
+                notice and notice.get("kind") == "question"):
+            self._speak_latest_unheard(session)
 
     def _update_header(self, session: Session) -> None:
         status = "working" if session.busy else "idle"
@@ -4620,6 +4698,10 @@ class MainWindow(QMainWindow):
                 self._append_voice("assistant", text)
                 if event.get("voice") in (None, self.voice_name):
                     self._speak_text(text)
+                    if self.voice is not None and self.voice.running and not self.muted:
+                        session_id = str(event.get("session") or self.active_id or "")
+                        self._remember_heard_text(session_id, text)
+                        self._mark_latest_assistant_heard(session_id)
                 self._set_voice_status("Listening" if self.voice else "Voice idle")
             elif kind == "local_error":
                 if event.get("session", self.active_id) != self.active_id:
