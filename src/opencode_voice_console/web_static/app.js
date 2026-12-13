@@ -1,6 +1,18 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const browser = sessionStorage.lokiBrowser || (sessionStorage.lokiBrowser = crypto.randomUUID());
+const client = sessionStorage.lokiClient || (sessionStorage.lokiClient = crypto.randomUUID());
+function tellBackend(capturing) {
+  fetch('/api/client/heartbeat', {method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({id:client, capturing:!!capturing})}).catch(()=>{});
+}
+function leaveBackend() {
+  fetch('/api/client/leave', {method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({id:client}), keepalive:true}).catch(()=>{});
+}
+tellBackend(false);
+setInterval(()=>tellBackend(!!stream), 4000);
+window.addEventListener('pagehide', leaveBackend);
 let selected = '', generation = '', refreshEpoch = 0, pending = [], sending = false;
 async function api(path, body) {
   const r = await fetch(path, body ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : {});
@@ -225,7 +237,7 @@ async function finishUtterance(force=false) {
     }
   }
 }
-function endVoice(){stopAudio();if(processor)processor.disconnect();if(source)source.disconnect();if(stream)stream.getTracks().forEach(t=>t.stop());if(audioContext)audioContext.close();stream=null;frames=[];samples=0;inputBinding=null;$('mute').disabled=true;$('unload').disabled=true;$('connect').disabled=false;$('audio').textContent='Voice ended. Microphone released; accepted work continues.';}
+function endVoice(){stopAudio();if(processor)processor.disconnect();if(source)source.disconnect();if(stream)stream.getTracks().forEach(t=>t.stop());if(audioContext)audioContext.close();stream=null;tellBackend(false);frames=[];samples=0;inputBinding=null;$('mute').disabled=true;$('unload').disabled=true;$('connect').disabled=false;$('audio').textContent='Voice ended. Microphone released; accepted work continues.';}
 let readyTimer, startingAt=Date.now();
 async function checkReadiness(){
   clearTimeout(readyTimer);
@@ -250,6 +262,7 @@ $('connect').onclick=async()=>{
     await checkHex();
     if(hexBusy) throw new Error('Hex has the microphone or its status is unavailable. Try when Hex is idle.');
     stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,channelCount:1}});
+    tellBackend(true);
     audioContext=new AudioContext({sampleRate:16000});source=audioContext.createMediaStreamSource(stream);
     await audioContext.audioWorklet.addModule('/capture.js');
     processor=new AudioWorkletNode(audioContext,'loki-capture');

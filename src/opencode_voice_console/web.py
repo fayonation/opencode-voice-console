@@ -5,6 +5,7 @@ import argparse
 import base64
 import json
 import os
+import secrets
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,6 +18,145 @@ from .voices import ACK_TEXT
 from .web_backend import WebBackend
 
 STATIC = Path(__file__).with_name('web_static')
+
+# Idle proof for controlled memory relief (engine-switcher loki_relief.py).
+# Browser capture is client-side, so presence and capture state arrive as
+# same-origin heartbeats; audio work is counted while it runs. `/api/idle/claim`
+# takes the same lock as job entry, so a relief stop cannot race new work.
+IDLE_API_VERSION = 1
+IDLE_SETTLE_S = 60.0
+CLIENT_TTL_S = 12.0
+CLAIM_TTL_S = 120.0
+PENDING_STATES = ('submitting', 'accepted', 'queued', 'running', 'awaiting_user',
+                  'uncertain', 'generating', 'conversing', 'answered')
+
+
+class VoiceActivity:
+    def __init__(self, backend, audio, mic, clock=time.monotonic):
+        self.backend = backend
+        self.audio = audio
+        self.mic = mic
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.clients = {}
+        self.in_flight = 0
+        self.rendering = 0
+        self.last_activity = clock()
+        self.claim = None
+
+    def touch(self):
+        with self.lock:
+            self.last_activity = self.clock()
+
+    def heartbeat(self, client_id, capturing):
+        with self.lock:
+            # Presence is itself a reason to refuse relief; it is not work.
+            self.clients[client_id] = {'seen': self.clock(),
+                                       'capturing': bool(capturing)}
+
+    def leave(self, client_id):
+        with self.lock:
+            self.clients.pop(client_id, None)
+
+    def enter(self, rendering=False):
+        with self.lock:
+            if self.claim is not None:
+                return False
+            self.in_flight += 1
+            if rendering:
+                self.rendering += 1
+            self.last_activity = self.clock()
+            return True
+
+    def exit(self, rendering=False):
+        with self.lock:
+            self.in_flight = max(0, self.in_flight - 1)
+            if rendering:
+                self.rendering = max(0, self.rendering - 1)
+            self.last_activity = self.clock()
+
+    def _expire(self, now):
+        for client_id, row in list(self.clients.items()):
+            if now - row['seen'] > CLIENT_TTL_S:
+                del self.clients[client_id]
+        if self.claim is not None and now - self.claim['since'] > CLAIM_TTL_S:
+            self.claim = None
+
+    def _pending(self):
+        try:
+            with self.backend.lock:
+                placeholders = ','.join('?' * len(PENDING_STATES))
+                row = self.backend.db.execute(
+                    f'SELECT COUNT(*) FROM turns WHERE state IN ({placeholders})',
+                    PENDING_STATES).fetchone()
+            return int(row[0]) if row is not None else None
+        except Exception:
+            return None
+
+    def _mic_busy(self):
+        try:
+            return bool(self.mic.state[0])
+        except Exception:
+            return True  # unreadable microphone state must refuse relief
+
+    def snapshot(self):
+        now = self.clock()
+        with self.lock:
+            self._expire(now)
+            clients = len(self.clients)
+            capturing = any(row['capturing'] for row in self.clients.values())
+            in_flight = self.in_flight
+            rendering = self.rendering > 0
+            frozen = self.claim is not None
+            frozen_s = round(now - self.claim['since'], 1) if frozen else None
+            idle_s = max(0.0, now - self.last_activity)
+        payload = {'version': IDLE_API_VERSION,
+                   'audio': self.audio is not None,
+                   'clients': clients, 'capturing': capturing,
+                   'in_flight': in_flight, 'pending_turns': self._pending(),
+                   'rendering': rendering, 'mic_held': self._mic_busy(),
+                   'frozen': frozen, 'idle_seconds': round(idle_s, 1)}
+        if frozen_s is not None:
+            payload['frozen_s'] = frozen_s
+        return payload
+
+    def claim_now(self):
+        """Atomically prove idle and freeze audio work; (claim, reason)."""
+        now = self.clock()
+        with self.lock:
+            self._expire(now)
+            if self.claim is not None:
+                return None, 'voice backend is already held for a pause'
+            if self.audio is None:
+                return None, 'CPU audio backend is not loaded'
+            if self.in_flight or self.rendering:
+                return None, 'audio work is in flight'
+            active = [row for row in self.clients.values()
+                      if now - row['seen'] <= CLIENT_TTL_S]
+            if active:
+                return None, 'a browser client is open'
+            if any(row['capturing'] for row in active):
+                return None, 'voice capture is active'
+            if now - self.last_activity < IDLE_SETTLE_S:
+                return None, 'voice backend activity is too recent'
+            pending = self._pending()
+            if pending is None:
+                return None, 'pending turn state is unreadable'
+            if pending:
+                return None, f'{pending} pending turn(s)'
+            if self._mic_busy():
+                return None, 'the microphone is held by another voice client'
+            self.claim = {'id': secrets.token_hex(8), 'since': now}
+            self.last_activity = now
+            return dict(self.claim), ''
+
+    def release(self, claim_id):
+        with self.lock:
+            if self.claim is None or self.claim['id'] != claim_id:
+                return False
+            self.claim = None
+            self.last_activity = self.clock()
+            return True
 
 
 _ACKS: dict = {}
@@ -74,6 +214,7 @@ def make_handler(backend, audio=None):
     mic = MicrophoneWatcher(None, threading.Event())
     if audio is not None:
         mic.start()
+    activity = VoiceActivity(backend, audio, mic)
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass  # No utterances, session IDs or credentials in access logs.
@@ -100,6 +241,10 @@ def make_handler(backend, audio=None):
                 return self.send({'error': 'Invalid host'}, 403)
             url = urlparse(self.path)
             try:
+                if url.path == '/api/idle':
+                    return self.send(activity.snapshot())
+                if url.path != '/api/health':
+                    activity.touch()
                 if url.path == '/api/voices':
                     return self.send({'voices': audio.voices() if audio else []})
                 if url.path == '/api/hex':
@@ -173,12 +318,44 @@ def make_handler(backend, audio=None):
             expected = f'http://{self.headers.get("Host")}'
             if not self.safe_host() or origin != expected or self.headers.get('Content-Type') != 'application/json':
                 return self.send({'error': 'Same-origin JSON required'}, 403)
+            lease = None
             try:
                 size = int(self.headers.get('Content-Length', '0'))
                 maximum = 6_000_000 if self.path == '/api/transcribe' else 65536
                 if not 0 < size <= maximum:
                     raise ValueError('Invalid request size')
                 data = json.loads(self.rfile.read(size))
+                if self.path == '/api/client/heartbeat':
+                    client_id = data.get('id')
+                    if not isinstance(client_id, str) or not 0 < len(client_id) <= 80:
+                        raise ValueError('Invalid client id')
+                    activity.heartbeat(client_id, data.get('capturing') is True)
+                    return self.send({'ok': True})
+                if self.path == '/api/client/leave':
+                    client_id = data.get('id')
+                    if not isinstance(client_id, str) or not 0 < len(client_id) <= 80:
+                        raise ValueError('Invalid client id')
+                    activity.leave(client_id)
+                    return self.send({'ok': True})
+                if self.path == '/api/idle/claim':
+                    claim, reason = activity.claim_now()
+                    if claim is None:
+                        return self.send({'ok': False, 'reason': reason}, 409)
+                    return self.send({'ok': True, 'claim': claim['id'],
+                                      'since': claim['since'],
+                                      'expires_s': CLAIM_TTL_S})
+                if self.path == '/api/idle/release':
+                    claim_id = data.get('claim')
+                    if not isinstance(claim_id, str) or not claim_id:
+                        raise ValueError('Invalid claim id')
+                    if not activity.release(claim_id):
+                        return self.send({'ok': False,
+                                          'reason': 'claim is not held'}, 409)
+                    return self.send({'ok': True})
+                lease = self.path in {'/api/speech', '/api/ack'}
+                if not activity.enter(lease):
+                    lease = None
+                    return self.send({'error': 'Voice backend is pausing.'}, 409)
                 if self.path == '/api/audio/cancel':
                     if audio is not None:
                         audio.cancel()
@@ -234,6 +411,9 @@ def make_handler(backend, audio=None):
                 self.send({'error': 'Unknown endpoint'}, 404)
             except Exception as exc:
                 self.send({'error': str(exc)}, 409)
+            finally:
+                if lease is not None:
+                    activity.exit(lease)
     return Handler
 
 
