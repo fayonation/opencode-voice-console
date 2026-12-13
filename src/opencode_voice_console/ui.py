@@ -17,7 +17,9 @@ from typing import Any
 from urllib.parse import urlparse
 
 from PySide6.QtCore import QEvent, QRectF, QSettings, QSize, Qt, QTimer
-from PySide6.QtGui import QActionGroup, QColor, QFont, QGuiApplication, QPainter
+from PySide6.QtGui import (
+    QActionGroup, QColor, QFont, QGuiApplication, QKeySequence, QPainter, QShortcut,
+)
 from PySide6.QtWidgets import (
     QSizePolicy,
     QApplication,
@@ -48,6 +50,8 @@ from .local_voice import LocalVoice
 from .config import Config
 from .mic_handoff import MicrophoneWatcher
 from .opencode import Message, OpenCodeClient, OpenCodeError, Session
+from .pending_prompts import choices_for, is_voice_answerable
+from . import session_notices
 from .prompts import (
     HARU_SEED,
     HARU_VOICES,
@@ -321,6 +325,10 @@ class MainWindow(QMainWindow):
         self._list_signature: tuple[Any, ...] = ()
         self._session_poll_active = False
         self._session_poll_generation = 0
+        self._session_notices: dict[str, dict[str, Any]] = {}
+        self._session_updated: dict[str, int] = {}
+        self._session_busy: dict[str, bool] = {}
+        self._noticed_keys: set[tuple[str, str]] = set()
         self._pending_poll_active = False
         self._compact_combo_signature: tuple[Any, ...] = ()
         self._session_signature: tuple[Any, ...] | None = None
@@ -500,7 +508,16 @@ class MainWindow(QMainWindow):
 
         refresh = QPushButton("Refresh")
         refresh.clicked.connect(self.refresh_sessions)
-        left_layout.addWidget(refresh)
+        self.next_answer = QPushButton("Next answer")
+        self.next_answer.setToolTip(
+            "Jump to the next session that has an answer or needs your answer "
+            "(Ctrl+Shift+U)")
+        self.next_answer.clicked.connect(self._next_notice)
+        self.next_answer.setEnabled(False)
+        actions = QHBoxLayout()
+        actions.addWidget(refresh)
+        actions.addWidget(self.next_answer)
+        left_layout.addLayout(actions)
 
         right = QWidget()
         right.setMinimumWidth(420)
@@ -555,10 +572,16 @@ class MainWindow(QMainWindow):
         self.pending_answer.setPlaceholderText("Answer this exact request…")
         self.pending_send = QPushButton("Answer this request")
         self.pending_send.clicked.connect(self._answer_pending)
+        self.pending_choices_box = QWidget()
+        self.pending_choices = QHBoxLayout(self.pending_choices_box)
+        self.pending_choices.setContentsMargins(0, 0, 0, 0)
+        self.pending_choices.setSpacing(6)
+        self.pending_choices_box.hide()
         pending_row = QHBoxLayout()
         pending_row.addWidget(self.pending_answer, 1)
         pending_row.addWidget(self.pending_send)
         pending_layout.addWidget(self.pending_label)
+        pending_layout.addWidget(self.pending_choices_box)
         pending_layout.addLayout(pending_row)
         self.pending_box.hide()
         voice_layout.addWidget(self.pending_box)
@@ -799,19 +822,48 @@ class MainWindow(QMainWindow):
             self.session_view.setHtml("".join(
                 f"<p><b>{html.escape(str(m.get('role')))}</b><br>{html.escape(str(m.get('text'))[:1200])}</p>"
                 for m in messages) or "<p>No recent session messages.</p>")
-        if len(pending) != 1:
+        if not pending:
             self._pending_prompt = None
             self._pending_prompt_id = None
             self.pending_box.hide()
+            self._clear_pending_choices()
+            self._update_notice_ui()
+            return
+        if len(pending) != 1:
+            self._pending_prompt = None
+            self._pending_prompt_id = None
+            self.pending_label.setText(
+                f"{len(pending)} requests are waiting in this session. "
+                "Answer them in OpenCode on screen.")
+            self.pending_choices_box.hide()
+            self.pending_answer.setEnabled(False)
+            self.pending_send.setEnabled(False)
+            self.pending_box.show()
+            self._update_notice_ui()
             return
         prompt = pending[0]
-        self._pending_prompt = {"id": prompt["id"], "fingerprint": prompt["fingerprint"]}
+        self._pending_prompt = {
+            "id": prompt["id"], "fingerprint": prompt["fingerprint"]}
         identity = (prompt["id"], prompt["fingerprint"])
         if getattr(self, "_pending_prompt_id", None) != identity:
             self._pending_prompt_id = identity
+            spoken = prompt.get("spoken") or "A request is waiting."
             self.pending_answer.clear()
-            self.pending_label.setText(prompt.get("spoken") or "A request is waiting.")
+            self.pending_label.setText(spoken)
+            answerable = is_voice_answerable(prompt)
+            self.pending_answer.setEnabled(answerable)
+            self.pending_send.setEnabled(answerable)
+            if not answerable:
+                self.pending_answer.setPlaceholderText(
+                    "This form has several fields; answer it in OpenCode.")
+            else:
+                self.pending_answer.setPlaceholderText(
+                    "Answer this exact request…")
+            self._render_pending_choices(prompt)
             self.pending_box.show()
+            if self.voice is not None and self.voice.running and not self.muted:
+                self._speak_text(spoken)
+        self._update_notice_ui()
 
     def _render_local_history(self, rows) -> None:
         signature = (self.dark, json.dumps(
@@ -1155,6 +1207,32 @@ class MainWindow(QMainWindow):
 
         threading.Thread(target=watch, daemon=True).start()
 
+    def _clear_pending_choices(self) -> None:
+        if not hasattr(self, "pending_choices"):
+            return
+        while self.pending_choices.count():
+            item = self.pending_choices.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+    def _render_pending_choices(self, prompt: dict[str, Any]) -> None:
+        self._clear_pending_choices()
+        rows = choices_for(prompt)
+        for label, value in rows:
+            button = QPushButton(label)
+            button.setToolTip(value)
+            button.clicked.connect(
+                lambda _checked=False, chosen=value: self._answer_choice(chosen))
+            self.pending_choices.addWidget(button)
+        if rows:
+            self.pending_choices.addStretch(1)
+        self.pending_choices_box.setVisible(bool(rows))
+
+    def _answer_choice(self, value: str) -> None:
+        self.pending_answer.setText(value)
+        self._answer_pending()
+
     def _answer_pending(self) -> None:
         if not self._local_ready():
             return
@@ -1178,7 +1256,9 @@ class MainWindow(QMainWindow):
             return
         self.pending_answer.clear()
         self.pending_box.hide()
+        self._clear_pending_choices()
         self._pending_prompt = None
+        self._update_notice_ui()
 
     def _build_haru_bar(self) -> QWidget:
         self.voice_combo.hide()
@@ -1394,6 +1474,15 @@ class MainWindow(QMainWindow):
         self.compact_combo.activated.connect(
             lambda index: self._activate_session_item(self.compact_combo, index))
 
+        self.compact_notice = QPushButton(card)
+        self.compact_notice.setObjectName("compactNotice")
+        self.compact_notice.setAccessibleName("Pending answer or question")
+        self.compact_notice.setGeometry(30, 372, 192, 30)
+        self.compact_notice.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.compact_notice.setToolTip("Open the next session with an answer or question")
+        self.compact_notice.clicked.connect(self._open_next_notice)
+        self.compact_notice.hide()
+
         self.compact_mic = QPushButton(card)
         self.compact_mic.setObjectName("compactMic")
         self.compact_mic.setAccessibleName("Wake, mute, or unmute voice")
@@ -1439,6 +1528,7 @@ class MainWindow(QMainWindow):
             self.compact_title,
             self.compact_status,
             self.compact_combo,
+            self.compact_notice,
             *self.compact_mode.values(),
             self.compact_mic,
             self.compact_expand,
@@ -1496,6 +1586,9 @@ class MainWindow(QMainWindow):
         self.housekeep_timer.setInterval(24 * 60 * 60 * 1000)
         self.housekeep_timer.timeout.connect(self._clean_debug_data)
         self.housekeep_timer.start()
+
+        self.next_answer_shortcut = QShortcut(QKeySequence("Ctrl+Shift+U"), self)
+        self.next_answer_shortcut.activated.connect(self._next_notice)
 
         if self.config.voice_talker == "local":
             self.pending_timer = QTimer(self)
@@ -2111,7 +2204,8 @@ class MainWindow(QMainWindow):
         signature = (
             self._ink,
             tuple(
-                (session.id, session.title, session.viewed)
+                (session.id, session.title, session.viewed,
+                 self._session_notices.get(session.id, {}).get("fingerprint"))
                 for session in self.sessions
             ),
         )
@@ -2123,15 +2217,19 @@ class MainWindow(QMainWindow):
         combo.clear()
         combo.addItem("New session")
         for session in self.sessions:
+            notice = self._session_notices.get(session.id)
+            mark = session_notices.marker(notice)
             combo.addItem(
                 icon("layers", self._ink, 16),
-                session.title,
+                f"{mark} {session.title}".strip(),
                 session.id,
             )
             index = combo.count() - 1
+            detail = ("needs your answer" if notice and notice.get("kind") == "question"
+                      else "has an answer" if notice else "")
             combo.setItemData(
                 index,
-                f"{session.title}\n{self._last_opened_label(session.viewed)}",
+                f"{session.title}\n{detail}\n{self._last_opened_label(session.viewed)}".strip(),
                 Qt.ItemDataRole.ToolTipRole,
             )
         combo.setCurrentIndex(combo.findData(self.active_id) if self.active_id else -1)
@@ -2560,23 +2658,81 @@ class MainWindow(QMainWindow):
         self._session_poll_active = True
         generation = self._session_poll_generation
 
+        previous_updated = dict(self._session_updated)
+        previous_busy = dict(self._session_busy)
+        active = self.active_id
+        first = not previous_updated
+
         def fetch() -> None:
             # The interactive client owns its HTTP session on the GUI thread.
             client = OpenCodeClient(self.config.opencode_url, self.config.opencode_password)
             event = {"type": "session_snapshot", "generation": generation}
+            notices: list[dict[str, Any]] = []
             try:
-                event["sessions"] = client.list_sessions(limit=100)
+                sessions = client.list_sessions(limit=100)
+                event["sessions"] = sessions
+                if not first:
+                    candidates = [
+                        s for s in sessions
+                        if s.id != active and (
+                            s.busy
+                            or s.updated != previous_updated.get(s.id)
+                            or s.busy != previous_busy.get(s.id))
+                    ]
+                    candidates.sort(key=lambda s: s.updated, reverse=True)
+                    for session in candidates[:6]:
+                        try:
+                            pending = client.pending_prompts(session.id)
+                        except Exception:
+                            pending = []
+                        last = None
+                        if not pending:
+                            try:
+                                rows = client.messages(
+                                    session.id, limit=5, message_type="assistant")
+                                last = next(
+                                    (m for m in reversed(rows) if m.completed), None)
+                            except Exception:
+                                last = None
+                        notice = session_notices.detect(
+                            session, previous_updated=previous_updated,
+                            previous_busy=previous_busy, pending=pending,
+                            last_message=last, active_id=active, first=False)
+                        if notice is not None:
+                            notices.append(notice)
             except Exception as exc:
                 event["error"] = str(exc)
+                print(f"[poll] {exc}", file=sys.stderr, flush=True)
             finally:
                 client.close()
+            if notices:
+                event["notices"] = notices
             self.ui_events.put(event)
 
         threading.Thread(target=fetch, name="loki-session-poll", daemon=True).start()
 
-    def _apply_sessions(self, sessions: list[Session], *, select: Session | None = None) -> None:
+    def _apply_sessions(self, sessions: list[Session], *, select: Session | None = None,
+                        notices: list[dict[str, Any]] | None = None) -> None:
         self.sessions = sessions
-        signature = tuple((s.id, s.title, s.busy, s.updated) for s in sessions)
+        self._session_updated = {s.id: s.updated for s in sessions}
+        self._session_busy = {s.id: s.busy for s in sessions}
+        current = {s.id for s in sessions}
+        self._session_notices = {
+            key: value for key, value in self._session_notices.items()
+            if key in current
+        }
+        if notices:
+            self._merge_notices(notices)
+        # A question answered elsewhere is no longer a pending notice.
+        for session in sessions:
+            notice = self._session_notices.get(session.id)
+            if notice and notice.get("kind") == "question" and not session.busy:
+                self._session_notices.pop(session.id, None)
+        signature = tuple(
+            (s.id, s.title, s.busy, s.updated,
+             self._session_notices.get(s.id, {}).get("fingerprint"))
+            for s in sessions
+        )
         if signature != self._list_signature:
             self._list_signature = signature
             self._rebuild_list()
@@ -2592,7 +2748,107 @@ class MainWindow(QMainWindow):
             self._update_header(active)
 
         self._rebuild_compact_sessions()
+        self._update_notice_ui()
         self._status(f"OpenCode connected · {len(sessions)} sessions")
+
+    def _merge_notices(self, notices: list[dict[str, Any]]) -> None:
+        fresh: list[dict[str, Any]] = []
+        for notice in notices:
+            session_id = str(notice.get("session_id") or "")
+            key = (session_id, str(notice.get("fingerprint") or ""))
+            if not session_id or key in self._noticed_keys:
+                continue
+            self._noticed_keys.add(key)
+            self._session_notices[session_id] = dict(notice)
+            fresh.append(notice)
+        if len(self._noticed_keys) > 200:
+            self._noticed_keys = set(list(self._noticed_keys)[-100:])
+        if fresh:
+            self._announce_notices(fresh)
+        self._update_notice_ui()
+
+    def _announce_notices(self, notices: list[dict[str, Any]]) -> None:
+        spoken: list[str] = []
+        for notice in notices:
+            if str(notice.get("session_id") or "") == self.active_id:
+                continue
+            text = str(notice.get("spoken") or "").strip()
+            if not text:
+                continue
+            self._append_voice(
+                "system", text, str(notice.get("session_id") or ""))
+            self._status(text)
+            spoken.append(text)
+        if not spoken:
+            return
+        # One announcement even when several sessions finish together; two
+        # concurrent _say calls would talk over each other.
+        if self.voice is not None and self.voice.running and not self.muted:
+            self._speak_text(" ".join(spoken[:3]))
+        self._desktop_notify(spoken)
+        QApplication.alert(self, 0)
+
+    def _desktop_notify(self, spoken: list[str]) -> None:
+        if not spoken or shutil.which("notify-send") is None:
+            return
+        title = ("Loki — session needs you" if len(spoken) == 1
+                 else f"Loki — {len(spoken)} sessions need you")
+        try:
+            subprocess.Popen(
+                ["notify-send", "--app-name=Loki", "--urgency=normal",
+                 "--expire-time=8000", title, "\n".join(spoken[:3])[:600]],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+
+    def _update_notice_ui(self) -> None:
+        count = len(self._session_notices)
+        if hasattr(self, "next_answer"):
+            self.next_answer.setEnabled(count > 0)
+            self.next_answer.setText(
+                f"Next answer ({count})" if count else "Next answer")
+        if not hasattr(self, "compact_notice"):
+            return
+        if getattr(self, "_pending_prompt", None) is not None:
+            self.compact_notice.setText("? Answer needed")
+            self.compact_notice.show()
+            return
+        next_id = session_notices.next_session_id(
+            self.sessions, self._session_notices, self.active_id or "")
+        if next_id:
+            notice = self._session_notices[next_id]
+            mark = session_notices.marker(notice)
+            title = str(notice.get("title") or "session")
+            self.compact_notice.setText(f"{mark} {title[:18]}")
+            self.compact_notice.show()
+        else:
+            self.compact_notice.hide()
+
+    def _next_notice(self) -> None:
+        if getattr(self, "_pending_prompt", None) is not None:
+            # The active session is waiting on this prompt; bring its choices
+            # into view instead of claiming nothing is waiting.
+            if self._compact:
+                self.set_compact(False)
+            self.pending_box.show()
+            if self.pending_answer.isEnabled():
+                self.pending_answer.setFocus()
+            return
+        session_id = session_notices.next_session_id(
+            self.sessions, self._session_notices, self.active_id or "")
+        if not session_id:
+            self._status("No answers or questions waiting.")
+            return
+        session = self._find_session(session_id)
+        if session is None:
+            self._status("That session is no longer listed.")
+            return
+        self.select_session(session)
+        if self._compact:
+            self.set_compact(False)
+
+    def _open_next_notice(self) -> None:
+        self._next_notice()
 
     def _create_new_session(self) -> None:
         try:
@@ -2625,24 +2881,32 @@ class MainWindow(QMainWindow):
             if query and query not in haystack:
                 continue
             dot = "●" if session.busy else "○"
+            notice = self._session_notices.get(session.id)
+            mark = session_notices.marker(notice)
             model = session.model_label.split("/")[-1]
             if len(model) > 20:
                 model = model[:19] + "…"
             title = session.title.replace("\n", " ").strip()
             if len(title) > 34:
                 title = title[:33] + "…"
-            text = f"{dot} {title}   ·   {session.project_name}   ·   {model}"
+            prefix = f"{dot} {mark} " if mark else f"{dot} "
+            text = f"{prefix}{title}   ·   {session.project_name}   ·   {model}"
             item = QListWidgetItem(text)
             item.setData(Qt.ItemDataRole.UserRole, session.id)
             item.setForeground(QColor("#9ca3af" if self.dark else "#6b7280"))
+            if notice and session.id != self.active_id:
+                item.setForeground(QColor(
+                    "#f59e0b" if notice.get("kind") == "question" else "#22c55e"))
             if session.id == self.active_id:
                 item.setForeground(QColor("#111111" if self.dark else "#ffffff"))
                 font = item.font()
                 font.setBold(True)
                 item.setFont(font)
+            state_line = "needs your answer" if notice and notice.get("kind") == "question" else (
+                "has an answer" if notice else ("working" if session.busy else "idle"))
             item.setToolTip(
                 f"{session.title}\n{session.directory}\n{session.model_label}\n"
-                f"{'working' if session.busy else 'idle'}\n"
+                f"{state_line}\n"
                 f"{self._last_opened_label(session.viewed)}"
             )
             self.list.addItem(item)
@@ -2661,7 +2925,8 @@ class MainWindow(QMainWindow):
         combo.clear()
         combo.addItem("New session")
         for session in self.sessions:
-            combo.addItem(session.title, session.id)
+            mark = session_notices.marker(self._session_notices.get(session.id))
+            combo.addItem(f"{mark} {session.title}".strip(), session.id)
         self._sync_session_selection(combo)
         combo.blockSignals(False)
 
@@ -2806,6 +3071,7 @@ class MainWindow(QMainWindow):
         # in-progress voice turn, then switch session and conversation.
         self._selection_generation += 1
         previous_id = self.active_id
+        notice = self._session_notices.pop(session.id, None)
         self._persist_history()
         self.active_id = session.id
         self.state.set(session)
@@ -2863,7 +3129,20 @@ class MainWindow(QMainWindow):
             if self.voice is not None:
                 self.voice.hush()
         self._sync_session_selection(self.compact_combo)
-        self._status(f"Active session: {session.title}")
+        if notice:
+            if notice.get("kind") == "answer":
+                self._status(f"Answer in {session.title}")
+                if self.voice is not None and self.voice.running and not self.muted:
+                    answer = " ".join(str(notice.get("text") or "").split())
+                    if answer:
+                        self._speak_text(f"Answer in {session.title}: {answer[:600]}")
+            else:
+                self._status(f"Question in {session.title}")
+        self._update_notice_ui()
+        suffix = ""
+        if notice:
+            suffix = " · answer" if notice.get("kind") == "answer" else " · question"
+        self._status(f"Active session: {session.title}{suffix}")
 
     def _update_header(self, session: Session) -> None:
         status = "working" if session.busy else "idle"
@@ -4201,7 +4480,8 @@ class MainWindow(QMainWindow):
                     if "error" in event:
                         self._status(f"OpenCode: {event['error']}", error=True)
                     else:
-                        self._apply_sessions(event["sessions"])
+                        self._apply_sessions(
+                            event["sessions"], notices=event.get("notices"))
             elif kind == "pending_snapshot":
                 self._pending_poll_active = False
                 if event["generation"] == self._selection_generation and event["data"] is not None:

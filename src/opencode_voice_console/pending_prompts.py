@@ -74,6 +74,32 @@ def spoken_prompt(prompt: dict[str, Any]) -> str:
     return question
 
 
+def choices_for(prompt: dict[str, Any]) -> list[tuple[str, str]]:
+    """Clickable answers for one prompt, as (label, value) pairs.
+
+    Permission prompts get allow/deny. A one-field form gets its option
+    labels; boolean fields get yes/no. Multi-field forms return nothing and
+    stay on screen.
+    """
+    if prompt.get("_kind") == "permission":
+        return [("Allow once", "allow once"), ("Deny", "deny")]
+    fields = _visible_fields(prompt)
+    if len(fields) != 1:
+        return []
+    field = fields[0]
+    if field.get("type") == "boolean":
+        return [("Yes", "yes"), ("No", "no")]
+    rows: list[tuple[str, str]] = []
+    for option in field.get("options") or []:
+        if not isinstance(option, dict):
+            continue
+        label = str(option.get("label") or option.get("value") or "").strip()
+        value = str(option.get("value") or label).strip()
+        if label and value:
+            rows.append((label, value))
+    return rows[:6]
+
+
 def _pick_options(field: dict[str, Any], said: str) -> list[str]:
     options = [o for o in field.get("options") or [] if isinstance(o, dict)]
 

@@ -1,0 +1,202 @@
+"""Unread answers and pending questions across sessions, offscreen."""
+from __future__ import annotations
+
+import os
+import tempfile
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest
+from PySide6.QtCore import QSettings
+from PySide6.QtWidgets import QApplication
+
+from opencode_voice_console import session_notices
+from opencode_voice_console.config import load_config
+from opencode_voice_console.opencode import Message, Session
+from opencode_voice_console.ui import MainWindow
+
+FORM = {
+    "_kind": "form",
+    "id": "frm_1",
+    "sessionID": "ses_a",
+    "title": "Questions",
+    "fields": [
+        {
+            "key": "q0",
+            "title": "File Content Type",
+            "description": "What should the second file contain?",
+            "type": "string",
+            "options": [
+                {"value": "Another Game", "label": "Another Game"},
+                {"value": "Static Page", "label": "Static Page"},
+                {"value": "Config/Script", "label": "Config/Script"},
+                {"value": "Other", "label": "Other"},
+            ],
+            "custom": True,
+        }
+    ],
+}
+
+
+def make_session(session_id: str, title: str, *, busy: bool = False, updated: int = 1000) -> Session:
+    return Session(
+        id=session_id,
+        title=title,
+        directory="/tmp",
+        model="local/model",
+        provider="local-llama",
+        busy=busy,
+        updated=updated,
+        raw={},
+    )
+
+
+@pytest.fixture(autouse=True)
+def _no_desktop_notifications():
+    with patch.object(MainWindow, "_desktop_notify"):
+        yield
+
+
+@pytest.fixture(scope="module")
+def ui():
+    app = QApplication.instance() or QApplication([])
+    with patch.object(MainWindow, "refresh_sessions"), patch.object(MainWindow, "_install_timers"):
+        window = MainWindow(load_config())
+    window.settings = QSettings(
+        os.path.join(tempfile.mkdtemp(prefix="loki-ui-settings-", dir="/tmp/opencode"),
+                     "voice.ini"),
+        QSettings.Format.IniFormat)
+    window.show()
+    app.processEvents()
+    yield app, window
+    window.close()
+
+
+def reset(window: MainWindow) -> None:
+    window.settings.clear()
+    window.sessions = []
+    window.active_id = None
+    window._session_notices.clear()
+    window._session_updated.clear()
+    window._session_busy.clear()
+    window._noticed_keys.clear()
+    window._pending_prompt = None
+    window._pending_prompt_id = None
+    window.pending_box.hide()
+    window.pending_choices_box.hide()
+    window._clear_pending_choices()
+    window.next_answer.setEnabled(False)
+    window.compact_notice.hide()
+    window.voice = None
+    window.muted = False
+
+
+def test_an_answer_in_another_session_is_badged_and_switchable(ui) -> None:
+    app, window = ui
+    reset(window)
+    first = make_session("ses_a", "Session A")
+    second = make_session("ses_b", "Session B")
+    window.sessions = [first, second]
+    window.active_id = second.id
+    message = Message(id="msg_1", role="assistant", text="The answer is ready.",
+                      created=1200, completed=True)
+    window._merge_notices([session_notices.answer_notice(first, message)])
+    app.processEvents()
+
+    assert window.next_answer.isEnabled()
+    assert "1" in window.next_answer.text()
+    assert not window.compact_notice.isHidden()
+    assert window.compact_notice.text().startswith("✉")
+    window._rebuild_list()
+    texts = [window.list.item(i).text() for i in range(window.list.count())]
+    assert any("✉" in text and "Session A" in text for text in texts)
+
+    window._next_notice()
+    app.processEvents()
+    assert window.active_id == "ses_a"
+    assert not window.next_answer.isEnabled()
+    assert window.compact_notice.isHidden()
+
+
+def test_a_question_is_badged_as_a_question(ui) -> None:
+    app, window = ui
+    reset(window)
+    first = make_session("ses_a", "Session A", busy=True)
+    window.sessions = [first]
+    window.active_id = "ses_b"
+    window._merge_notices([session_notices.question_notice(first, FORM)])
+    app.processEvents()
+    assert window.next_answer.isEnabled()
+    assert window.compact_notice.text().startswith("?")
+
+
+def test_a_pending_question_is_spoken_and_shows_choices(ui) -> None:
+    app, window = ui
+    reset(window)
+    window.active_id = "ses_a"
+    window.voice = SimpleNamespace(running=True)
+    spoken = Mock()
+    with patch.object(window, "_speak_text", spoken):
+        state = {
+            "history": [],
+            "messages": [],
+            "worker": {},
+            "pending": [dict(FORM, spoken="What should it contain? Another Game, or Other.",
+                             fingerprint="fp_1")],
+        }
+        window._apply_local_pending(state)
+        app.processEvents()
+        assert not window.pending_box.isHidden()
+        assert "Another Game" in window.pending_label.text()
+        assert window.pending_choices.count() == 5  # four choices plus the stretch
+        spoken.assert_called_once()
+        window._apply_local_pending(state)
+        spoken.assert_called_once()
+
+        with patch.object(window, "_answer_pending") as answered:
+            button = window.pending_choices.itemAt(0).widget()
+            button.click()
+            app.processEvents()
+            assert window.pending_answer.text() == "Another Game"
+            answered.assert_called_once()
+
+
+def test_a_permission_gets_allow_and_deny_buttons(ui) -> None:
+    app, window = ui
+    reset(window)
+    window.active_id = "ses_a"
+    prompt = {
+        "_kind": "permission",
+        "id": "per_1",
+        "sessionID": "ses_a",
+        "action": "edit",
+        "resources": ["/tmp/example.py"],
+        "spoken": "OpenCode wants to edit example.py. Allow it?",
+        "fingerprint": "fp_2",
+    }
+    window._apply_local_pending({"history": [], "messages": [], "worker": {},
+                                 "pending": [prompt]})
+    app.processEvents()
+    labels = [
+        window.pending_choices.itemAt(i).widget().text()
+        for i in range(window.pending_choices.count())
+        if window.pending_choices.itemAt(i).widget() is not None
+    ]
+    assert labels == ["Allow once", "Deny"]
+
+
+def test_next_answer_opens_the_active_pending_question(ui) -> None:
+    app, window = ui
+    reset(window)
+    window.active_id = "ses_a"
+    window._apply_local_pending({
+        "history": [], "messages": [], "worker": {},
+        "pending": [dict(FORM, spoken="Choose one.", fingerprint="fp_3")],
+    })
+    app.processEvents()
+    with patch.object(window, "_status") as status:
+        window._next_notice()
+        status.assert_not_called()
+    assert not window.pending_box.isHidden()
