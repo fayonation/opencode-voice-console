@@ -3,20 +3,33 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from PySide6.QtCore import QElapsedTimer, QRectF, Qt, QTimer, Slot
-from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QElapsedTimer, QRectF, Qt, QTimer, Slot, Signal
+from PySide6.QtGui import (
+    QColor,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPalette,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QComboBox,
     QPushButton,
     QSizePolicy,
     QStyle,
+    QStyle,
+    QStyledItemDelegate,
     QStyleOptionComboBox,
     QStylePainter,
     QWidget,
 )
 
 CARD_WIDTH = 300
-CARD_HEIGHT = 420
+CARD_HEIGHT_BASE = 420  # body height with no pinned sessions
+CARD_HEIGHT_EXT = 460   # body height while the pin row is shown
+PIN_ROW_HEIGHT = 36     # pin button height
+PIN_ROW_TOP = 376       # just below the mic / expand row
 _RING_POINTS = tuple(
     (phi, math.cos(phi), math.sin(phi))
     for phi in (math.tau * index / 72 for index in range(72))
@@ -313,16 +326,71 @@ class ParticleSphere(QWidget):
         painter.end()
 
 
+class PinDelegate(QStyledItemDelegate):
+    """Draws a pin toggle at the right of each session row.
+
+    QListView has no per-row widgets that stay laid out, so the toggle is
+    painted here; a click on it is reported to the combo, which owns the
+    pin state. Row 0 ("New session") gets no toggle.
+    """
+
+    WIDTH = 26
+
+    def __init__(self, combo: "SessionCombo") -> None:
+        super().__init__(combo)
+        self._combo = combo
+
+    @staticmethod
+    def icon_rect(rect) -> QRectF:
+        return QRectF(rect.right() - PinDelegate.WIDTH + 4, rect.top() + 4,
+                      PinDelegate.WIDTH - 10, rect.height() - 8)
+
+    def paint(self, painter, option, index):
+        super().paint(painter, option, index)
+        if index.row() == 0 or not index.isValid():
+            return
+        from .assets import icon
+        pinned = bool(index.data(Qt.ItemDataRole.UserRole + 1))
+        ink = option.palette.color(
+            QPalette.ColorRole.HighlightedText
+            if option.state & QStyle.StateFlag.State_Selected
+            else QPalette.ColorRole.Text)
+        icon(pinned and "star" or "pin", ink.name(), 14).paint(
+            painter, self.icon_rect(option.rect).toRect())
+
+
 class SessionCombo(QComboBox):
     """Compact combo: short closed label, full scrollable titles when open."""
+
+    pinRowToggled = Signal(int, bool)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setMaxVisibleItems(7)
+        self.setItemDelegate(PinDelegate(self))
         view = self.view()
         view.setMinimumWidth(280)
         view.setTextElideMode(Qt.TextElideMode.ElideRight)
         view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        # QListView does not hand mouse releases to the delegate, so the
+        # pin-toggle hit test lives here instead.
+        view.viewport().installEventFilter(self)
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        from PySide6.QtCore import QEvent
+        if (event.type() == QEvent.Type.MouseButtonRelease
+                and obj is self.view().viewport()):
+            view = self.view()
+            pos = event.position().toPoint()
+            index = view.indexAt(pos)
+            if (index.isValid() and index.row() > 0
+                    and PinDelegate.icon_rect(
+                        view.visualRect(index)).contains(pos)):
+                self.pinRowToggled.emit(
+                    index.row(),
+                    not bool(index.data(Qt.ItemDataRole.UserRole + 1)))
+                return True  # stay open; do not activate the row
+        return super().eventFilter(obj, event)
 
     def showPopup(self) -> None:  # noqa: N802
         super().showPopup()
@@ -336,8 +404,8 @@ class SessionCombo(QComboBox):
         width = 300
         frame = max(2, view.frameWidth() * 2)
         rows = view.model().rowCount() if view.model() is not None else 0
-        row = view.sizeHintForRow(0) if rows else 24
-        height = min(260, max(140, row * 7 + frame + 10))
+        row = 26
+        height = min(260, max(140, row * (rows + 1) + frame + 10))
         popup.setFixedSize(width, height)
         view.setFixedSize(width - frame, height - frame)
         view.scrollToTop()
@@ -409,13 +477,13 @@ class LokiCard(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("lokiCard")
-        self.setFixedSize(CARD_WIDTH, CARD_HEIGHT)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setAutoFillBackground(False)
         self.setStyleSheet("background: transparent;")
         self._dark = True
         self._art: QPixmap | None = None
+        self.pins: list = []
 
     def set_dark(self, dark: bool) -> None:
         if self._dark == bool(dark):
@@ -426,17 +494,27 @@ class LokiCard(QWidget):
 
     # -- painting --------------------------------------------------
 
+    def resizeEvent(self, event: Any) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._art = None
+
     def paintEvent(self, _event: Any) -> None:  # noqa: N802
         ratio = self.devicePixelRatioF()
-        if self._art is None or self._art.devicePixelRatio() != ratio:
-            art = QPixmap(math.ceil(CARD_WIDTH * ratio), math.ceil(CARD_HEIGHT * ratio))
+        height = max(1, self.height())
+        key = (ratio, height)
+        if self._art is None or getattr(self, "_art_key", None) != key:
+            art = QPixmap(math.ceil(CARD_WIDTH * ratio), math.ceil(height * ratio))
             art.setDevicePixelRatio(ratio)
             art.fill(Qt.GlobalColor.transparent)
             self._paint_art(art)
             self._art = art
+            self._art_key = key
         painter = QPainter(self)
         painter.drawPixmap(0, 0, self._art)
         painter.end()
+
+    def _surface_colour(self) -> QColor:
+        return QColor("#050505") if self._dark else QColor("#ffffff")
 
     def _paint_art(self, art: QPixmap) -> None:
         painter = QPainter(art)
@@ -444,20 +522,23 @@ class LokiCard(QWidget):
         ink = QColor("#f5f5f5") if self._dark else QColor("#111111")
         card = QColor("#050505") if self._dark else QColor("#ffffff")
 
+        height = max(1, art.height() / art.devicePixelRatio())
+        drop = height - CARD_HEIGHT_BASE  # extra room when pins are shown
+
         body = QPainterPath()
-        body.addRoundedRect(QRectF(0, 0, CARD_WIDTH, CARD_HEIGHT), 20, 20)
+        body.addRoundedRect(QRectF(0, 0, CARD_WIDTH, height), 20, 20)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(card)
         painter.drawPath(body)
 
-        self._draw_border(painter, ink)
+        self._draw_border(painter, ink, drop)
         self._draw_divider(painter, ink)
         self._draw_star(painter, 37, 63, 10, ink)
-        self._draw_star(painter, 272, 377, 6, ink)
+        self._draw_star(painter, 272, height - 43, 6, ink)
         self._draw_star(painter, 68, 232, 10, ink)
         self._draw_star(painter, 232, 232, 10, ink)
         self._draw_jester(painter, 8, 8, 38, 28, ink, rotate=False)
-        self._draw_jester(painter, 252, 385, 38, 28, ink, rotate=True)
+        self._draw_jester(painter, 252, height - 35, 38, 28, ink, rotate=True)
         painter.end()
 
     @staticmethod
@@ -490,7 +571,7 @@ class LokiCard(QWidget):
             int(round(end[1])),
         )
 
-    def _draw_border(self, painter: QPainter, ink: QColor) -> None:
+    def _draw_border(self, painter: QPainter, ink: QColor, drop: float = 0.0) -> None:
         # Top-right long bracket: horizontal, concave corner, vertical.
         self._fading_line(painter, (215, 11), (276, 11), ink, solid_at_start=False)
         path = QPainterPath()
@@ -505,18 +586,19 @@ class LokiCard(QWidget):
         self._fading_line(painter, (81, 11), (51, 11), ink, solid_at_start=True)
         self._fading_line(painter, (10, 60), (10, 120), ink, solid_at_start=True)
 
-        # Bottom-left long bracket.
-        self._fading_line(painter, (11, 395), (11, 305), ink, solid_at_start=True)
+        # Bottom-left long bracket, anchored to the body bottom.
+        b1 = 395 + drop
+        self._fading_line(painter, (11, b1), (11, 305), ink, solid_at_start=True)
         path = QPainterPath()
-        path.moveTo(11, 395)
-        path.quadTo(24, 395, 24, 409)
+        path.moveTo(11, b1)
+        path.quadTo(24, b1, 24, b1 + 14)
         painter.setPen(QPen(ink, 1.1))
         painter.drawPath(path)
-        self._fading_line(painter, (24, 409), (83, 409), ink, solid_at_start=True)
+        self._fading_line(painter, (24, b1 + 14), (83, b1 + 14), ink, solid_at_start=True)
 
         # Bottom-right short strokes, stopping before the jester hat.
         self._fading_line(painter, (289, 305), (289, 370), ink, solid_at_start=True)
-        self._fading_line(painter, (246, 409), (217, 409), ink, solid_at_start=True)
+        self._fading_line(painter, (246, b1 + 14), (217, b1 + 14), ink, solid_at_start=True)
 
     def _draw_divider(self, painter: QPainter, ink: QColor) -> None:
         self._fading_line(painter, (103, 266), (141, 266), ink, solid_at_start=False)

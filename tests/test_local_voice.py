@@ -77,9 +77,9 @@ def test_handoff_pauses_a_spoken_reply_at_the_next_block(monkeypatch):
 
         def write(self, block):
             blocks.append(block)
-            if len(blocks) == 1:
+            if block == b'a' * 960:
                 v.set_hex_busy(True)
-            elif len(blocks) == 2:
+            elif v._hex_busy:
                 v.set_hex_busy(False)
 
         def __exit__(self, *args):
@@ -87,11 +87,12 @@ def test_handoff_pauses_a_spoken_reply_at_the_next_block(monkeypatch):
 
     monkeypatch.setitem(sys.modules, 'sounddevice', SimpleNamespace(RawOutputStream=lambda **kw: Output()))
     chunks = queue.Queue()
-    chunks.put((b'a' * 960 + b'b' * 960,))
+    chunks.put((b'a' * 960,))
+    chunks.put((b'b' * 960,))
     chunks.put(None)
     v._play.put(('stream', chunks, v._epoch, None))
     v._play_loop()
-    assert blocks == [b'a' * 960, bytes(960), b'b' * 960]
+    assert blocks == [bytes(960)] * 12 + [b'a' * 960, bytes(960), b'b' * 960]
 
 
 def drain(events):

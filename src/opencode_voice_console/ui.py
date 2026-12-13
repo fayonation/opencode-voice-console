@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from PySide6.QtCore import QEvent, QRectF, QSettings, QSize, Qt, QTimer
+from PySide6.QtCore import (QEvent, QEasingCurve, QPoint, QPropertyAnimation,
+                           QRectF, QSettings, QSize, Qt, QTimer)
 from PySide6.QtGui import (
     QActionGroup, QColor, QFont, QGuiApplication, QKeySequence, QPainter, QShortcut,
 )
@@ -32,12 +33,14 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenuBar,
     QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSplitter,
     QStackedWidget,
+    QToolButton,
     QTextBrowser,
     QTextEdit,
     QVBoxLayout,
@@ -45,7 +48,9 @@ from PySide6.QtWidgets import (
 )
 
 from .assets import BODY_FONT, DISPLAY_FONT, MONO_FONT, chevron_path, icon
-from .compact import CARD_HEIGHT, CARD_WIDTH, LokiCard, ParticleSphere, SessionCombo, StatusPill
+from .compact import (CARD_HEIGHT_BASE, CARD_HEIGHT_EXT, CARD_WIDTH,
+                     PIN_ROW_HEIGHT, PIN_ROW_TOP, LokiCard, ParticleSphere,
+                     SessionCombo, StatusPill)
 from .local_voice import LocalVoice
 from .config import Config
 from .mic_handoff import MicrophoneWatcher
@@ -343,6 +348,8 @@ class MainWindow(QMainWindow):
         self._mic_warned = False
         self._last_session_render: tuple[Session | None, list[Message]] = (None, [])
         self.settings = QSettings("opencode-voice-console", "voice-console")
+        self._pinned = set()
+        self._load_pins()
         try:
             heard = json.loads(str(self.settings.value("heard_replies", "{}") or "{}"))
             self._heard_replies: dict[str, str] = heard if isinstance(heard, dict) else {}
@@ -1563,7 +1570,7 @@ class MainWindow(QMainWindow):
 
         self.compact_plan = QPushButton("Plan · " + (current_profile().upper() or "?"), card)
         self.compact_plan.setAccessibleName("Voice plan profiles")
-        self.compact_plan.setGeometry(116, 12, 68, 22)
+        self.compact_plan.setGeometry(116, 10, 68, 22)
         self.compact_plan.setCursor(Qt.CursorShape.PointingHandCursor)
         self.compact_plan.clicked.connect(self.engine_strip.show_profiles)
         self.engine_strip.readiness_changed.connect(self._plan_readiness)
@@ -1614,15 +1621,25 @@ class MainWindow(QMainWindow):
         self.compact_combo.setCursor(Qt.CursorShape.PointingHandCursor)
         self.compact_combo.activated.connect(
             lambda index: self._activate_session_item(self.compact_combo, index))
+        self.compact_combo.pinRowToggled.connect(self._combo_pin_toggled)
 
-        self.compact_notice = QPushButton(card)
-        self.compact_notice.setObjectName("compactNotice")
-        self.compact_notice.setAccessibleName("Pending answer or question")
-        self.compact_notice.setGeometry(30, 372, 192, 30)
-        self.compact_notice.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.compact_notice.setToolTip("Open the next session with an answer or question")
-        self.compact_notice.clicked.connect(self._open_next_notice)
-        self.compact_notice.hide()
+        # Bell button next to the speed readout; the menu lists the
+        # sessions waiting with an answer or question.
+        self.compact_bell = QPushButton(card)
+        self.compact_bell.setObjectName("compactBell")
+        self.compact_bell.setAccessibleName("Notifications")
+        self.compact_bell.setGeometry(172, 40, 24, 24)
+        self.compact_bell.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.compact_bell.setToolTip("Notifications")
+        self.notice_menu = QMenu(self.compact_bell)
+        self.notice_menu.setStyleSheet(
+            f"QMenu {{ background: {self._card}; color: {self._ink}; "
+            f"border: 1px solid {self._ink}; border-radius: 8px; padding: 4px; }}"
+            f"QMenu::item {{ padding: 6px 18px; border-radius: 6px; }}"
+            f"QMenu::item:selected {{ background: {self._ink}; color: {self._card}; }}"
+        )
+        self.notice_menu.aboutToShow.connect(self._fill_notice_menu)
+        self.compact_bell.clicked.connect(self._open_notice_menu)
 
         self.compact_mic = QPushButton(card)
         self.compact_mic.setObjectName("compactMic")
@@ -1643,7 +1660,7 @@ class MainWindow(QMainWindow):
         self.compact_theme = QPushButton(card)
         self.compact_theme.setObjectName("compactTheme")
         self.compact_theme.setAccessibleName("Switch light or dark theme")
-        self.compact_theme.setGeometry(230, 30, 24, 24)
+        self.compact_theme.setGeometry(230, 40, 24, 24)
         self.compact_theme.setCursor(Qt.CursorShape.PointingHandCursor)
         self.compact_theme.setToolTip("Switch theme")
         self.compact_theme.clicked.connect(self.toggle_theme)
@@ -1651,7 +1668,7 @@ class MainWindow(QMainWindow):
         self.compact_power = QPushButton(card)
         self.compact_power.setObjectName("compactPower")
         self.compact_power.setAccessibleName("Start or stop voice")
-        self.compact_power.setGeometry(258, 30, 24, 24)
+        self.compact_power.setGeometry(258, 40, 24, 24)
         self.compact_power.setCursor(Qt.CursorShape.PointingHandCursor)
         self.compact_power.setToolTip("Start voice")
         self.compact_power.clicked.connect(self.toggle_voice_power)
@@ -1661,15 +1678,23 @@ class MainWindow(QMainWindow):
         self.compact_stats.setAccessibleName("Voice model speed and status")
         # Same box as the theme/power buttons (24x24 at y=30) so the
         # ring's edges and center line up exactly with them.
-        self.compact_stats.setGeometry(200, 30, 24, 24)
+        self.compact_stats.setGeometry(200, 40, 24, 24)
         self.compact_stats.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.pin_row = QWidget(card)
+        self.pin_row.setObjectName("compactPins")
+        self.pin_row.setGeometry(10, PIN_ROW_TOP, CARD_WIDTH - 20, PIN_ROW_HEIGHT)
+        self.pin_row.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.pin_row.setStyleSheet("background: transparent;")
+        self.pin_row.hide()
+        self.pin_buttons: list[QPushButton] = []
 
         for widget in (
             self.orb,
             self.compact_title,
             self.compact_status,
             self.compact_combo,
-            self.compact_notice,
+            self.compact_bell,
             *self.compact_mode.values(),
             self.compact_mic,
             self.compact_expand,
@@ -1816,6 +1841,7 @@ class MainWindow(QMainWindow):
             icon("sun" if self.dark else "moon", self._ink, 14)
         )
         self.compact_power.setIcon(icon("power", self._ink, 14))
+        self.compact_bell.setIcon(icon("bell", self._bell_ink(), 14))
         self.compact_expand.setIcon(icon("maximize-2", self._ink, 18))
         self._style_compact()
         if self.sessions:
@@ -1954,20 +1980,28 @@ class MainWindow(QMainWindow):
                 }}
                 """
             )
-        for button in (self.compact_theme, self.compact_power, self.compact_plan):
+        for button in (self.compact_bell, self.compact_theme,
+                       self.compact_power, self.compact_plan):
             button.setIconSize(QSize(14, 14))
+            # Qt drops a QSS border-radius larger than half the button's
+            # short edge (it paints square corners), so clamp per button.
+            radius = min(12, button.height() // 2)
             button.setStyleSheet(
                 f"""
                 QPushButton {{
                     background: transparent;
                     color: {foreground};
                     border: 1.2px solid {foreground};
-                    border-radius: 12px;
+                    border-radius: {radius}px;
                     padding: 0;
                 }}
                 QPushButton:hover {{ background: {hover}; }}
                 QPushButton:pressed {{ background: {pressed}; }}
                 QPushButton:focus {{ border: 2px solid {foreground}; }}
+                QPushButton[notify="true"] {{
+                    background: {selected_bg};
+                    border-color: {selected_bg};
+                }}
                 """
             )
         self._update_mute_buttons()
@@ -2018,15 +2052,18 @@ class MainWindow(QMainWindow):
             self._normal_pos = self.pos()
             self.stack.setCurrentWidget(self.compact_card)
             self.statusBar().hide()
+            for child in self.findChildren(QMenuBar):
+                child.hide()
             self.setWindowTitle(self.compact_title.text())
             self.setWindowFlags(
                 Qt.WindowType.FramelessWindowHint
                 | Qt.WindowType.WindowStaysOnTopHint
             )
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-            self.setMinimumSize(CARD_WIDTH, CARD_HEIGHT)
-            self.setMaximumSize(CARD_WIDTH, CARD_HEIGHT)
-            self.resize(CARD_WIDTH, CARD_HEIGHT)
+            target = CARD_HEIGHT_EXT if self._pinned else CARD_HEIGHT_BASE
+            self.setMinimumSize(CARD_WIDTH, min(target, CARD_HEIGHT_BASE))
+            self.setMaximumSize(CARD_WIDTH, max(target, CARD_HEIGHT_BASE))
+            self.resize(CARD_WIDTH, target)
             self.stack.setStyleSheet("background: transparent; border: none;")
             self.setStyleSheet(
                 "QMainWindow { background: transparent; border: none; }"
@@ -2074,7 +2111,7 @@ class MainWindow(QMainWindow):
             )
             y = max(
                 available.top(),
-                min(y, available.bottom() - CARD_HEIGHT + 1),
+                min(y, available.bottom() - self.height() + 1),
             )
             self.move(x, y)
             return
@@ -2344,6 +2381,7 @@ class MainWindow(QMainWindow):
         combo = self.compact_combo
         signature = (
             self._ink,
+            tuple(sorted(self._pinned)),
             tuple(
                 (session.id, session.title, session.viewed,
                  self._session_notices.get(session.id, {}).get("fingerprint"))
@@ -2365,6 +2403,9 @@ class MainWindow(QMainWindow):
                 f"{mark} {session.title}".strip(),
                 session.id,
             )
+            combo.setItemData(
+                combo.count() - 1, session.id in self._pinned,
+                Qt.ItemDataRole.UserRole + 1)
             index = combo.count() - 1
             detail = ("needs your answer" if notice and notice.get("kind") == "question"
                       else "has an answer" if notice else "")
@@ -2890,6 +2931,7 @@ class MainWindow(QMainWindow):
 
         self._rebuild_compact_sessions()
         self._update_notice_ui()
+        self._rebuild_pin_row()
         self._status(f"OpenCode connected · {len(sessions)} sessions")
 
     def _merge_notices(self, notices: list[dict[str, Any]]) -> None:
@@ -2907,6 +2949,7 @@ class MainWindow(QMainWindow):
         if fresh:
             self._announce_notices(fresh)
         self._update_notice_ui()
+        self._rebuild_pin_row()
 
     def _announce_notices(self, notices: list[dict[str, Any]]) -> None:
         spoken: list[str] = []
@@ -2942,28 +2985,173 @@ class MainWindow(QMainWindow):
         except OSError:
             pass
 
+    def _combo_pin_toggled(self, row: int, pinned: bool) -> None:
+        session_id = self.compact_combo.itemData(row)
+        if session_id:
+            self._toggle_pin(str(session_id), pinned)
+            # Keep the row's icon in sync until the next full rebuild.
+            self.compact_combo.setItemData(
+                row, pinned, Qt.ItemDataRole.UserRole + 1)
+
+    def _load_pins(self) -> None:
+        # Settings exist only after _build_ui; skip when called early.
+        if not hasattr(self, "settings"):
+            return
+        try:
+            raw = self.settings.value("pinned_sessions", []) or []
+            self._pinned = set(raw if isinstance(raw, list)
+                               else str(raw).split(","))
+        except Exception:
+            self._pinned = set()
+
+    def _pinned_ids(self) -> list[str]:
+        return [sid for sid in self._pinned if self._find_session(sid)]
+
+    def _toggle_pin(self, session_id: str, checked: bool) -> None:
+        if checked:
+            self._pinned.add(session_id)
+        else:
+            self._pinned.discard(session_id)
+        self.settings.setValue("pinned_sessions", sorted(self._pinned))
+        self._rebuild_pin_row()
+
+    def _sync_card_height(self, pinned: bool) -> None:
+        """Grow or shrink the compact card when the pin row appears/vanishes."""
+        # Expanded windows are user-resizable; the card height limits must
+        # never leak into them (set_compact owns those constraints).
+        if not self._compact:
+            return
+        target = CARD_HEIGHT_EXT if pinned else CARD_HEIGHT_BASE
+        self.setMinimumHeight(min(target, CARD_HEIGHT_BASE))
+        self.setMaximumHeight(max(target, CARD_HEIGHT_BASE))
+        current = self.size()
+        if current == QSize(CARD_WIDTH, target):
+            return
+        anim = QPropertyAnimation(self, b"size", self)
+        anim.setDuration(240)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.setStartValue(QSize(CARD_WIDTH, current.height()))
+        anim.setEndValue(QSize(CARD_WIDTH, target))
+        anim.start()
+        self._height_anim = anim
+
+    def _rebuild_pin_row(self) -> None:
+        if not hasattr(self, "pin_row"):
+            return
+        for button in self.pin_buttons:
+            button.setParent(None)
+            button.deleteLater()
+        self.pin_buttons = []
+        self._pinned = {sid for sid in self._pinned if self._find_session(sid)}
+        pinned = self._pinned_ids()
+        self.pin_row.setVisible(bool(pinned))
+        self._sync_card_height(bool(pinned))
+        count = len(pinned) or 1
+        width = CARD_WIDTH - 20
+        gap = 6
+        size = min(84, (width - gap * (count - 1)) // count)
+        for index, session_id in enumerate(pinned):
+            session = self._find_session(session_id)
+            notice = self._session_notices.get(session_id)
+            button = QToolButton(self.pin_row)
+            button.setObjectName("compactPin")
+            button.setArrowType(Qt.ArrowType.NoArrow)
+            button.setText(session.title)
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+            button.setIcon(icon("layers" if notice is None else
+                                ("star" if notice.get("kind") == "question" else "star"),
+                                self._ink, 16))
+            button.setIconSize(QSize(16, 16))
+            button.setFixedSize(size, PIN_ROW_HEIGHT - 4)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setToolTip(
+                ("Needs your answer" if notice and notice.get("kind") == "question"
+                 else "Has an answer" if notice else "Idle") + f" · {session.title}")
+            button.setStyleSheet(
+                f"QToolButton {{ border: 1px solid {self._ink}; border-radius: 8px; }}"
+                "QToolButton:hover { background: rgba(128, 128, 128, 0.25); }")
+            if session_id == self.active_id:
+                button.setStyleSheet(
+                    button.styleSheet() + f"QToolButton {{ background: {self._ink}; color: {self._card}; }}")
+            button.clicked.connect(
+                lambda checked=False, sid=session_id: self._pin_clicked(sid))
+            button.move(index * (size + gap), 0)
+            self.pin_buttons.append(button)
+            button.show()
+
+    def _pin_clicked(self, session_id: str) -> None:
+        session = self._find_session(session_id)
+        if session is not None and session.id != self.active_id:
+            self.select_session(session, read_notice=True)
+
+    def _bell_ink(self) -> str:
+        """Bell icon colour: contrast colour while the bell is filled."""
+        if self.compact_bell.property("notify"):
+            return "#000000" if self.dark else "#ffffff"
+        return self._ink
+
     def _update_notice_ui(self) -> None:
         count = len(self._session_notices)
         if hasattr(self, "next_answer"):
             self.next_answer.setEnabled(count > 0)
             self.next_answer.setText(
                 f"Next answer ({count})" if count else "Next answer")
-        if not hasattr(self, "compact_notice"):
+        if not hasattr(self, "compact_bell"):
             return
-        if getattr(self, "_pending_prompt", None) is not None:
-            self.compact_notice.setText("? Answer needed")
-            self.compact_notice.show()
-            return
-        next_id = session_notices.next_session_id(
-            self.sessions, self._session_notices, self.active_id or "")
-        if next_id:
-            notice = self._session_notices[next_id]
-            mark = session_notices.marker(notice)
-            title = str(notice.get("title") or "session")
-            self.compact_notice.setText(f"{mark} {title[:18]}")
-            self.compact_notice.show()
+        entries = self._notice_entries()
+        has = bool(entries)
+        if self.compact_bell.property("notify") != has:
+            # Fill the bell like the selected mode buttons while anything
+            # is waiting; the icon flips to the contrasting colour.
+            self.compact_bell.setProperty("notify", has)
+            self.compact_bell.setIcon(icon("bell", self._bell_ink(), 14))
+            style = self.compact_bell.style()
+            style.unpolish(self.compact_bell)
+            style.polish(self.compact_bell)
+        # The bell stays on the card in both states: filled while something
+        # waits, plain outline when the inbox is empty.
+        self.compact_bell.setVisible(True)
+        if entries:
+            mark = "?" if any(question for _, question in entries) else "✉"
+            count = len(entries)
+            word = "notification" if count == 1 else "notifications"
+            self.compact_bell.setToolTip(f"{mark} {count} {word} — open the list")
         else:
-            self.compact_notice.hide()
+            self.compact_bell.setToolTip("No notifications waiting")
+
+    def _notice_entries(self):
+        return [(s, True) for s in self.sessions
+                if s.id == self.active_id and getattr(self, "_pending_prompt", None)] + [
+            (s, self._session_notices[s.id]["kind"] == "question")
+            for s in self.sessions if s.id != self.active_id and s.id in self._session_notices]
+
+    def _fill_notice_menu(self) -> None:
+        self.notice_menu.clear()
+        for session, question in self._notice_entries():
+            label = "? Question" if question else "✉ Answer"
+            action = self.notice_menu.addAction(f"{label} · {session.title.replace('&', '&&')}")
+            action.triggered.connect(lambda checked=False, sid=session.id: self._hear_notice(sid))
+
+    def _open_notice_menu(self) -> None:
+        """Show the waiting-sessions list under the bell, right-aligned.
+
+        The button has no setMenu() on purpose: Qt would reserve space for
+        a menu arrow and push the bell icon off-centre in its round frame.
+        """
+        self._fill_notice_menu()
+        bell = self.compact_bell
+        width = self.notice_menu.sizeHint().width()
+        anchor = bell.mapToGlobal(bell.rect().bottomRight())
+        self.notice_menu.popup(anchor - QPoint(width, -6))
+
+    def _hear_notice(self, session_id: str) -> None:
+        if session_id == self.active_id:
+            if self._pending_prompt:
+                self._speak_text(self.pending_label.text())
+            return
+        session = self._find_session(session_id)
+        if session and session_id in self._session_notices:
+            self.select_session(session, read_notice=True)
 
     def _next_notice(self) -> None:
         if getattr(self, "_pending_prompt", None) is not None:
@@ -3207,7 +3395,7 @@ class MainWindow(QMainWindow):
             play_cache=(lambda: None) if haru else self._maybe_speak_ack,
         )
 
-    def select_session(self, session: Session) -> None:
+    def select_session(self, session: Session, *, read_notice: bool = False) -> None:
         # Atomic switch: persist the outgoing conversation, invalidate any
         # in-progress voice turn, then switch session and conversation.
         if session.is_subagent:
@@ -3277,11 +3465,19 @@ class MainWindow(QMainWindow):
             self._status(f"Question in {session.title}")
         self._update_notice_ui()
         suffix = ""
+        spoke_notice = False
         if notice:
             suffix = " · answer" if notice.get("kind") == "answer" else " · question"
+        if read_notice and notice and notice.get("kind") == "answer":
+            # The caller came from the notice list: read that answer now,
+            # even before the conversation view has reloaded messages.
+            text = " ".join(str(notice.get("text") or "").split())
+            if text:
+                self._speak_text(f"Answer in {session.title}: {text[:1200]}")
+                spoke_notice = True
         self._status(f"Active session: {session.title}{suffix}")
-        if previous_id is not None and not (
-                notice and notice.get("kind") == "question"):
+        if (previous_id is not None and not spoke_notice
+                and not (notice and notice.get("kind") == "question")):
             self._speak_latest_unheard(session)
 
     def _update_header(self, session: Session) -> None:

@@ -641,6 +641,7 @@ class LocalVoice:
                                         dtype="int16") as out:
                     underruns = 0
                     item = first
+                    warm_up = kind == "stream"
                     while item is not None:
                         if epoch != self._epoch or self._stop.is_set():
                             break
@@ -651,7 +652,12 @@ class LocalVoice:
                             with wave.open(io.BytesIO(item), "rb") as handle:
                                 raw = handle.readframes(handle.getnframes())
                                 rate = handle.getframerate()
-                        if kind in ('receipt', 'continue', 'repeat'):
+                        # Wake a suspended output device once per reply, never
+                        # between streamed chunks or before push-to-talk cues.
+                        if warm_up:
+                            raw = bytes(int(rate * .24) * 2) + raw
+                            warm_up = False
+                        elif kind in ('receipt', 'continue', 'repeat'):
                             raw = bytes(int(rate * .15) * 2) + raw
                         if rate != self._out_rate:
                             self._out_rate = rate

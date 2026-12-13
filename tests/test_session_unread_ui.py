@@ -93,7 +93,7 @@ def reset(window: MainWindow) -> None:
     window.pending_choices_box.hide()
     window._clear_pending_choices()
     window.next_answer.setEnabled(False)
-    window.compact_notice.hide()
+    window.compact_bell.hide()
     window.voice = None
     window.muted = False
     window._active_messages = []
@@ -115,8 +115,8 @@ def test_an_answer_in_another_session_is_badged_and_switchable(ui) -> None:
 
     assert window.next_answer.isEnabled()
     assert "1" in window.next_answer.text()
-    assert not window.compact_notice.isHidden()
-    assert window.compact_notice.text().startswith("✉")
+    assert not window.compact_bell.isHidden()
+    assert window.compact_bell.toolTip().startswith("✉")
     window._rebuild_list()
     texts = [window.list.item(i).text() for i in range(window.list.count())]
     assert any("✉" in text and "Session A" in text for text in texts)
@@ -125,7 +125,38 @@ def test_an_answer_in_another_session_is_badged_and_switchable(ui) -> None:
     app.processEvents()
     assert window.active_id == "ses_a"
     assert not window.next_answer.isEnabled()
-    assert window.compact_notice.isHidden()
+    # The bell stays on the card, plain once the inbox is empty.
+    assert not window.compact_bell.isHidden()
+    assert window.compact_bell.toolTip().startswith("No notifications")
+
+
+def test_compact_menu_reads_selected_notice_and_keeps_other_sessions(ui):
+    app, window = ui
+    reset(window)
+    window.set_compact(True)
+    first = make_session("ses_a", "Session A")
+    second = make_session("ses_b", "Session B")
+    window.sessions = [first, second]
+    window.active_id = "ses_c"
+    message = Message(id="msg_2", role="assistant", text="Ready.", created=1200, completed=True)
+    window._merge_notices([session_notices.question_notice(first, FORM),
+                           session_notices.answer_notice(second, message)])
+    window.voice = Mock(running=True)
+    try:
+        assert " 2 notifications" in window.compact_bell.toolTip()
+        window.notice_menu.popup(window.compact_bell.mapToGlobal(window.compact_bell.rect().bottomLeft()))
+        app.processEvents()
+        question, answer = window.notice_menu.actions()
+        assert "Session A" in question.text() and "Session B" in answer.text()
+        with patch.object(window, "_speak_text") as speak:
+            answer.trigger()
+            speak.assert_called_once_with("Answer in Session B: Ready.")
+        assert window._compact and window.active_id == second.id
+        assert " 1 notification" in window.compact_bell.toolTip()
+    finally:
+        window.notice_menu.close()
+        window.voice = None
+        window.set_compact(False)
 
 
 def test_a_question_is_badged_as_a_question(ui) -> None:
@@ -137,7 +168,7 @@ def test_a_question_is_badged_as_a_question(ui) -> None:
     window._merge_notices([session_notices.question_notice(first, FORM)])
     app.processEvents()
     assert window.next_answer.isEnabled()
-    assert window.compact_notice.text().startswith("?")
+    assert window.compact_bell.toolTip().startswith("?")
 
 
 def test_a_pending_question_is_spoken_and_shows_choices(ui) -> None:
