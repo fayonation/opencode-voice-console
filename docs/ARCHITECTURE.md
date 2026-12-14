@@ -15,6 +15,7 @@ execution; changing plans does not move or restart those sessions.
 | Shared window, preferences and session controls | `ui.py`; `compact.py` renders the compact card |
 | Mic handoff and capture, release and playback | `mic_handoff.py`, `local_voice.py` |
 | ASR, TTS and backend transport | `streaming_asr.py`, `backend_link.py` |
+| Voice & accent preview lab (Plan B) | `voice_lab.py`, `voices.py` |
 | Turn journal, dispatch, readback and session titles | `web_backend.py`, `local_conversation.py`, `opencode.py` |
 | Worker eligibility and admission snapshot | `worker_slot.py` |
 | HTTP transport and optional browser client | `web.py`, `web_static/` |

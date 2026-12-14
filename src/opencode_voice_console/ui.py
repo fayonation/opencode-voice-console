@@ -104,6 +104,8 @@ from .voices import (
     VOICE_OPTIONS,
     LFM3_DEFAULT_VOICE,
     LFM3_VOICES,
+    is_lfm3_voice,
+    lfm3_voice_label,
     speed_label,
     lfm3_persona,
     voice_option,
@@ -371,11 +373,14 @@ class MainWindow(QMainWindow):
         )
         if self._engine_voices():
             chosen = str(self.settings.value("lfm3_voice", LFM3_DEFAULT_VOICE) or "")
-            if chosen not in dict(LFM3_VOICES):
+            # Any language:gender the engine speaks is valid, not just the two
+            # house voices — the voice lab may have chosen another accent.
+            if chosen not in dict(LFM3_VOICES) and not is_lfm3_voice(chosen):
                 chosen = LFM3_DEFAULT_VOICE
             self._qwen_audio.voice = chosen
             self.voice_name = lfm3_persona(self._qwen_audio.voice)
-        self.voice_lang = voice_option(self.voice_name).lang
+        # Plan B's accent is independent of the conversation language.
+        self.voice_lang = "b" if self._engine_voices() else voice_option(self.voice_name).lang
         try:
             saved_speed = float(self.settings.value("voice_speed", DEFAULT_SPEED))
         except (TypeError, ValueError):
@@ -385,6 +390,7 @@ class MainWindow(QMainWindow):
         self._voice_restart_after_switch = False
         self._previewing = False
         self._preview_process: subprocess.Popen[bytes] | None = None
+        self._voice_lab = None
         self.hex_mic_busy = False
         self.manual_muted = False
         self._hex_stop = threading.Event()
@@ -677,6 +683,10 @@ class MainWindow(QMainWindow):
         if self._engine_voices():
             for voice_id, label in LFM3_VOICES:
                 self.voice_combo.addItem(label, voice_id)
+            engine_voice = str(getattr(self._qwen_audio, "voice", "") or "")
+            if engine_voice and engine_voice not in dict(LFM3_VOICES):
+                # A voice-lab choice outside the two house voices still shows.
+                self.voice_combo.addItem(lfm3_voice_label(engine_voice), engine_voice)
             self.voice_combo.setToolTip("Engine voice. Changes the accent now; no restart.")
         else:
             for option in VOICE_OPTIONS:
@@ -698,6 +708,11 @@ class MainWindow(QMainWindow):
         self.preview_btn = QPushButton("Preview")
         self.preview_btn.setToolTip(f"Hear the selected {synth} voice and speed")
         self.preview_btn.clicked.connect(lambda: self._preview_voice(self.voice_name))
+        self.lab_btn = QPushButton("Voices & accents")
+        self.lab_btn.setToolTip(
+            "Hear every LFM3-Audio accent on one phrase and choose the live voice"
+        )
+        self.lab_btn.clicked.connect(self._open_voice_lab)
         self.engines_btn = QPushButton("Engines")
         self.engines_btn.setToolTip("See what the app needs, and load, reload or stop it")
         self.engines_btn.clicked.connect(self.show_engines)
@@ -720,7 +735,8 @@ class MainWindow(QMainWindow):
                                 self.voice_ptt_btn,
                                 self.mute_btn, self.finish_btn,
                                 self.hush_btn, self.end_voice_btn)
-        voice_pick = self._group(self.voice_combo, self.speed_combo, self.preview_btn)
+        voice_pick = self._group(self.voice_combo, self.speed_combo, self.preview_btn,
+                                 self.lab_btn)
         self.engines_btn.hide()
         window = self._group(self.compact_btn, self.theme_btn, self.activity_toggle)
         transport_row = QHBoxLayout()
@@ -2466,9 +2482,16 @@ class MainWindow(QMainWindow):
     def _set_engine_voice(self, voice_id: str) -> None:
         self._qwen_audio.voice = voice_id
         self.voice_name = lfm3_persona(voice_id)
-        self.voice_lang = voice_option(self.voice_name).lang
+        self.voice_lang = "b"
         self.settings.setValue("lfm3_voice", voice_id)
         self.settings.setValue("voice_name", self.voice_name)
+        index = self.voice_combo.findData(voice_id)
+        if index < 0:
+            # A voice-lab accent outside the house list still shows in the combo.
+            self.voice_combo.addItem(lfm3_voice_label(voice_id), voice_id)
+            index = self.voice_combo.findData(voice_id)
+        if index >= 0 and self.voice_combo.currentIndex() != index:
+            self.voice_combo.setCurrentIndex(index)
         self.compact_title.setText(voice_option(self.voice_name).label)
         self.setWindowTitle(f"{voice_option(self.voice_name).label} — OpenCode Voice Console"
                             f" (Plan B · {self._synth_name()})")
@@ -2614,6 +2637,24 @@ class MainWindow(QMainWindow):
         )
 
     # -- voice previews -------------------------------------------
+
+    def _open_voice_lab(self) -> None:
+        """The voice lab: every engine accent on one phrase, then pick one."""
+        if self._qwen_audio is None:
+            self._status("The voice lab needs the Plan B LFM3-Audio engine.", error=True)
+            return
+        from .voice_lab import VoiceLabDialog
+
+        current = str(getattr(self._qwen_audio, "voice", "") or "")
+        if self._voice_lab is None:
+            self._voice_lab = VoiceLabDialog(
+                self, current_voice=current, on_use=self._set_engine_voice
+            )
+        else:
+            self._voice_lab.refresh_current(current)
+        self._voice_lab.show()
+        self._voice_lab.raise_()
+        self._voice_lab.activateWindow()
 
     def _stop_preview_process(self) -> None:
         if self._preview_process is not None and self._preview_process.poll() is None:

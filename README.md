@@ -50,6 +50,12 @@ backend port above. **Preview** plays the selected voice without opening the
 microphone. **Start voice** requests browser microphone access. Desktop PTT
 and global shortcuts are not browser controls.
 
+On Plan B (LFM3-Audio), **Voices & accents** in the expanded window opens the
+voice lab: pick an engine voice (male/female), an accent (19 languages), and a
+phrase (casual reply, short notice excerpt or the full session notice). **Hear**
+plays it through the same streaming generator the app uses; **Use this voice**
+makes it live and saves it. The engine has two voices and no cloning.
+
 ## Using Loki
 
 - **Off / Live / Push to talk.** Choose one. Live captures continuously and

@@ -62,10 +62,32 @@ _LFM3_ALL_LANGUAGES: tuple[tuple[str, str], ...] = (
 # language; English text carries that language's accent. The full list is kept
 # above so widening the picker again is a one-line change.
 LFM3_VOICES: tuple[tuple[str, str], ...] = (
-    ("da:male", "Loki"),
+    ("fi:male", "Loki"),
     ("fr:female", "Luna"),
 )
-LFM3_DEFAULT_VOICE = "da:male"
+LFM3_DEFAULT_VOICE = "fi:male"
+
+# The full accent catalogue, exposed for the voice lab: every language the
+# engine can speak, each with one male and one female timbre.
+LFM3_LANGUAGES: tuple[tuple[str, str], ...] = _LFM3_ALL_LANGUAGES
+LFM3_GENDERS: tuple[str, ...] = ("male", "female")
+
+
+def is_lfm3_voice(voice_id: str) -> bool:
+    """True for any "language:gender" the LFM3-Audio engine can synthesize."""
+    language, _, gender = voice_id.partition(":")
+    if gender not in LFM3_GENDERS:
+        return False
+    return any(code == language for code, _ in LFM3_LANGUAGES)
+
+
+def lfm3_voice_label(voice_id: str) -> str:
+    """Human label for an engine voice: "da:male" reads as "Danish · Male"."""
+    language, _, gender = voice_id.partition(":")
+    name = dict(LFM3_LANGUAGES).get(language, language)
+    if not gender:
+        return name
+    return f"{name} · {gender.capitalize()}"
 
 
 def lfm3_persona(voice: str) -> str:
